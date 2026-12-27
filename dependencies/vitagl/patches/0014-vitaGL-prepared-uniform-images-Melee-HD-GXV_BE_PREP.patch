@@ -1,0 +1,227 @@
+From 318d0f0a3eb819c79a9221782527d740bcec4d3f Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:50:27 -0500
+Subject: [PATCH] vitaGL: prepared uniform images (Melee HD GXV_BE_PREP)
+
+A caller that knows every uniform value of a draw writes the program's default uniform buffers into ring memory itself, on any
+thread, and names them for one draw (vglUsePreparedUniforms); vitaGL then copies nothing. Nothing changes for callers that do not use it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ source/custom_shaders.c  | 91 ++++++++++++++++++++++++++++++++++++++++
+ source/utils/gxm_utils.c | 28 +++++++++++++
+ source/vitaGL.h          |  8 ++++
+ 3 files changed, 127 insertions(+)
+
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index ef26495..ec2008d 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -954,6 +954,12 @@ static inline __attribute__((always_inline)) void vgl_note_unif_write(const void
+ 	vgl_unif_epoch++; // (a uniform of another program: every program's copies are forgotten)
+ }
+ 
++// ---- prepared uniforms (Melee HD GXV_BE_PREP; nothing changes unless a caller uses vglUsePreparedUniforms)
++// The images named for the next draw with vgl_prep_prog: taken by its upload_uniforms (after the scene has begun) in place of the copy of the
++// program's own buffers. Those buffers and their ring copies (ring_v / ring_f) keep the values of the last ordinary draw and stay valid as such.
++static program *vgl_prep_prog = NULL;
++static const void *vgl_prep_v = NULL, *vgl_prep_f = NULL;
++
+ static __attribute__((noinline)) void vgl_upload_vert_unifs_slow(program *p) {
+ 	const uint32_t size = p->unif_vsize;
+ 	const GLboolean try_hist = (vgl_drawcache_flags & VGL_DRAWCACHE_UNIHIST) && (vgl_uni_hist_max_bytes == 0 || size <= vgl_uni_hist_max_bytes);
+@@ -982,6 +988,13 @@ static __attribute__((noinline)) void vgl_upload_vert_unifs_slow(program *p) {
+ }
+ 
+ static inline __attribute__((always_inline)) void vgl_upload_vert_unifs(program *p) {
++	if (vgl_prep_prog == p && vgl_prep_v) {
++		vgl_def_vert_buf = (void *)vgl_prep_v;
++		vgl_def_vert_buf_size = p->unif_vsize;
++		sceGxmSetVertexDefaultUniformBuffer(gxm_context, vgl_prep_v);
++		vgl_prep_v = NULL;
++		return;
++	}
+ 	if (__builtin_expect((vgl_drawcache_flags & VGL_DRAWCACHE_UNIREUSE) && p->ring_v && p->ring_gen_v == vgl_unif_pool_gen && p->ring_epoch_v == vgl_unif_epoch, 1)) {
+ 		vgl_def_vert_buf = p->ring_v;
+ 		vgl_def_vert_buf_size = p->unif_vsize;
+@@ -1020,6 +1033,13 @@ static __attribute__((noinline)) void vgl_upload_frag_unifs_slow(program *p) {
+ }
+ 
+ static inline __attribute__((always_inline)) void vgl_upload_frag_unifs(program *p) {
++	if (vgl_prep_prog == p && vgl_prep_f) {
++		vgl_def_frag_buf = (void *)vgl_prep_f;
++		vgl_def_frag_buf_size = p->unif_fsize;
++		sceGxmSetFragmentDefaultUniformBuffer(gxm_context, vgl_prep_f);
++		vgl_prep_f = NULL;
++		return;
++	}
+ 	if (__builtin_expect((vgl_drawcache_flags & VGL_DRAWCACHE_UNIREUSE) && p->ring_f && p->ring_gen_f == vgl_unif_pool_gen && p->ring_epoch_f == vgl_unif_epoch, 1)) {
+ 		vgl_def_frag_buf = p->ring_f;
+ 		vgl_def_frag_buf_size = p->unif_fsize;
+@@ -1098,6 +1118,7 @@ GLboolean vglGetUniformShadow(GLuint prog, GLint location, void **vptr, void **f
+ void vglUniformShadowWritten(GLuint prog, uint32_t stages) {
+ 	if (!(stages & 3))
+ 		return;
++	vgl_prep_prog = NULL; // (images named for a draw that was not made)
+ 	// (as vgl_fill_uniform_data: the stages written are dirty for the current program ...)
+ 	if (stages & 1)
+ 		dirty_shader_vert_unifs = GL_TRUE;
+@@ -1115,6 +1136,74 @@ void vglUniformShadowWritten(GLuint prog, uint32_t stages) {
+ 	}
+ }
+ 
++// Where glUniform4fv / glUniformMatrix4fv store the vec4s of a uniform in the program's default uniform buffers. GL_FALSE for anything a
++// caller should not write itself: samplers, uniform blocks, a uniform both stages have, a type other than F32 / F16 vec4 (or mat4).
++GLboolean vglGetUniformPlace(GLuint prog, GLint location, uint32_t *place4) {
++#if defined(HAVE_GLSL_TEXTURE_SIZE) || defined(HAVE_FFP_SHADER_SUPPORT)
++	return GL_FALSE;
++#else
++	if (!prog || prog > MAX_CUSTOM_PROGRAMS || location == -1 || location == 0 || !place4)
++		return GL_FALSE;
++	program *p = &progs[prog - 1];
++	if (p->status != PROG_LINKED || p->vert_ubos || p->frag_ubos)
++		return GL_FALSE;
++	int offs = 0;
++	uniform *u = (uniform *)get_uniform_from_ptr(location, &offs);
++	if (offs != 0 || !u || u->type != UNIFORM_DATA || !u->ptr || !u->vptr == !u->fptr)
++		return GL_FALSE;
++	const SceGxmParameterType t = sceGxmProgramParameterGetType(u->ptr);
++	if ((t != SCE_GXM_PARAMETER_TYPE_F32 && t != SCE_GXM_PARAMETER_TYPE_F16) || t != u->param_type || sceGxmProgramParameterGetComponentCount(u->ptr) != 4)
++		return GL_FALSE;
++	const int frag = u->fptr != NULL;
++	const uint8_t *b = (const uint8_t *)(frag ? p->unif_fbuffer : p->unif_vbuffer), *a = (const uint8_t *)(frag ? u->fptr : u->vptr);
++	const uint32_t size = frag ? p->unif_fsize : p->unif_vsize, row = t == SCE_GXM_PARAMETER_TYPE_F16 ? 8 : 16;
++	if (!b || a < b || a >= b + size)
++		return GL_FALSE;
++	uint32_t rows = sceGxmProgramParameterGetArraySize(u->ptr);
++	if (!rows)
++		rows = 1;
++	if (rows > (uint32_t)(b + size - a) / row)
++		rows = (uint32_t)(b + size - a) / row;
++	place4[0] = frag;
++	place4[1] = (uint32_t)(a - b);
++	place4[2] = t == SCE_GXM_PARAMETER_TYPE_F16;
++	place4[3] = rows;
++	return rows != 0;
++#endif
++}
++
++GLboolean vglGetUniformImages(GLuint prog, const void **vimage, uint32_t *vbytes, const void **fimage, uint32_t *fbytes) {
++	if (!prog || prog > MAX_CUSTOM_PROGRAMS || progs[prog - 1].status != PROG_LINKED)
++		return GL_FALSE;
++	program *p = &progs[prog - 1];
++	*vimage = p->unif_vbuffer;
++	*vbytes = p->unif_vsize;
++	*fimage = p->unif_fbuffer;
++	*fbytes = p->unif_fsize;
++	return GL_TRUE;
++}
++
++// Makes prog current with these images as the uniforms of the next draw, and only of that one: the draw after it needs its own, or
++// glUseProgram / vglUseProgramClean and the ordinary values. A stage with uniforms must have an image. The images must be 16-byte aligned ring memory
++// (vglReservePreparedUniforms) and written out before the scene is submitted.
++GLboolean vglUsePreparedUniforms(GLuint prog, const void *vimage, const void *fimage) {
++	THREAD_SAFE()
++	if (!prog || prog > MAX_CUSTOM_PROGRAMS)
++		return GL_FALSE;
++	program *p = &progs[prog - 1];
++	if (p->status != PROG_LINKED || (p->unif_vsize && !vimage) || (p->unif_fsize && !fimage))
++		return GL_FALSE;
++	cur_program = prog;
++	vgl_prep_prog = p;
++	vgl_prep_v = vimage;
++	vgl_prep_f = fimage;
++	dirty_shader_vert_unifs = GL_TRUE;
++	dirty_shader_frag_unifs = GL_TRUE;
++	dirty_vert_unifs = 0xFFFF;
++	dirty_frag_unifs = 0xFFFFFFFF;
++	return GL_TRUE;
++}
++
+ void release_shader(shader *s) {
+ 	// Deallocating shader and unregistering it from sceGxmShaderPatcher
+ 	if (s->prog) {
+@@ -4485,6 +4574,7 @@ link_failed:
+ void glUseProgram(GLuint prog) {
+ 	THREAD_SAFE()
+ 
++	vgl_prep_prog = NULL; // (images nobody drew with)
+ 	if (cur_program == prog) {
+ 		return;
+ 	}
+@@ -4500,6 +4590,7 @@ void glUseProgram(GLuint prog) {
+ void vglUseProgramClean(GLuint prog, uint8_t dirty_stages) {
+ 	THREAD_SAFE()
+ 
++	vgl_prep_prog = NULL;
+ 	if (!prog || prog > MAX_CUSTOM_PROGRAMS) {
+ 		glUseProgram(prog);
+ 		return;
+diff --git a/source/utils/gxm_utils.c b/source/utils/gxm_utils.c
+index 7f25e4e..4b2f1a0 100644
+--- a/source/utils/gxm_utils.c
++++ b/source/utils/gxm_utils.c
+@@ -392,6 +392,25 @@ void *vglReserveUniformCircularPoolBuffer(uint32_t size) {
+ 	return r;
+ }
+ 
++// Prepared uniforms: a piece of the ring that the caller fills over the next picture. The ring is turned over now when less than `room` bytes would be left
++// behind the piece, so that a picture's ordinary reservations do not turn it over while the piece is in use. *generation: the ring's generation the piece
++// belongs to (vglUniformRingGeneration gives the current one: once it differs, the piece must not be named by further draws). NULL: too large.
++void *vglReservePreparedUniforms(uint32_t bytes, uint32_t room, uint32_t *generation) {
++	if (!bytes || !generation || !unif_pool || bytes > UNIFORM_CIRCULAR_POOL_SIZE / 4 || room > UNIFORM_CIRCULAR_POOL_SIZE / 4)
++		return NULL;
++	const uint32_t size = VGL_ALIGN(bytes, 16);
++	if (size + room > UNIFORM_CIRCULAR_POOL_SIZE - unif_idx) {
++		vglRolloverUniformPool(size, size);
++		if (++vgl_unif_pool_gen == 0) vgl_unif_pool_gen = 1;
++	}
++	void *r = vglReserveUniformCircularPoolBuffer(size);
++	*generation = vgl_unif_pool_gen;
++	return r;
++}
++uint32_t vglUniformRingGeneration(void) {
++	return vgl_unif_pool_gen;
++}
++
+ #define decode_unif_component_simple(dst_stride, src_type, dst_type) \
+ 	const uint32_t align_size = dst_stride; \
+ 	const src_type *src = (const src_type *)sourceData; \
+@@ -459,6 +478,15 @@ static void vgl_f32x4_to_f16x4_array(uint16_t *dst, const float *src, uint32_t c
+ }
+ #endif
+ 
++void vglFloatToHalfRows(uint16_t *dst, const float *src, uint32_t rows) {
++#ifdef VP23_F16_FAST
++	vgl_f32x4_to_f16x4_array(dst, src, rows);
++#else
++	for (uint32_t i = 0; i < rows * 4; i++)
++		((__fp16 *)dst)[i] = src[i];
++#endif
++}
++
+ // Keep common vec2/vec4 copies as direct fast paths, then inline other small sizes.
+ static inline __attribute__((always_inline)) void vgl_uniform_copy(void *dst, const void *src, size_t size) {
+ 	if (size == 8) {
+diff --git a/source/vitaGL.h b/source/vitaGL.h
+index db729db..278a015 100644
+--- a/source/vitaGL.h
++++ b/source/vitaGL.h
+@@ -1161,6 +1161,14 @@ void vglProgramNativeColor(GLuint prog, GLboolean on);
+ GLboolean vglGetUniformShadow(GLuint prog, GLint location, void **vptr, void **fptr, uint32_t *bytes);
+ void vglUniformShadowWritten(GLuint prog, uint32_t stages);
+ void vglUseProgramClean(GLuint prog, uint8_t dirty_stages);
++// Prepared uniform images (custom_shaders.c, "prepared uniforms"): a caller that knows every uniform value of a draw writes the program's whole
++// default uniform buffers into ring memory itself, on any thread, and names them before the draw; vitaGL copies nothing.
++GLboolean vglGetUniformPlace(GLuint prog, GLint location, uint32_t *place4); // {stage 0 vertex / 1 fragment, byte offset, 1 = half floats, vec4s of room}
++GLboolean vglGetUniformImages(GLuint prog, const void **vimage, uint32_t *vbytes, const void **fimage, uint32_t *fbytes);
++void vglFloatToHalfRows(uint16_t *dst, const float *src, uint32_t rows); // vec4 rows, with the bits glUniform4fv gives a half float uniform
++void *vglReservePreparedUniforms(uint32_t bytes, uint32_t room, uint32_t *generation);
++uint32_t vglUniformRingGeneration(void);
++GLboolean vglUsePreparedUniforms(GLuint prog, const void *vimage, const void *fimage);
+ 
+ // Get the compiled shader binary of a given GL shader.
+ void vglGetShaderBinary(GLuint index, GLsizei bufSize, GLsizei *length, void *binary);
+-- 
+2.43.0
+

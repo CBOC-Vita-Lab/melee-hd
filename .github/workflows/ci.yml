@@ -1,0 +1,50 @@
+# Host test suites of the Vita port: no VitaSDK and no game data needed (each suite builds with the runner's gcc / g++).
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Platform layer (pacer, disc layer, cook tool, cores, pad, boot UI, title art)
+        run: sh platforms/vita-hd/tests/run_tests.sh
+
+      - name: Audio mixer (equivalence with the reference mixer, threading)
+        run: |
+          # ThreadSanitizer needs fewer mmap random bits than ubuntu-latest's kernel default
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true
+          sh tests/vita_audio/run.sh
+
+      - name: Netplay rules and ids
+        working-directory: platforms/vita-hd/net/tests
+        run: |
+          gcc -Wall -Werror -I .. hdnet_rules_test.c -o "$RUNNER_TEMP/hdnet_rules_test"
+          "$RUNNER_TEMP/hdnet_rules_test"
+          gcc -Wall -Werror -I .. hdnet_ids_test.c -o "$RUNNER_TEMP/hdnet_ids_test"
+          "$RUNNER_TEMP/hdnet_ids_test"
+
+      - name: Release tools and release metadata
+        run: python3 -m unittest discover -s tests -p "test_release*.py"
+
+      - name: Release ELF checker self-test
+        run: |
+          printf '\177ELF clean' > "$RUNNER_TEMP/clean.elf"
+          python3 tools/check_release_elf.py "$RUNNER_TEMP/clean.elf"
+          printf '\177ELF MLH_NET_SELFTEST' > "$RUNNER_TEMP/bad.elf"
+          if python3 tools/check_release_elf.py "$RUNNER_TEMP/bad.elf"; then echo "checker missed a forbidden name"; exit 1; fi
+
+      - name: Build scripts parse
+        run: |
+          for f in platforms/vita-hd/build-hd/*.sh tools/build_vita_deps.sh dependencies/vitagl/build_vitagl.sh; do bash -n "$f"; done
+          python3 -m py_compile platforms/vita-hd/build-hd/gen_ninja.py platforms/vita-hd/build-hd/make_art.py \
+            platforms/vita-hd/build-hd/make_hot_order.py platforms/vita-hd/build-hd/unpack_gcov.py tools/check_release_elf.py

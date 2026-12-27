@@ -1,0 +1,15 @@
+Verbatim import of the Vita platform services from zm2283145/melee-Vita
+(upstream commit 27a50f4e, superset of vita-port @ fe6d8ef; these files are
+identical on both except os.c and audio.c, which carry bc7ba0d6).
+Port code: GPL-3.0-or-later (see the SPDX line in each file).
+Last upstream commit per file:
+  os.c bc7ba0d  audio.c bc7ba0d  heap.c dd9c82e  dvd.c 8c65b8c  pad.c b71d746
+  card.c 07da36a  vi.c 6d5ad5b  thp.c 95566d8  jpeg_hw.c 0ae334c
+  opening_movie.c e5cd0aa  opening_audio.c e5cd0aa  widescreen.c e30ff96
+  main.c 529f377  compat.c cc88f92  pc_stubs.c 5efe99c
+  vita_log.c/.h 95566d8  disc_probe.c/.h cc88f92  vita_compat.h cc88f92
+Headers (vita_platform.h pad_mapping.h pad_vita.h melee_save_compat.h
+opening_timeline.h vita_build_label.h heap.h jpeg_hw.h opening_*.h) from
+platforms/vita/game/ on the same branch.
+Not imported (renderer-bound): gx.c gx_render.c gxm_game.c gx_submit.c gx_decoder.c
+texture_atlas.c gxr_shader_cache.c probes, profiler_live.c, updater/.

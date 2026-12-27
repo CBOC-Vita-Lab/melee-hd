@@ -1,0 +1,4 @@
+# The only race the design allows (docs/DRAW_PREP.md, "Hand-over"): the game thread rebuilds or dirties a joint during the walk while the
+# worker may be reading that joint's numbers. Named by its WRITER, so any other race with the worker is still reported.
+race:HSD_JObjSetupMatrixSub
+race:mark_dirty

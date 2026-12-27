@@ -1,0 +1,32 @@
+{
+  "name": "Super Smash Bros. Melee HD",
+  "titleId": "MLHD00001",
+  "vpk": "Melee-HD-Vita.vpk",
+  "vpkSha256": "b509d2bec5f32e14bcbbc8780cfde4eec3435aebf40d35f26e4137a49c242cbc",
+  "copy": [],
+  "needs": [
+    {
+      "id": "game",
+      "type": "gc-disc",
+      "label": "Your Super Smash Bros. Melee disc (GameCube, USA, version 1.02)",
+      "help": "ISO, RVZ, CISO, GCZ or an extracted folder. Only the USA 1.02 disc (GALE01) works",
+      "gameId": "GALE01",
+      "revision": 2,
+      "to": "ux0:data/melee-hd/game"
+    },
+    {
+      "id": "shader",
+      "type": "shader-compiler"
+    }
+  ],
+  "keep": [
+    "ux0:data/melee-hd/save",
+    "ux0:data/melee-hd/online",
+    "ux0:data/melee-hd/settings.bin",
+    "ux0:data/melee-hd/control-settings.bin",
+    "ux0:data/melee-hd/config.txt",
+    "ux0:data/melee-hd/textures",
+    "ux0:data/melee-hd/overlay",
+    "ux0:data/melee-hd/art"
+  ]
+}

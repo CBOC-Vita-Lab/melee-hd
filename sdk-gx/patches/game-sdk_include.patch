@@ -1,0 +1,62 @@
+--- a/src/sdk_include/dolphin/gx/GXVert.h	2026-12-13 14:06:20.750471117 -0500
++++ b/src/sdk_include/dolphin/gx/GXVert.h	2026-12-13 14:22:45.692746596 -0500
+@@ -29,6 +29,13 @@
+ #define GXWGFifo (*(volatile PPCWGPipe *)GXFIFO_ADDR)
+ #endif
+ 
++#if defined(PORT_GX)
++#include "gx_port.h" /* sdk-gx/include: the write-gather pipe is a host FIFO (GX_WGPUT_*) */
++#define GXV_PUT(T, v) GX_WGPUT_##T(v)
++#else
++#define GXV_PUT(T, v) (GXWGFifo.T = (v))
++#endif
++
+ #if DEBUG
+ 
+ // external functions
+@@ -45,22 +52,22 @@
+ // inline functions
+ 
+ #define FUNC_1PARAM(name, T) \
+-static inline void name##1##T(T x) { GXWGFifo.T = x; }
++static inline void name##1##T(T x) { GXV_PUT(T, x); }
+ 
+ #define FUNC_2PARAM(name, T) \
+-static inline void name##2##T(T x, T y) { GXWGFifo.T = x; GXWGFifo.T = y; }
++static inline void name##2##T(T x, T y) { GXV_PUT(T, x); GXV_PUT(T, y); }
+ 
+ #define FUNC_3PARAM(name, T) \
+-static inline void name##3##T(T x, T y, T z) { GXWGFifo.T = x; GXWGFifo.T = y; GXWGFifo.T = z; }
++static inline void name##3##T(T x, T y, T z) { GXV_PUT(T, x); GXV_PUT(T, y); GXV_PUT(T, z); }
+ 
+ #define FUNC_4PARAM(name, T) \
+-static inline void name##4##T(T x, T y, T z, T w) { GXWGFifo.T = x; GXWGFifo.T = y; GXWGFifo.T = z; GXWGFifo.T = w; }
++static inline void name##4##T(T x, T y, T z, T w) { GXV_PUT(T, x); GXV_PUT(T, y); GXV_PUT(T, z); GXV_PUT(T, w); }
+ 
+ #define FUNC_INDEX8(name) \
+-static inline void name##1x8(u8 x) { GXWGFifo.u8 = x; }
++static inline void name##1x8(u8 x) { GXV_PUT(u8, x); }
+ 
+ #define FUNC_INDEX16(name) \
+-static inline void name##1x16(u16 x) { GXWGFifo.u16 = x; }
++static inline void name##1x16(u16 x) { GXV_PUT(u16, x); }
+ 
+ #endif
+ 
+--- a/src/sdk_include/dolphin/gx/GXGeometry.h	2026-12-13 14:06:20.750471117 -0500
++++ b/src/sdk_include/dolphin/gx/GXGeometry.h	2026-12-13 14:22:45.692874656 -0500
+@@ -8,7 +8,14 @@
+ extern "C" {
+ #endif
+ 
++#if defined(PORT_GX)
++#include "gxglue.h"
++/* retail GXSetArray has no size / byte order: the glue takes the byte order per array (default big-endian guest data) */
++#define GXSETARRAY(attr, data, size, stride, le) \
++    do { GXSetArray((attr), (data), (stride)); gxglue_set_array_le(GXGLUE_ARRAY_INDEX(attr), (le)); } while (0)
++#else
+ #define GXSETARRAY(attr, data, size, stride, le) GXSetArray((attr), (data), (stride))
++#endif
+ 
+ void GXSetVtxDesc(GXAttr attr, GXAttrType type);
+ void GXSetVtxDescv(const GXVtxDescList *attrPtr);

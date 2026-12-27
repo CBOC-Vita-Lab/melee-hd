@@ -1,0 +1,2258 @@
+From 9adecd5973a7feee98cd7e9165acb4dc464ebbd3 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:08:59 -0500
+Subject: [PATCH 12/13] fix(vitaGL): port the Strikers v2.2 and Galaxy 3.2.3
+ safety and frame-time fixes
+
+Per-surface MASK_KEEP and MASK_CLIP, last_frame marking of textures kept bound across pictures, bounded
+region clips, shader compile crash sentinel, out-of-memory paths in the GLSL translator, mapped-buffer range
+flushes, GPU timer thread clean-up, display flip validation, 64-byte aligned D-cache flush.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+---
+ source/buffers.c          |  63 +++++---
+ source/custom_shaders.c   | 332 ++++++++++++++++++++++++++++++++++----
+ source/gxm.c              | 112 ++++++++++---
+ source/misc.c             |   3 +
+ source/rt_gpu.c           |  23 ++-
+ source/shared.h           |  30 ++++
+ source/tests.c            | 293 ++++++++++++++++++++++++++-------
+ source/textures.c         |  12 +-
+ source/utils/glsl_utils.c |  82 +++++++---
+ source/utils/glsl_utils.h |   1 +
+ source/utils/gpu_utils.c  |  46 +++---
+ source/utils/gxm_cache.h  |   5 +
+ source/utils/gxm_utils.h  |  16 +-
+ source/utils/mem_utils.c  |  69 +++++---
+ source/utils/wrcopy.c     |  15 +-
+ source/vitaGL.h           |  12 ++
+ 16 files changed, 909 insertions(+), 205 deletions(-)
+
+diff --git a/source/buffers.c b/source/buffers.c
+index c24759f..87dcc9f 100644
+--- a/source/buffers.c
++++ b/source/buffers.c
+@@ -86,7 +86,7 @@ void reset_queries() {
+ 	queries_buffer = gpu_alloc_mapped_for_cpu(MAX_QUERIES_NUM * 4 * sizeof(uint32_t));
+ 	sceGxmSetVisibilityBuffer(gxm_context, queries_buffer, MAX_QUERIES_NUM * sizeof(uint32_t));
+ 	query_fence.value = 0;
+-	query_fence.address = sceGxmGetNotificationRegion();
++	query_fence.address = sceGxmGetNotificationRegion() + 129; /* word 0 = SceGxm reserved; words 1..128 = rt_gpu.c RT_SLOTS*2 */
+ 	*query_fence.address = 0;
+ 	
+ 	for (GLuint i = 0; i < MAX_QUERIES_NUM; i++) {
+@@ -311,6 +311,9 @@ inline __attribute__((always_inline)) void glGenBuffers(GLsizei n, GLuint *res)
+ 		gpu_buf->last_frame = OBJ_NOT_USED;
+ 		gpu_buf->mapped = GL_FALSE;
+ 		gpu_buf->used_in_precomp = GL_FALSE;
++		gpu_buf->mapped_offs = 0;
++		gpu_buf->mapped_len = 0;
++		gpu_buf->mapped_access = 0;
+ #if !defined(DISABLE_CIRCULAR_POOL)
+ 		gpu_buf->scratch = GL_FALSE;
+ #endif
+@@ -469,6 +472,9 @@ inline void glNamedBufferData(GLuint buffer, GLsizei size, const void *data, GLe
+ 	if (!gpu_buf->ptr) {
+ 		gpu_buf->size = 0;
+ 		gpu_buf->mapped = GL_FALSE;
++		gpu_buf->mapped_offs = 0;
++		gpu_buf->mapped_len = 0;
++		gpu_buf->mapped_access = 0;
+ 		gpu_buf->last_frame = OBJ_NOT_USED;
+ #ifndef SKIP_ERROR_HANDLING
+ 		SET_GL_ERROR(GL_OUT_OF_MEMORY)
+@@ -479,6 +485,9 @@ inline void glNamedBufferData(GLuint buffer, GLsizei size, const void *data, GLe
+ 
+ 	gpu_buf->size = size;
+ 	gpu_buf->mapped = GL_FALSE;
++	gpu_buf->mapped_offs = 0;
++	gpu_buf->mapped_len = 0;
++	gpu_buf->mapped_access = 0;
+ 	gpu_buf->last_frame = OBJ_NOT_USED;
+ 
+ 	if (data) {
+@@ -527,14 +536,14 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
+ 		SET_GL_ERROR(GL_INVALID_OPERATION)
+ 	} else if (!gpu_buf->ptr) {
+ 		SET_GL_ERROR(GL_OUT_OF_MEMORY)
+-	} else if (offset < 0 || size < 0 || offset + size > gpu_buf->size) {
++	} else if (offset < 0 || size < 0 || offset > gpu_buf->size || size > gpu_buf->size - offset) {
+ 		SET_GL_ERROR(GL_INVALID_VALUE)
+ 	} else if (size == 0) {
+ 		vgl_log("%s:%d glNamedBufferSubData called with size 0. Skipping...\n", __FILE__, __LINE__);
+ 		return;
+ 	}
+ #else
+-	if (!gpu_buf || !gpu_buf->ptr || size <= 0)
++	if (!gpu_buf || !gpu_buf->ptr || offset < 0 || size <= 0)
+ 		return;
+ #endif
+ 
+@@ -560,17 +569,14 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
+ #endif
+ 		}
+ 
+-		// Copying up previous data combined to modified data
+-#if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
+-		if (vgl_stream_is_cached_addr(gpu_buf->ptr) || vgl_stream_is_cached_addr(ptr)) {
++		// Copying up previous data combined to modified data (never sceDmacMemcpy behind dirty ARM D-cache)
++		if (vgl_addr_needs_dcache_flush(ptr) || vgl_addr_needs_dcache_flush(gpu_buf->ptr)) {
+ 			if (offset > 0)
+ 				vgl_fast_memcpy(ptr, gpu_buf->ptr, offset);
+ 			vgl_fast_memcpy(ptr + offset, data, size);
+ 			if (gpu_buf->size - size - offset > 0)
+ 				vgl_fast_memcpy(ptr + offset + size, (uint8_t *)gpu_buf->ptr + offset + size, gpu_buf->size - size - offset);
+-		} else
+-#endif
+-		{
++		} else {
+ 			if (offset > 0)
+ 				vgl_memcpy(ptr, gpu_buf->ptr, offset);
+ 			vgl_memcpy(ptr + offset, data, size);
+@@ -667,8 +673,12 @@ inline void *glMapNamedBuffer(GLuint buffer, GLenum access) {
+ #endif
+ 	}
+ 
+-	// FIXME: Current implementation doesn't take into account 'last_frame' state
+ 	gpu_buf->mapped = GL_TRUE;
++	gpu_buf->mapped_offs = 0;
++	gpu_buf->mapped_len = gpu_buf->size > 0 ? (size_t)gpu_buf->size : 0;
++	gpu_buf->mapped_access = (access == GL_READ_ONLY) ? GL_MAP_READ_BIT :
++	                         (access == GL_WRITE_ONLY) ? GL_MAP_WRITE_BIT :
++	                         (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT);
+ 	return gpu_buf->ptr;
+ }
+ 
+@@ -699,7 +709,7 @@ inline void *glMapNamedBufferRange(GLuint buffer, GLintptr offset, GLsizeiptr le
+ 		SET_GL_ERROR_WITH_RET(GL_INVALID_OPERATION, NULL)
+ 	} else if (!gpu_buf->ptr) {
+ 		SET_GL_ERROR_WITH_RET(GL_OUT_OF_MEMORY, NULL)
+-	} else if (offset < 0 || offset + length > gpu_buf->size) {
++	} else if (offset < 0 || length < 0 || offset > gpu_buf->size || length > gpu_buf->size - offset) {
+ 		SET_GL_ERROR_WITH_RET(GL_INVALID_VALUE, NULL)
+ 	}
+ #else
+@@ -707,8 +717,10 @@ inline void *glMapNamedBufferRange(GLuint buffer, GLintptr offset, GLsizeiptr le
+ 		return NULL;
+ #endif
+ 
+-	// FIXME: Current implementation doesn't take into account 'last_frame' state
+ 	gpu_buf->mapped = GL_TRUE;
++	gpu_buf->mapped_offs = offset > 0 ? (size_t)offset : 0;
++	gpu_buf->mapped_len = length > 0 ? (size_t)length : 0;
++	gpu_buf->mapped_access = access;
+ 	return (void *)((uint8_t *)gpu_buf->ptr + offset);
+ }
+ 
+@@ -740,15 +752,30 @@ inline GLboolean glUnmapNamedBuffer(GLuint buffer) {
+ 	}
+ #endif
+ 
++	if (gpu_buf->mapped_access & GL_MAP_WRITE_BIT) {
++		if (gpu_buf->used_in_precomp) {
++			vgl_precomp_direct_flush();
++			gpu_buf->used_in_precomp = GL_FALSE;
++		}
++		if (gpu_buf->ptr && gpu_buf->size > 0 && gpu_buf->mapped_len > 0 && gpu_buf->mapped_offs < (size_t)gpu_buf->size) {
++			size_t flush_len = gpu_buf->mapped_len;
++			size_t max_len = (size_t)gpu_buf->size - gpu_buf->mapped_offs;
++			if (flush_len > max_len)
++				flush_len = max_len;
++			void *dst = (uint8_t *)gpu_buf->ptr + gpu_buf->mapped_offs;
+ #if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
+-	if (vgl_stream_is_cached_addr(gpu_buf->ptr))
+-		vglStreamMarkDirty(gpu_buf->ptr, (size_t)gpu_buf->size);
+-	else
++			if (vgl_stream_is_cached_addr(dst))
++				vglStreamMarkDirty(dst, flush_len);
++			else
+ #endif
+-	if (gpu_buf->ptr && gpu_buf->size > 0 && vgl_addr_needs_dcache_flush(gpu_buf->ptr))
+-		vgl_dcache_flush(gpu_buf->ptr, (size_t)gpu_buf->size);
+-	gpu_buf->last_frame = OBJ_NOT_USED;
++			if (vgl_addr_needs_dcache_flush(dst))
++				vgl_dcache_flush(dst, flush_len);
++		}
++	}
+ 	gpu_buf->mapped = GL_FALSE;
++	gpu_buf->mapped_offs = 0;
++	gpu_buf->mapped_len = 0;
++	gpu_buf->mapped_access = 0;
+ 	return GL_TRUE;
+ }
+ 
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index 4c1010c..ef26495 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -1421,16 +1421,181 @@ static GLboolean load_shader_cache_path(const char *fname, shader *s, GLboolean
+ }
+ #endif
+ 
+-static const SceGxmProgram *vgl_shark_compile_with_retry(const char *src, uint32_t *out_size, shark_type stype, int32_t use_fp, int32_t use_fi) {
++#ifdef HAVE_SHADER_CACHE
++// 2-strike SceShaccCg crash sentinel (called only under vgl_compiler_lock() on uncached compiles).
++// Strike 1 marks the key suspect and retries with SHARK_OPT_SAFE + FP32; Strike 2 permanently blacklists it.
++#define VGL_SENTINEL_BAD_MAX 64
++static GLboolean vgl_sentinel_ready = GL_FALSE;
++static char vgl_sentinel_bad[VGL_SENTINEL_BAD_MAX][17];
++static int vgl_sentinel_bad_n = 0;
++static char vgl_sentinel_suspect[17] = {0};
++
++static GLboolean vgl_is_hex_char(char c) {
++	return ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')) ? GL_TRUE : GL_FALSE;
++}
++
++static GLboolean vgl_is_hex16(const char *p) {
++	for (int i = 0; i < 16; i++) {
++		if (!vgl_is_hex_char(p[i]))
++			return GL_FALSE;
++	}
++	return GL_TRUE;
++}
++
++static int vgl_sentinel_read_key(const char *path, char out[17]) {
++	SceUID f = sceIoOpen(path, SCE_O_RDONLY, 0777);
++	if (f < 0)
++		return 0;
++	char buf[32];
++	int n = sceIoRead(f, buf, sizeof(buf) - 1);
++	sceIoClose(f);
++	if (n < 16 || !vgl_is_hex16(buf))
++		return 0;
++	memcpy(out, buf, 16);
++	out[16] = 0;
++	return 1;
++}
++
++static void vgl_sentinel_write_key(const char *path, const char key[17]) {
++	SceUID f = sceIoOpen(path, SCE_O_CREAT | SCE_O_WRONLY | SCE_O_TRUNC, 0777);
++	if (f < 0 && vgl_shader_cache_path[0]) {
++		sceIoMkdir(vgl_shader_cache_path, 0777);
++		f = sceIoOpen(path, SCE_O_CREAT | SCE_O_WRONLY | SCE_O_TRUNC, 0777);
++	}
++	if (f >= 0) {
++		sceIoWrite(f, key, 16);
++		(void)sceIoSyncByFd(f, 0);
++		sceIoClose(f);
++	}
++}
++
++static void vgl_sentinel_init_locked(void) {
++	if (vgl_sentinel_ready || !vgl_shader_cache_path[0])
++		return;
++	vgl_sentinel_ready = GL_TRUE;
++	char p_bad[280], p_comp[280], p_susp[280];
++	snprintf(p_bad, sizeof(p_bad), "%s/GXM_BAD", vgl_shader_cache_path);
++	snprintf(p_comp, sizeof(p_comp), "%s/GXM_COMPILING", vgl_shader_cache_path);
++	snprintf(p_susp, sizeof(p_susp), "%s/GXM_SUSPECT", vgl_shader_cache_path);
++	SceUID fb = sceIoOpen(p_bad, SCE_O_RDONLY, 0777);
++	if (fb >= 0) {
++		char buf[1200];
++		int n = sceIoRead(fb, buf, sizeof(buf) - 1);
++		sceIoClose(fb);
++		if (n > 0) {
++			buf[n] = 0;
++			char *q = buf;
++			while (*q && vgl_sentinel_bad_n < VGL_SENTINEL_BAD_MAX) {
++				while (*q == '\n' || *q == '\r' || *q == ' ') q++;
++				if (!*q) break;
++				char *eol = q;
++				while (*eol && *eol != '\n' && *eol != '\r') eol++;
++				if ((eol - q) >= 16 && vgl_is_hex16(q)) {
++					memcpy(vgl_sentinel_bad[vgl_sentinel_bad_n], q, 16);
++					vgl_sentinel_bad[vgl_sentinel_bad_n][16] = 0;
++					vgl_sentinel_bad_n++;
++				}
++				q = eol;
++			}
++		}
++	}
++	vgl_sentinel_read_key(p_susp, vgl_sentinel_suspect);
++	char crashed[17];
++	if (vgl_sentinel_read_key(p_comp, crashed)) {
++		sceIoRemove(p_comp);
++		if (vgl_sentinel_suspect[0] && memcmp(vgl_sentinel_suspect, crashed, 16) == 0) {
++			sceIoRemove(p_susp);
++			vgl_sentinel_suspect[0] = 0;
++			if (vgl_sentinel_bad_n < VGL_SENTINEL_BAD_MAX) {
++				memcpy(vgl_sentinel_bad[vgl_sentinel_bad_n++], crashed, 17);
++				SceUID fa = sceIoOpen(p_bad, SCE_O_CREAT | SCE_O_WRONLY | SCE_O_APPEND, 0777);
++				if (fa >= 0) {
++					char line[18];
++					memcpy(line, crashed, 16);
++					line[16] = '\n';
++					sceIoWrite(fa, line, 17);
++					(void)sceIoSyncByFd(fa, 0);
++					sceIoClose(fa);
++				}
++			}
++			vgl_log("[vitaGL] 2-strike shader blacklist: %s (skipped on future boots)\n", crashed);
++		} else {
++			memcpy(vgl_sentinel_suspect, crashed, 17);
++			vgl_sentinel_write_key(p_susp, crashed);
++			vgl_log("[vitaGL] 1-strike shader suspect: %s (retrying once with SAFE+FP32)\n", crashed);
++		}
++	}
++}
++
++static GLboolean vgl_sentinel_key_from_fname(const char *fname, char out[17]) {
++	if (!fname)
++		return GL_FALSE;
++	const char *slash = strrchr(fname, '/');
++	const char *base = slash ? slash + 1 : fname;
++	int len = 0;
++	while (len < 16 && vgl_is_hex_char(base[len]))
++		len++;
++	if (len == 0 || (base[len] != '\0' && base[len] != '.'))
++		return GL_FALSE;
++	int pad = 16 - len;
++	for (int i = 0; i < pad; i++)
++		out[i] = '0';
++	for (int i = 0; i < len; i++) {
++		char c = base[i];
++		out[pad + i] = (c >= 'a' && c <= 'f') ? (char)(c - 'a' + 'A') : c;
++	}
++	out[16] = 0;
++	return GL_TRUE;
++}
++
++static GLboolean vgl_sentinel_is_bad_locked(const char key[17]) {
++	for (int i = 0; i < vgl_sentinel_bad_n; i++) {
++		if (memcmp(vgl_sentinel_bad[i], key, 16) == 0)
++			return GL_TRUE;
++	}
++	return GL_FALSE;
++}
++
++static GLboolean vgl_sentinel_is_suspect_locked(const char key[17]) {
++	return (vgl_sentinel_suspect[0] && memcmp(vgl_sentinel_suspect, key, 16) == 0) ? GL_TRUE : GL_FALSE;
++}
++
++static void vgl_sentinel_begin_locked(const char key[17]) {
++	if (!vgl_shader_cache_path[0])
++		return;
++	char p_comp[280];
++	snprintf(p_comp, sizeof(p_comp), "%s/GXM_COMPILING", vgl_shader_cache_path);
++	vgl_sentinel_write_key(p_comp, key);
++}
++
++static void vgl_sentinel_end_locked(const char key[17], GLboolean succeeded) {
++	if (!vgl_shader_cache_path[0])
++		return;
++	char p_comp[280];
++	snprintf(p_comp, sizeof(p_comp), "%s/GXM_COMPILING", vgl_shader_cache_path);
++	sceIoRemove(p_comp);
++	if (succeeded && vgl_sentinel_suspect[0] && memcmp(vgl_sentinel_suspect, key, 16) == 0) {
++		char p_susp[280];
++		snprintf(p_susp, sizeof(p_susp), "%s/GXM_SUSPECT", vgl_shader_cache_path);
++		sceIoRemove(p_susp);
++		vgl_sentinel_suspect[0] = 0;
++	}
++}
++#endif
++
++static const SceGxmProgram *vgl_shark_compile_with_retry(const char *src, uint32_t *out_size, shark_type stype, int32_t use_fp, int32_t use_fi, GLboolean safe_only) {
+ 	if (!src || !out_size)
+ 		return NULL;
+ 	const uint32_t src_len = (uint32_t)strlen(src);
+-	*out_size = src_len;
+-	const SceGxmProgram *output = shark_compile_shader_extended(src, out_size, stype, compiler_opts, compiler_fastmath, use_fp, use_fi);
+-	if (output && *out_size)
+-		return output;
++	const SceGxmProgram *output = NULL;
++	if (!safe_only) {
++		*out_size = src_len;
++		output = shark_compile_shader_extended(src, out_size, stype, compiler_opts, compiler_fastmath, use_fp, use_fi);
++		if (output && *out_size)
++			return output;
++	}
+ 
+-	/* On spill / warning 7203 / optimizer failure: prepend #pragma warning (disable:7203) and retry, then fall back to opt=1 (SHARK_OPT_SAFE) + FP32. */
++	/* On spill / warning 7203 / optimizer failure: prepend #pragma warning (disable:7203) and retry, then fall back to SHARK_OPT_SAFE + full FP32 (0, 0, 0). */
+ 	static const char kDisable7203[] = "#pragma warning (disable:7203)\n";
+ 	const GLboolean has_pragma = strncmp(src, kDisable7203, sizeof(kDisable7203) - 1) == 0;
+ 	const char *retry_src = src;
+@@ -1448,7 +1613,7 @@ static const SceGxmProgram *vgl_shark_compile_with_retry(const char *src, uint32
+ 		}
+ 	}
+ 
+-	if (prefixed && compiler_opts != SHARK_OPT_SAFE) {
++	if (!safe_only && prefixed && compiler_opts != SHARK_OPT_SAFE) {
+ #ifdef HAVE_SHARK_LOG
+ 		if (shark_log) {
+ 			vgl_free(shark_log);
+@@ -1459,7 +1624,7 @@ static const SceGxmProgram *vgl_shark_compile_with_retry(const char *src, uint32
+ 		*out_size = retry_len;
+ 		output = shark_compile_shader_extended(retry_src, out_size, stype, compiler_opts, compiler_fastmath, use_fp, use_fi);
+ 	}
+-	if ((!output || !*out_size) && (compiler_opts != SHARK_OPT_SAFE || use_fp || prefixed)) {
++	if ((!output || !*out_size) && (safe_only || compiler_opts != SHARK_OPT_SAFE || compiler_fastmath || use_fp || use_fi || prefixed)) {
+ #ifdef HAVE_SHARK_LOG
+ 		if (shark_log) {
+ 			vgl_free(shark_log);
+@@ -1468,7 +1633,7 @@ static const SceGxmProgram *vgl_shark_compile_with_retry(const char *src, uint32
+ #endif
+ 		shark_clear_output();
+ 		*out_size = retry_len;
+-		output = shark_compile_shader_extended(retry_src, out_size, stype, SHARK_OPT_SAFE, compiler_fastmath, 0, use_fi);
++		output = shark_compile_shader_extended(retry_src, out_size, stype, SHARK_OPT_SAFE, 0, 0, 0);
+ 	}
+ 	if (prefixed)
+ 		free(prefixed);
+@@ -1506,7 +1671,23 @@ static inline __attribute__((always_inline)) void compile_shader(shader *s, GLbo
+ 	const GLboolean force_fp32 = s->force_fp32;
+ 	const int32_t use_fp = (is_frag && !force_fp32) ? (compiler_fastprecision || compiler_frag_fastprecision) : 0;
+ 	const int32_t use_fi = force_fp32 ? 0 : (is_frag ? (compiler_fastint || compiler_frag_fastint) : compiler_fastint);
+-	const SceGxmProgram *output = vgl_shark_compile_with_retry((const char *)s->source, &candidate.size, is_frag ? SHARK_FRAGMENT_SHADER : SHARK_VERTEX_SHADER, use_fp, use_fi);
++	GLboolean safe_only = GL_FALSE;
++#ifdef HAVE_SHADER_CACHE
++	char sent_key[17];
++	const GLboolean have_sent = vgl_sentinel_key_from_fname(cache_fname, sent_key);
++	if (have_sent) {
++		vgl_sentinel_init_locked();
++		if (vgl_sentinel_is_bad_locked(sent_key))
++			goto done;
++		safe_only = vgl_sentinel_is_suspect_locked(sent_key);
++		vgl_sentinel_begin_locked(sent_key);
++	}
++#endif
++	const SceGxmProgram *output = vgl_shark_compile_with_retry((const char *)s->source, &candidate.size, is_frag ? SHARK_FRAGMENT_SHADER : SHARK_VERTEX_SHADER, use_fp, use_fi, safe_only);
++#ifdef HAVE_SHADER_CACHE
++	if (have_sent)
++		vgl_sentinel_end_locked(sent_key, (output && candidate.size) ? GL_TRUE : GL_FALSE);
++#endif
+ 	if (output && candidate.size) {
+ 		SceGxmProgram *res = (SceGxmProgram *)vglMalloc(candidate.size);
+ 		if (!res)
+@@ -1595,6 +1776,7 @@ void reset_custom_shaders(void) {
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
+ 	vgl_tex_unit_stale = ~0u;
++	vgl_tex_frame_untouched = ~0u;
+ 	vgl_direct_tex_prog = NULL;
+ 	vgl_direct_tex_prev_ident = 0;
+ }
+@@ -1602,6 +1784,7 @@ void reset_custom_shaders(void) {
+ uint32_t vgl_tex_state_gen = 1;
+ uint32_t vgl_tex_unit_dirty = ~0u;
+ uint32_t vgl_tex_unit_stale = ~0u;
++uint32_t vgl_tex_frame_untouched = ~0u;
+ void *vgl_direct_tex_prog = NULL;
+ uint8_t vgl_direct_tex_prev_ident = 0;
+ 
+@@ -1640,7 +1823,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ 				vglSetTexMagFilter(&tex->gxm_tex, smp->mag_filter);
+ 				vglSetTexUMode(&tex->gxm_tex, smp->u_mode);
+ 				vglSetTexVMode(&tex->gxm_tex, smp->v_mode);
+-				vglSetTexMipmapCount(&tex->gxm_tex, smp->use_mips ? tex->mip_count : 0);
++				vglSetTexMipmapCount(&tex->gxm_tex, smp->use_mips ? tex->mip_count : 1);
+ 				vglSetTexLodBias(&tex->gxm_tex, smp->lod_bias);
+ 				tex->overridden = GL_TRUE;
+ 				if (((SceGxmTextureInternal *)&tex->gxm_tex)->control_words[0] != old_w0)
+@@ -1652,7 +1835,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ 				vglSetTexMagFilter(&tex->gxm_tex, tex->mag_filter);
+ 				vglSetTexUMode(&tex->gxm_tex, tex->u_mode);
+ 				vglSetTexVMode(&tex->gxm_tex, tex->v_mode);
+-				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
++				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 1);
+ 				vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
+ 				tex->overridden = GL_FALSE;
+ 				if (((SceGxmTextureInternal *)&tex->gxm_tex)->control_words[0] != old_w0)
+@@ -1686,7 +1869,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ 				vglSetTexMagFilter(&tex->gxm_tex, smp->mag_filter);
+ 				vglSetTexUMode(&tex->gxm_tex, smp->u_mode);
+ 				vglSetTexVMode(&tex->gxm_tex, smp->v_mode);
+-				vglSetTexMipmapCount(&tex->gxm_tex, smp->use_mips ? tex->mip_count : 0);
++				vglSetTexMipmapCount(&tex->gxm_tex, smp->use_mips ? tex->mip_count : 1);
+ 				tex->overridden = GL_TRUE;
+ 				if (((SceGxmTextureInternal *)&tex->gxm_tex)->control_words[0] != old_w0)
+ 					tex->gxm_tex_ver++;
+@@ -1697,7 +1880,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ 				vglSetTexMagFilter(&tex->gxm_tex, tex->mag_filter);
+ 				vglSetTexUMode(&tex->gxm_tex, tex->u_mode);
+ 				vglSetTexVMode(&tex->gxm_tex, tex->v_mode);
+-				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
++				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 1);
+ 				tex->overridden = GL_FALSE;
+ 				if (((SceGxmTextureInternal *)&tex->gxm_tex)->control_words[0] != old_w0)
+ 					tex->gxm_tex_ver++;
+@@ -1914,7 +2097,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ 				vglSetTexMagFilter(&tex->gxm_tex, smp->mag_filter);
+ 				vglSetTexUMode(&tex->gxm_tex, smp->u_mode);
+ 				vglSetTexVMode(&tex->gxm_tex, smp->v_mode);
+-				vglSetTexMipmapCount(&tex->gxm_tex, smp->use_mips ? tex->mip_count : 0);
++				vglSetTexMipmapCount(&tex->gxm_tex, smp->use_mips ? tex->mip_count : 1);
+ 				vglSetTexLodBias(&tex->gxm_tex, smp->lod_bias);
+ 				tex->overridden = GL_TRUE;
+ 				if (((SceGxmTextureInternal *)&tex->gxm_tex)->control_words[0] != old_w0)
+@@ -1926,7 +2109,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ 				vglSetTexMagFilter(&tex->gxm_tex, tex->mag_filter);
+ 				vglSetTexUMode(&tex->gxm_tex, tex->u_mode);
+ 				vglSetTexVMode(&tex->gxm_tex, tex->v_mode);
+-				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
++				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 1);
+ 				vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
+ 				tex->overridden = GL_FALSE;
+ 				if (((SceGxmTextureInternal *)&tex->gxm_tex)->control_words[0] != old_w0)
+@@ -1960,7 +2143,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ 				vglSetTexMagFilter(&tex->gxm_tex, smp->mag_filter);
+ 				vglSetTexUMode(&tex->gxm_tex, smp->u_mode);
+ 				vglSetTexVMode(&tex->gxm_tex, smp->v_mode);
+-				vglSetTexMipmapCount(&tex->gxm_tex, smp->use_mips ? tex->mip_count : 0);
++				vglSetTexMipmapCount(&tex->gxm_tex, smp->use_mips ? tex->mip_count : 1);
+ 				tex->overridden = GL_TRUE;
+ 				if (((SceGxmTextureInternal *)&tex->gxm_tex)->control_words[0] != old_w0)
+ 					tex->gxm_tex_ver++;
+@@ -1971,7 +2154,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ 				vglSetTexMagFilter(&tex->gxm_tex, tex->mag_filter);
+ 				vglSetTexUMode(&tex->gxm_tex, tex->u_mode);
+ 				vglSetTexVMode(&tex->gxm_tex, tex->v_mode);
+-				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
++				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 1);
+ 				tex->overridden = GL_FALSE;
+ 				if (((SceGxmTextureInternal *)&tex->gxm_tex)->control_words[0] != old_w0)
+ 					tex->gxm_tex_ver++;
+@@ -2221,7 +2404,7 @@ static __attribute__((noinline)) void direct_setup_shader_textures(program *p) {
+ 				vglSetTexMagFilter(&tex->gxm_tex, smp->mag_filter);
+ 				vglSetTexUMode(&tex->gxm_tex, smp->u_mode);
+ 				vglSetTexVMode(&tex->gxm_tex, smp->v_mode);
+-				vglSetTexMipmapCount(&tex->gxm_tex, smp->use_mips ? tex->mip_count : 0);
++				vglSetTexMipmapCount(&tex->gxm_tex, smp->use_mips ? tex->mip_count : 1);
+ 				vglSetTexLodBias(&tex->gxm_tex, smp->lod_bias);
+ 				tex->overridden = GL_TRUE;
+ 				if (((SceGxmTextureInternal *)&tex->gxm_tex)->control_words[0] != old_w0)
+@@ -2233,7 +2416,7 @@ static __attribute__((noinline)) void direct_setup_shader_textures(program *p) {
+ 				vglSetTexMagFilter(&tex->gxm_tex, tex->mag_filter);
+ 				vglSetTexUMode(&tex->gxm_tex, tex->u_mode);
+ 				vglSetTexVMode(&tex->gxm_tex, tex->v_mode);
+-				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
++				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 1);
+ 				vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
+ 				tex->overridden = GL_FALSE;
+ 				if (((SceGxmTextureInternal *)&tex->gxm_tex)->control_words[0] != old_w0)
+@@ -2273,7 +2456,7 @@ static __attribute__((noinline)) void direct_setup_shader_textures(program *p) {
+ 					vglSetTexMagFilter(&tex->gxm_tex, smp->mag_filter);
+ 					vglSetTexUMode(&tex->gxm_tex, smp->u_mode);
+ 					vglSetTexVMode(&tex->gxm_tex, smp->v_mode);
+-					vglSetTexMipmapCount(&tex->gxm_tex, smp->use_mips ? tex->mip_count : 0);
++					vglSetTexMipmapCount(&tex->gxm_tex, smp->use_mips ? tex->mip_count : 1);
+ 					tex->overridden = GL_TRUE;
+ 					if (((SceGxmTextureInternal *)&tex->gxm_tex)->control_words[0] != old_w0)
+ 						tex->gxm_tex_ver++;
+@@ -2284,7 +2467,7 @@ static __attribute__((noinline)) void direct_setup_shader_textures(program *p) {
+ 					vglSetTexMagFilter(&tex->gxm_tex, tex->mag_filter);
+ 					vglSetTexUMode(&tex->gxm_tex, tex->u_mode);
+ 					vglSetTexVMode(&tex->gxm_tex, tex->v_mode);
+-					vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
++					vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 1);
+ 					tex->overridden = GL_FALSE;
+ 					if (((SceGxmTextureInternal *)&tex->gxm_tex)->control_words[0] != old_w0)
+ 						tex->gxm_tex_ver++;
+@@ -2407,6 +2590,51 @@ static inline __attribute__((always_inline)) void direct_sync_textures(program *
+ 	const uint32_t mask = p->texunit_mask;
+ 	if (!mask)
+ 		return;
++#ifndef TEXTURES_SPEEDHACK
++	const uint32_t unt = vgl_tex_frame_untouched & mask;
++	if (__builtin_expect(unt != 0, 0)) {
++		if (__builtin_expect(p->direct_tex_identity, 1)) {
++			uint32_t rem = unt;
++			do {
++				uint32_t u = (uint32_t)__builtin_ctz(rem);
++				rem &= rem - 1;
++				texture_slots[texture_units[u].tex_id[tex2d_override]].last_frame = vgl_framecount;
++			} while (rem);
++		} else {
++			for (int i = 0; i < p->max_frag_texunit_idx; i++) {
++#ifndef SAMPLERS_SPEEDHACK
++				if (p->frag_texunits[i]) {
++#endif
++					const uniform *fu = p->frag_texunits[i];
++					const uint8_t sidx = fu->sampler_index;
++					if (unt & (1u << (sidx & 15u))) {
++						uint8_t tex_type = fu->type == UNIFORM_CUBE_SAMPLER ? 2 : tex2d_override;
++						texture_slots[texture_units[sidx].tex_id[tex_type]].last_frame = vgl_framecount;
++					}
++#ifndef SAMPLERS_SPEEDHACK
++				}
++#endif
++			}
++			if (__builtin_expect(p->max_vert_texunit_idx != 0, 0)) {
++				for (int i = 0; i < p->max_vert_texunit_idx; i++) {
++#ifndef SAMPLERS_SPEEDHACK
++					if (p->vert_texunits[i]) {
++#endif
++						const uniform *vu = p->vert_texunits[i];
++						const uint8_t sidx = vu->sampler_index;
++						if (unt & (1u << (sidx & 15u))) {
++							uint8_t tex_type = vu->type == UNIFORM_CUBE_SAMPLER ? 2 : tex2d_override;
++							texture_slots[texture_units[sidx].tex_id[tex_type]].last_frame = vgl_framecount;
++						}
++#ifndef SAMPLERS_SPEEDHACK
++					}
++#endif
++				}
++			}
++		}
++		vgl_tex_frame_untouched &= ~unt;
++	}
++#endif
+ #ifdef HAVE_GLSL_TEXTURE_SIZE
+ 	const uint8_t ident_ok = 0;
+ #else
+@@ -2753,7 +2981,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ 				vglSetTexMagFilter(&tex->gxm_tex, smp->mag_filter);
+ 				vglSetTexUMode(&tex->gxm_tex, smp->u_mode);
+ 				vglSetTexVMode(&tex->gxm_tex, smp->v_mode);
+-				vglSetTexMipmapCount(&tex->gxm_tex, smp->use_mips ? tex->mip_count : 0);
++				vglSetTexMipmapCount(&tex->gxm_tex, smp->use_mips ? tex->mip_count : 1);
+ 				vglSetTexLodBias(&tex->gxm_tex, smp->lod_bias);
+ 				tex->overridden = GL_TRUE;
+ 				if (((SceGxmTextureInternal *)&tex->gxm_tex)->control_words[0] != old_w0)
+@@ -2765,7 +2993,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ 				vglSetTexMagFilter(&tex->gxm_tex, tex->mag_filter);
+ 				vglSetTexUMode(&tex->gxm_tex, tex->u_mode);
+ 				vglSetTexVMode(&tex->gxm_tex, tex->v_mode);
+-				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
++				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 1);
+ 				vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
+ 				tex->overridden = GL_FALSE;
+ 				if (((SceGxmTextureInternal *)&tex->gxm_tex)->control_words[0] != old_w0)
+@@ -2799,7 +3027,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ 				vglSetTexMagFilter(&tex->gxm_tex, smp->mag_filter);
+ 				vglSetTexUMode(&tex->gxm_tex, smp->u_mode);
+ 				vglSetTexVMode(&tex->gxm_tex, smp->v_mode);
+-				vglSetTexMipmapCount(&tex->gxm_tex, smp->use_mips ? tex->mip_count : 0);
++				vglSetTexMipmapCount(&tex->gxm_tex, smp->use_mips ? tex->mip_count : 1);
+ 				tex->overridden = GL_TRUE;
+ 				if (((SceGxmTextureInternal *)&tex->gxm_tex)->control_words[0] != old_w0)
+ 					tex->gxm_tex_ver++;
+@@ -2810,7 +3038,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ 				vglSetTexMagFilter(&tex->gxm_tex, tex->mag_filter);
+ 				vglSetTexUMode(&tex->gxm_tex, tex->u_mode);
+ 				vglSetTexVMode(&tex->gxm_tex, tex->v_mode);
+-				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
++				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 1);
+ 				tex->overridden = GL_FALSE;
+ 				if (((SceGxmTextureInternal *)&tex->gxm_tex)->control_words[0] != old_w0)
+ 					tex->gxm_tex_ver++;
+@@ -3588,6 +3816,8 @@ GLuint glCreateProgram(void) {
+ 				progs[i].ffp_binds[j] = NULL;
+ 			}
+ #endif
++			progs[i].fprog = NULL;
++			progs[i].vprog = NULL;
+ 			progs[i].vshader = NULL;
+ 			progs[i].fshader = NULL;
+ 			progs[i].vert_uniforms = NULL;
+@@ -3684,12 +3914,17 @@ void glProgramBinary(GLuint prog, GLenum binaryFormat, const void *binary, GLsiz
+ void glDeleteProgram(GLuint prog) {
+ 	THREAD_SAFE()
+ 
++	if (!prog || prog > MAX_CUSTOM_PROGRAMS)
++		return;
++	if (cur_program == prog)
++		cur_program = 0;
++
+ 	// Grabbing passed program
+ 	program *p = &progs[prog - 1];
+ 
+ 	// Releasing both vertex and fragment programs from sceGxmShaderPatcher
+ 	if (p->status) {
+-		sceGxmFinish(gxm_context);
++		vglSubmitWithoutSwap();
+ 		vgl_precomp_direct_flush();
+ #ifdef GXM_STATE_CACHE
+ 		gxm_sc_reset();
+@@ -3701,19 +3936,25 @@ void glDeleteProgram(GLuint prog) {
+ 			vgl_tex_unit_stale = ~0u;
+ 		}
+ 		vgl_reset_draw_caches(p);
++		p->fprog = NULL;
++		p->vprog = NULL;
+ 		p->unif_vsize = 0;
+ 		p->unif_fsize = 0;
+ 		if (p->vert_uniforms) {
+ 			vgl_free(p->vert_uniforms);
++			p->vert_uniforms = NULL;
+ 		}
+ 		if (p->unif_vbuffer) {
+ 			vgl_free(p->unif_vbuffer);
++			p->unif_vbuffer = NULL;
+ 		}
+ 		if (p->frag_uniforms) {
+ 			vgl_free(p->frag_uniforms);
++			p->frag_uniforms = NULL;
+ 		}
+ 		if (p->unif_fbuffer) {
+ 			vgl_free(p->unif_fbuffer);
++			p->unif_fbuffer = NULL;
+ 		}
+ 		while (p->vert_ubos) {
+ 			ubo *old = p->vert_ubos;
+@@ -3727,6 +3968,7 @@ void glDeleteProgram(GLuint prog) {
+ 		}
+ 		if (p->glsl_attr_map) {
+ 			vgl_free(p->glsl_attr_map);
++			p->glsl_attr_map = NULL;
+ 		}
+ 
+ 		// Checking if attached shaders are marked for deletion and should be deleted
+@@ -3735,12 +3977,14 @@ void glDeleteProgram(GLuint prog) {
+ 			if (p->vshader->dirty && p->vshader->ref_counter == 0) {
+ 				release_shader(p->vshader);
+ 			}
++			p->vshader = NULL;
+ 		}
+ 		if (p->fshader) {
+ 			p->fshader->ref_counter--;
+ 			if (p->fshader->dirty && p->fshader->ref_counter == 0) {
+ 				release_shader(p->fshader);
+ 			}
++			p->fshader = NULL;
+ 		}
+ 	}
+ 	if (p->status) --program_slots_used;
+@@ -4302,6 +4546,12 @@ void vglUseProgramClean(GLuint prog, uint8_t dirty_stages) {
+ 				vgl_def_vert_buf_size = p->unif_vsize;
+ 				sceGxmSetVertexDefaultUniformBuffer(gxm_context, p->ring_v);
+ 				dirty_shader_vert_unifs = GL_FALSE;
++#ifdef HAVE_FFP_SHADER_SUPPORT
++				if (!p->ffp_binds[FFP_MVP_MATRIX] && !p->ffp_binds[FFP_MV_MATRIX] && !p->ffp_binds[FFP_NORMAL_MATRIX])
++					dirty_vert_unifs = GL_FALSE;
++#else
++				dirty_vert_unifs = GL_FALSE;
++#endif
+ 				vgl_dc_stats[3]++;
+ 			} else {
+ 				dirty_shader_vert_unifs = GL_TRUE;
+@@ -5738,7 +5988,14 @@ void vglUseLowPrecisionFragmentOnly(GLboolean val) {
+  * Returns 0 when both entries are in the cache afterwards (written now or there before), a bitmask of 1 (vertex) | 2 (fragment) with
+  * bit 8 set (0x100) when a compile failed or a file could not be written, and -1 when this cannot run (no cache, the compiler is not
+  * online, vglEnableAsyncCompiler was not called). *compiled (if given) is how many compiles were made (0..2). */
++#ifdef GXV_SHADER_CACHE_READER
++extern int hd_shaderpack_has_path(const char *path) __attribute__((weak));
++#endif
+ static GLboolean async_cache_has(const char *fname) {
++#ifdef GXV_SHADER_CACHE_READER
++	if (hd_shaderpack_has_path && glsl_sema_mode == VGL_MODE_GLOBAL && hd_shaderpack_has_path(fname))
++		return GL_TRUE;
++#endif
+ 	SceUID f = sceIoOpen(fname, SCE_O_RDONLY, 0777);
+ 	if (f < 0)
+ 		return GL_FALSE;
+@@ -5768,7 +6025,22 @@ static GLboolean async_compile_to_cache(shader *s, const char *fname) {
+ 	const GLboolean force_fp32 = s->force_fp32;
+ 	const int32_t use_fp = (is_frag && !force_fp32) ? (compiler_fastprecision || compiler_frag_fastprecision) : 0;
+ 	const int32_t use_fi = force_fp32 ? 0 : (is_frag ? (compiler_fastint || compiler_frag_fastint) : compiler_fastint);
+-	const SceGxmProgram *output = vgl_shark_compile_with_retry((const char *)s->source, &candidate.size, is_frag ? SHARK_FRAGMENT_SHADER : SHARK_VERTEX_SHADER, use_fp, use_fi);
++	GLboolean safe_only = GL_FALSE;
++	char sent_key[17];
++	const GLboolean have_sent = vgl_sentinel_key_from_fname(fname, sent_key);
++	const SceGxmProgram *output = NULL;
++	if (have_sent) {
++		vgl_sentinel_init_locked();
++		if (vgl_sentinel_is_bad_locked(sent_key)) {
++			goto async_compile_done;
++		}
++		safe_only = vgl_sentinel_is_suspect_locked(sent_key);
++		vgl_sentinel_begin_locked(sent_key);
++	}
++	output = vgl_shark_compile_with_retry((const char *)s->source, &candidate.size, is_frag ? SHARK_FRAGMENT_SHADER : SHARK_VERTEX_SHADER, use_fp, use_fi, safe_only);
++	if (have_sent)
++		vgl_sentinel_end_locked(sent_key, (output && candidate.size) ? GL_TRUE : GL_FALSE);
++async_compile_done:
+ 	if (output && candidate.size) {
+ 		SceGxmProgram *res = (SceGxmProgram *)malloc(candidate.size);
+ 		if (res) {
+@@ -5865,12 +6137,12 @@ int vglCompileShaderPairToCache(const char *vs_src, const char *fs_src, GLboolea
+ 		int n = 0;
+ 		if (!have_v) {
+ 			n++;
+-			if (!async_compile_to_cache(&vs, vert_fname))
++			if (!vs.source || !async_compile_to_cache(&vs, vert_fname))
+ 				result |= 1 | 0x100;
+ 		}
+ 		if (!have_f) {
+ 			n++;
+-			if (!async_compile_to_cache(&fs, frag_fname))
++			if (!fs.source || !async_compile_to_cache(&fs, frag_fname))
+ 				result |= 2 | 0x100;
+ 		}
+ 		if (compiled)
+diff --git a/source/gxm.c b/source/gxm.c
+index 3ad5aca..325515f 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -145,6 +145,7 @@ GLboolean dirty_query = GL_FALSE; // Flag whether occlusion queries needs result
+ static GLboolean needs_end_scene = GL_FALSE; // Flag for gxm end scene requirement at scene reset
+ GLboolean needs_scene_reset = GL_TRUE; // Flag for when a scene reset is required
+ static GLboolean scene_not_flushed = GL_FALSE; // Flag for when a scene had been forcibly flushed as last operation
++static GLboolean vgl_display_depth_stored = GL_FALSE; // Whether previous display scene stored depth/stencil+mask
+ GLboolean is_gxm_state_safe = GL_TRUE;
+ #ifdef MASK_SKIP
+ GLboolean vgl_mask_skip_next = GL_FALSE; // tests.c update_scissor_test: the scene began without loading its mask
+@@ -510,6 +511,12 @@ static void shader_patcher_host_free_cb(void *user_data, void *mem) {
+ 	vgl_free(mem);
+ }
+ 
++static volatile uint32_t vgl_display_flip_failures = 0;
++
++uint32_t vglGetDisplayFlipFailures(void) {
++	return __atomic_load_n(&vgl_display_flip_failures, __ATOMIC_RELAXED);
++}
++
+ // sceDisplay callback
+ static void display_queue_callback(const void *callbackData) {
+ 	// Populating sceDisplay framebuffer parameters
+@@ -539,7 +546,8 @@ static void display_queue_callback(const void *callbackData) {
+ 		vgl_display_cb(cb_data->addr);
+ 
+ 	// Setting sceDisplay framebuffer
+-	sceDisplaySetFrameBuf(&display_fb, SCE_DISPLAY_SETBUF_NEXTFRAME);
++	if (sceDisplaySetFrameBuf(&display_fb, SCE_DISPLAY_SETBUF_NEXTFRAME) < 0)
++		__atomic_fetch_add(&vgl_display_flip_failures, 1u, __ATOMIC_RELAXED);
+ 
+ 	// Performing VSync if enabled
+ 	if (vsync_interval)
+@@ -644,6 +652,7 @@ int garbage_collector(unsigned int args, void *arg) {
+ }
+ 
+ GLboolean vgl_lazy_shader_compiler = GL_FALSE;
++static GLboolean vgl_compiler_init_failed = GL_FALSE;
+ 
+ void vglSetLazyShaderCompiler(GLboolean enable) {
+ 	vgl_lazy_shader_compiler = enable ? GL_TRUE : GL_FALSE;
+@@ -653,9 +662,6 @@ GLboolean vglHasShaderCompiler(void) {
+ 	return __atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE);
+ }
+ 
+-extern void port_vita_arena_bypass_push(void) __attribute__((weak));
+-extern void port_vita_arena_bypass_pop(void) __attribute__((weak));
+-
+ GLboolean start_shader_compiler(void) {
+ 	if (__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE))
+ 		return GL_TRUE;
+@@ -675,7 +681,10 @@ GLboolean start_shader_compiler(void) {
+ 		shark_install_log_cb(shark_log_cb);
+ 		shark_set_warnings_level(SHARK_WARN_HIGH);
+ #endif
++		__atomic_store_n(&vgl_compiler_init_failed, GL_FALSE, __ATOMIC_RELEASE);
+ 		__atomic_store_n(&is_shark_online, GL_TRUE, __ATOMIC_RELEASE);
++	} else {
++		__atomic_store_n(&vgl_compiler_init_failed, GL_TRUE, __ATOMIC_RELEASE);
+ 	}
+ 
+ 	return online;
+@@ -684,14 +693,16 @@ GLboolean start_shader_compiler(void) {
+ GLboolean vgl_ensure_shader_compiler(void) {
+ 	if (__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE))
+ 		return GL_TRUE;
++	if (__atomic_load_n(&vgl_compiler_init_failed, __ATOMIC_ACQUIRE))
++		return GL_FALSE;
+ 	vgl_compiler_lock();
+ 	GLboolean ok = GL_TRUE;
+-	if (!__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE)) {
+-		if (port_vita_arena_bypass_push)
+-			port_vita_arena_bypass_push();
++	if (__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE)) {
++		ok = GL_TRUE;
++	} else if (__atomic_load_n(&vgl_compiler_init_failed, __ATOMIC_ACQUIRE)) {
++		ok = GL_FALSE;
++	} else {
+ 		ok = start_shader_compiler();
+-		if (port_vita_arena_bypass_pop)
+-			port_vita_arena_bypass_pop();
+ 	}
+ 	vgl_compiler_unlock();
+ 	return ok;
+@@ -718,6 +729,9 @@ void init_gxm(void) {
+ 	sceRazorGpuCaptureEnableSalvage("ux0:data/vitagl_gpucrash.sgx");
+ #endif
+ 
++	// Ensure shader compiler lock exists before any thread can invoke vgl_ensure_shader_compiler()
++	vglShaderCompilerLockInit();
++
+ 	// Initializing runtime shader compiler (unless deferred until first uncached compile)
+ 	if (!vgl_lazy_shader_compiler) {
+ 		start_shader_compiler();
+@@ -903,6 +917,7 @@ GLboolean init_depth_stencil_buffer_ex(uint32_t w, uint32_t h, SceGxmDepthStenci
+ 	// Initializing mask update bit to 1
+ 	vgl_memset(depth_buffer, 0x80, 4 * depth_stencil_samples);
+ #endif
++	vgl_mk_forget(depth_buffer); // Per-surface MASK_KEEP (tests.c): new memory, drop any stale record at this address
+ #endif
+ 
+ 	// Allocating stencil surface
+@@ -954,6 +969,7 @@ void init_display_depth_stencil_surfaces(void) {
+ 		vgl_log("%s:%d Display depth/stencil surface could not be allocated: stopping.\n", __FILE__, __LINE__);
+ 		abort();
+ 	}
++	vgl_display_depth_stored = GL_FALSE;
+ }
+ 
+ void start_shader_patcher(void) {
+@@ -1085,18 +1101,20 @@ void vglResumeUniformPoolScene(GLboolean resume) {
+ 	}
+ 	needs_end_scene = GL_TRUE;
+ 	scene_not_flushed = GL_TRUE;
++	vgl_mk_scene_begin(is_rendering_display ? &gxm_depth_stencil_surface : in_use_framebuffer->depthbuffer_ptr);
+ 	// Restore scissor mask + region clip + raster/depth/stencil/cull/polygon state on the fresh scene.
+ 	update_scissor_test();
+ 	vglSetViewport(gxm_context, x_port, x_scale, y_port, y_scale, z_port, z_scale);
+ #ifndef DISABLE_TILE_CLIPPER
+ 	if (scissor_test_state) {
+-		uint32_t y = region.y;
++		const uint32_t cur_w = is_rendering_display ? DISPLAY_WIDTH : in_use_framebuffer->width;
++		const uint32_t cur_h = is_rendering_display ? DISPLAY_HEIGHT : in_use_framebuffer->height;
++		int32_t clip_y = region.y;
+ #ifndef HAVE_UNFLIPPED_FBOS
+ 		if (!is_rendering_display)
+-			y = region.gl_y > 0 ? region.gl_y : 0;
++			clip_y = region.gl_y > 0 ? region.gl_y : 0;
+ #endif
+-		sceGxmSetRegionClip(gxm_context, SCE_GXM_REGION_CLIP_OUTSIDE, region.x, y,
+-			region.x + region.w - 1, y + region.h - 1);
++		vgl_set_region_clip_safe(region.x, clip_y, region.w, region.h, cur_w, cur_h);
+ 	}
+ #endif
+ 	change_depth_func();
+@@ -1152,6 +1170,10 @@ uint32_t vglGetSceneBeginFailures(void) { return vgl_scene_begin_failures; }
+ static GLboolean scene_begin_failed(void) {
+ #ifdef VP26_SURFACE_RETRY
+ 	vgl_scene_begin_failures++;
++#endif
++#if defined(STORE_DEPTH_STENCIL) && defined(DEPTH_HINT) && defined(MASK_SKIP) && defined(MASK_KEEP)
++	extern SceGxmDepthStencilSurface *vgl_mask_keep_ds;
++	vgl_mask_keep_ds = NULL;
+ #endif
+ 	needs_end_scene = GL_FALSE; // No scene is open: sceGxmEndScene must not follow
+ 	needs_scene_reset = GL_TRUE; // The next call starts the scene again
+@@ -1179,11 +1201,7 @@ static GLboolean scene_begin_failed(void) {
+ // Off until vglSetMaskKeep(GL_TRUE) (the Galaxy host: GXV_VGL_MASKKEEP=1), so one library serves both sides of an A/B; while it is off
+ // every such scene is begun with the background mask clear, which is what MASK_SKIP has always assumed (a surface that had it set while
+ // the switch was on gets it cleared again at its next unloaded scene, before MASK_SKIP relies on it).
+-GLboolean vgl_mask_keep_on = GL_FALSE;
+-void vglSetMaskKeep(GLboolean on) { vgl_mask_keep_on = on ? GL_TRUE : GL_FALSE; }
+ SceGxmDepthStencilSurface *vgl_mask_keep_ds = NULL;
+-uint32_t vgl_mask_keeps = 0;
+-uint32_t vglGetMaskKeeps(void) { return vgl_mask_keeps; }
+ static SceGxmDepthStencilSurface *vgl_mask_keep(SceGxmDepthStencilSurface *ds) {
+ 	vgl_mask_keep_ds = NULL;
+ 	if (ds && vgl_mask_skip_next) {
+@@ -1277,6 +1295,9 @@ GLboolean vglColorLoadFrom(GLuint tex_id) {
+ 	vglGetTexSizes(&t->gxm_tex, &w, &h);
+ 	if (w != fb->width || h != fb->height || vglGetTexFormat(&t->gxm_tex) != vglGetTexFormat(&fb->tex->gxm_tex))
+ 		return GL_FALSE;
++	if (sceGxmTextureGetType(&t->gxm_tex) != SCE_GXM_TEXTURE_LINEAR ||
++	    sceGxmTextureGetType(&fb->tex->gxm_tex) != SCE_GXM_TEXTURE_LINEAR)
++		return GL_FALSE;
+ 	void *src = vglGetTexData(&t->gxm_tex);
+ 	if (!src)
+ 		return GL_FALSE;
+@@ -1599,6 +1620,8 @@ GLboolean scene_reset(void) {
+ #endif
+ 		// Starting drawing scene
+ 		is_rendering_display = !active_write_fb;
++		GLboolean scene_used_vr = GL_FALSE;
++		GLboolean display_depth_loads = GL_TRUE;
+ 		VGL_COLOR_SKIP_DISPLAY_RESTORE();
+ 		if (is_rendering_display) { // Default framebuffer is used
+ 			VGL_MASK_KEEP_DISPLAY();
+@@ -1634,6 +1657,7 @@ GLboolean scene_reset(void) {
+ #endif
+ 			if (r)
+ 				return scene_begin_failed();
++			display_depth_loads = (sceGxmDepthStencilSurfaceGetForceLoadMode(&gxm_depth_stencil_surface) == SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
+ 		} else {
+ 			// patch 0040: an object whose colour texture was detached (vglSetFramebufferDetachKeep) has nothing to draw into: fail closed via scene_begin_failed().
+ 			if (!active_write_fb->tex) {
+@@ -1746,9 +1770,17 @@ GLboolean scene_reset(void) {
+ #endif
+ 			if (r)
+ 				return scene_begin_failed();
++			scene_used_vr = (scene_vr != NULL);
+ 		}
+ 
+ 		scene_fail_streak = 0; // The scene began
++		if (scene_used_vr) {
++			if (active_write_fb->depthbuffer_ptr && active_write_fb->depthbuffer_ptr->depthData)
++				vgl_mk_forget(active_write_fb->depthbuffer_ptr->depthData);
++			vgl_mk_scene_begin(NULL);
++		} else {
++			vgl_mk_scene_begin(is_rendering_display ? &gxm_depth_stencil_surface : active_write_fb->depthbuffer_ptr);
++		}
+ #ifdef GXM_STATE_CACHE
+ 		gxm_sc_vunif_ptr = NULL;
+ 		gxm_sc_funif_ptr = NULL;
+@@ -1779,12 +1811,24 @@ GLboolean scene_reset(void) {
+ 
+ #ifndef DISABLE_TILE_CLIPPER
+ 		if (scissor_test_state) {
+-			sceGxmSetRegionClip(gxm_context, SCE_GXM_REGION_CLIP_OUTSIDE, region.x, region.y, region.x + region.w - 1, region.y + region.h - 1);
++			const uint32_t cur_w = is_rendering_display ? DISPLAY_WIDTH : in_use_framebuffer->width;
++			const uint32_t cur_h = is_rendering_display ? DISPLAY_HEIGHT : in_use_framebuffer->height;
++			int32_t clip_y = region.y;
++#ifndef HAVE_UNFLIPPED_FBOS
++			if (!is_rendering_display)
++				clip_y = region.gl_y > 0 ? region.gl_y : 0;
++#endif
++			vgl_set_region_clip_safe(region.x, clip_y, region.w, region.h, cur_w, cur_h);
+ 		}
+ #endif
+ #ifdef STORE_DEPTH_STENCIL
+ 		if (in_use_framebuffer) {
+ 			dirty_scissor_state = GL_TRUE;
++		} else {
++			if (!display_depth_loads || !vgl_display_depth_stored || vgl_mask_keep_on) {
++				dirty_scissor_state = GL_TRUE;
++			}
++			vgl_display_depth_stored = (sceGxmDepthStencilSurfaceGetForceStoreMode(&gxm_depth_stencil_surface) == SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
+ 		}
+ #else
+ 		dirty_scissor_state = GL_TRUE;
+@@ -1911,6 +1955,7 @@ GLboolean vglSetDisplayMode(int w, int h) {
+ 		sceGxmColorSurfaceInit(&gxm_color_surfaces[i], SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
+ 			SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_STRIDE, gxm_color_surfaces_addr[i]);
+ 	// (clear_vertices stay as they are: a full-target quad in local space is (-1, 1, 1, -1) at any size)
++	vgl_display_depth_stored = GL_FALSE;
+ 	vgl_display_mode_cur = m;
+ 	vgl_display_switches++;
+ 	return GL_TRUE;
+@@ -1977,6 +2022,7 @@ void vglSwapBuffers(GLboolean has_commondialog) {
+ #endif
+ 
+ 	vgl_framecount++;
++	vgl_tex_frame_untouched = ~0u;
+ #if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
+ 	vgl_stream_frame_end();
+ #ifdef HAVE_DEBUG_INTERFACE
+@@ -2131,18 +2177,28 @@ void vglSwapBuffers(GLboolean has_commondialog) {
+ #ifdef VP28_DIRECT_DISPLAY
+ 		// (patch 0030) the entry's buffers: vitaGL's own, or the texture vglSetNextFlip armed (its sync object is the one its scenes began with).
+ 		// The "old" side is whatever was queued last, so a texture's entry and vitaGL's own entries chain in the order they were queued.
++		if (vgl_has_cdlg_support && has_commondialog)
++			vgl_dd_next_tex = NULL; // CommonDialog always composites onto vitaGL's own display buffer
+ 		SceGxmSyncObject *dd_new_sync = gxm_sync_objects[gxm_back_buffer_index];
+ 		SceGxmSyncObject *dd_old_sync = vgl_dd_last_sync ? vgl_dd_last_sync : gxm_sync_objects[gxm_front_buffer_index];
+-		const GLboolean dd_foreign = vgl_dd_next_tex != NULL;
+-		if (dd_foreign) {
+-			dd_new_sync = vgl_dd_sync_for(vgl_dd_next_tex);
+-			queue_cb_data.addr = vgl_dd_next_tex->data;
++		GLboolean dd_foreign = GL_FALSE;
++		if (vgl_dd_next_tex != NULL) {
++			SceGxmSyncObject *so = vgl_dd_sync_for(vgl_dd_next_tex);
++			if (so && vgl_dd_next_tex->data) {
++				dd_new_sync = so;
++				queue_cb_data.addr = vgl_dd_next_tex->data;
+ #ifdef VP27_DISPLAY_MODE
+-			queue_cb_data.pitch = vgl_dd_stride(vgl_dd_next_tex) / 4; // (pixels; vglMakeDisplayTexture checked the format and size)
++				queue_cb_data.pitch = vgl_dd_stride(vgl_dd_next_tex) / 4; // (pixels; vglMakeDisplayTexture checked the format and size)
+ #endif
+-			vgl_dd_flips++;
++				vgl_dd_flips++;
++				dd_foreign = GL_TRUE;
++			} else {
++				vgl_dd_refused++;
++			}
+ 		}
+ 		vgl_dd_next_tex = NULL;
++		if (dd_old_sync == dd_new_sync)
++			dd_old_sync = NULL;
+ #endif
+ #ifdef HAVE_PROFILING
+ 		tick = sceKernelGetProcessTimeLow();
+@@ -2198,6 +2254,7 @@ void vglSwapBuffers(GLboolean has_commondialog) {
+ 		update_scissor_test_uniforms();
+ 		create_display_render_target();
+ 		init_display_color_surfaces(GL_TRUE);
++		vgl_display_depth_stored = GL_FALSE;
+ 		NEW_DISPLAY_WIDTH = 0;
+ 	}
+ 
+@@ -2301,6 +2358,7 @@ void glReleaseShaderCompiler(void) {
+ 		shark_end();
+ 		__atomic_store_n(&is_shark_online, GL_FALSE, __ATOMIC_RELEASE);
+ 	}
++	__atomic_store_n(&vgl_compiler_init_failed, GL_FALSE, __ATOMIC_RELEASE);
+ 	vgl_compiler_unlock();
+ }
+ 
+@@ -2351,6 +2409,10 @@ int vglMakeDisplayTexture(GLuint name) {
+ 		vgl_dd_note_fail(2, t, name, 0); // (no storage, or not 4096-aligned)
+ 		return 0;
+ 	}
++	if (vgl_mem_get_type_by_addr(t->data) != VGL_MEM_VRAM) {
++		vgl_dd_note_fail(9, t, name, 0); // (spilled outside CDRAM)
++		return 0;
++	}
+ 	if (vgl_dd_sync_for(t))
+ 		return 1;
+ 	if (sceGxmTextureGetFormat(&t->gxm_tex) != SCE_GXM_TEXTURE_FORMAT_A8B8G8R8 || (sceGxmTextureGetType(&t->gxm_tex) != SCE_GXM_TEXTURE_LINEAR && sceGxmTextureGetType(&t->gxm_tex) != SCE_GXM_TEXTURE_LINEAR_STRIDED)) {
+@@ -2375,7 +2437,7 @@ int vglMakeDisplayTexture(GLuint name) {
+ }
+ 
+ // Fills out[0..9] with the details of the last refusal (reason 1 name/count/not started, 2 storage or alignment, 3 format/type, 4 stride/size, 5 sync
+-// object; the texture's name, status, data pointer, format word, type word, stride, width, height; the display textures made so far) and returns
++// object, 9 outside CDRAM; the texture's name, status, data pointer, format word, type word, stride, width, height; the display textures made so far) and returns
+ // how many refusals there have been. 0: none.
+ uint32_t vglGetDisplayFailure(uint32_t *out) {
+ 	if (out)
+diff --git a/source/misc.c b/source/misc.c
+index 052f379..e6d5715 100644
+--- a/source/misc.c
++++ b/source/misc.c
+@@ -782,6 +782,8 @@ static void lc_clear(GLbitfield mask) {
+ 		lc_st_ref = stencil_value & 0xFF;
+ 	}
+ 
++	if (mask & GL_STENCIL_BUFFER_BIT)
++		vgl_mk_touch();
+ 	if (reserved)
+ 		sceGxmDrawPrecomputed(gxm_context, &clear_draw_state);
+ 	vgl_lc_pending = 1;
+@@ -889,6 +891,7 @@ void glClear(GLbitfield mask) {
+ 			SCE_GXM_STENCIL_OP_REPLACE,
+ 			0xFF, stencil_mask_back_write & 0xFF);
+ 		sceGxmSetBackStencilRef(gxm_context, stencil_value & 0xFF);
++		vgl_mk_touch();
+ 	}
+ 
+ 	if (reserved)
+diff --git a/source/rt_gpu.c b/source/rt_gpu.c
+index d1afa1e..21a8a41 100644
+--- a/source/rt_gpu.c
++++ b/source/rt_gpu.c
+@@ -195,13 +195,24 @@ static int rt_watcher(SceSize args, void *argp) {
+ 
+ void vglRtSetup(uint32_t flags, int watcher_priority, int watcher_affinity) {
+ 	if ((flags & VGL_RT_GPU_TIMERS) && rt_thread < 0) {
+-		rt_slots = (volatile unsigned int *)sceGxmGetNotificationRegion() + 1;
++		volatile unsigned int *notif = (volatile unsigned int *)sceGxmGetNotificationRegion();
++		if (!notif) {
++			vgl_log("%s:%d GPU timer notification region unavailable.\n", __FILE__, __LINE__);
++			return;
++		}
++		rt_slots = notif + 1;
+ 		for (int i = 0; i < RT_SLOTS; i++)
+ 			rt_slots[i] = 0;
+ 		rt_sema = sceKernelCreateSema("vgl_rt_sema", 0, 0, 0x7FFFFFFF, NULL);
+-		rt_thread = sceKernelCreateThread("vgl_rt_gpu", rt_watcher, watcher_priority ? watcher_priority : 0x10000100, 0x2000, 0, watcher_affinity, NULL);
++		rt_thread = (rt_sema >= 0) ? sceKernelCreateThread("vgl_rt_gpu", rt_watcher, watcher_priority ? watcher_priority : 0x10000100, 0x8000, 0, watcher_affinity, NULL) : -1;
+ 		if (rt_sema < 0 || rt_thread < 0 || sceKernelStartThread(rt_thread, 0, NULL) < 0) {
+ 			vgl_log("%s:%d GPU timer thread not started (0x%08X, 0x%08X).\n", __FILE__, __LINE__, rt_sema, rt_thread);
++			if (rt_thread >= 0)
++				sceKernelDeleteThread(rt_thread);
++			if (rt_sema >= 0)
++				sceKernelDeleteSema(rt_sema);
++			rt_thread = -1;
++			rt_sema = -1;
+ 			rt_slots = NULL;
+ 			return;
+ 		}
+@@ -249,10 +260,16 @@ uint32_t vglRtSetupScenes(int watcher_priority, int watcher_affinity) {
+ 	rt_vconsumed = rt_produced;
+ 	rt_read = rt_produced;
+ 	rt_vsema = sceKernelCreateSema("vgl_rt_vsema", 0, 0, 0x7FFFFFFF, NULL);
+-	rt_vthread = sceKernelCreateThread("vgl_rt_gpu_v", rt_vwatcher, watcher_priority ? watcher_priority : 0x10000100, 0x2000, 0, watcher_affinity, NULL);
++	rt_vthread = (rt_vsema >= 0) ? sceKernelCreateThread("vgl_rt_gpu_v", rt_vwatcher, watcher_priority ? watcher_priority : 0x10000100, 0x8000, 0, watcher_affinity, NULL) : -1;
+ 	if (rt_vsema < 0 || rt_vthread < 0 || sceKernelStartThread(rt_vthread, 0, NULL) < 0) {
+ 		vgl_log("%s:%d GPU scene timer thread not started (0x%08X, 0x%08X).\n", __FILE__, __LINE__, rt_vsema, rt_vthread);
++		if (rt_vthread >= 0)
++			sceKernelDeleteThread(rt_vthread);
++		if (rt_vsema >= 0)
++			sceKernelDeleteSema(rt_vsema);
+ 		rt_vthread = -1;
++		rt_vsema = -1;
++		rt_vslots = NULL;
+ 		return 0;
+ 	}
+ 	__sync_synchronize();
+diff --git a/source/shared.h b/source/shared.h
+index 99bf387..29452c3 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -729,6 +729,9 @@ typedef struct {
+ #endif
+ 	GLboolean mapped;
+ 	GLboolean used_in_precomp;
++	size_t mapped_offs;
++	size_t mapped_len;
++	GLbitfield mapped_access;
+ } vbo;
+ 
+ // VAO struct
+@@ -1352,6 +1355,7 @@ static inline __attribute__((always_inline)) GLboolean vgl_scene_ready(void) {
+ GLboolean start_shader_compiler(void); // Starts a shader compiler instance
+ extern GLboolean vgl_lazy_shader_compiler; // Defer loading libshacccg until first uncached compile
+ GLboolean vgl_ensure_shader_compiler(void); // Thread-safe lazy shader compiler startup
++int vglShaderCompilerLockInit(void);
+ void vgl_compiler_lock(void);
+ void vgl_compiler_unlock(void);
+ 
+@@ -1372,6 +1376,31 @@ void reset_scissor_test_region(void); // Resets scissor test region to default v
+ void update_scissor_test_uniforms(void); // Updates scissor test region update uniforms
+ void invalidate_viewport(void); // Invalidates currently set viewport
+ void validate_viewport(void); // Restores previously invalidated viewport
++extern GLboolean vgl_mask_keep_on; // Enables both unloaded-scene background mask keep and per-surface MASK_KEEP
++extern uint32_t vgl_mask_keeps; // Count of mask quads skipped by MASK_KEEP
++void vgl_mk_scene_begin(SceGxmDepthStencilSurface *ds); // Per-surface MASK_KEEP: scene began on ds (NULL: none)
++void vgl_mk_forget(const void *surface); // Per-surface MASK_KEEP: new depth/stencil memory at surface
++void vgl_mk_touch(void); // Per-surface MASK_KEEP: open scene's mask may have changed outside update_scissor_test
++
++static inline void vgl_set_region_clip_safe(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t max_w, uint32_t max_h) {
++	if (max_w == 0 || max_h == 0 || w <= 0 || h <= 0) {
++		sceGxmSetRegionClip(gxm_context, SCE_GXM_REGION_CLIP_ALL, 0, 0, 0, 0);
++		return;
++	}
++	int32_t x0 = x < 0 ? 0 : x;
++	int32_t y0 = y < 0 ? 0 : y;
++	int64_t x1_64 = (int64_t)x + (int64_t)w - 1;
++	int64_t y1_64 = (int64_t)y + (int64_t)h - 1;
++	if (x1_64 >= (int64_t)max_w)
++		x1_64 = (int64_t)max_w - 1;
++	if (y1_64 >= (int64_t)max_h)
++		y1_64 = (int64_t)max_h - 1;
++	if (x0 > x1_64 || y0 > y1_64) {
++		sceGxmSetRegionClip(gxm_context, SCE_GXM_REGION_CLIP_ALL, 0, 0, 0, 0);
++		return;
++	}
++	sceGxmSetRegionClip(gxm_context, SCE_GXM_REGION_CLIP_OUTSIDE, (uint32_t)x0, (uint32_t)y0, (uint32_t)x1_64, (uint32_t)y1_64);
++}
+ 
+ /* blending.c */
+ void change_blend_factor(void); // Changes current blending settings for all used shaders
+@@ -1579,6 +1608,7 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
+ extern uint32_t vgl_tex_state_gen;
+ extern uint32_t vgl_tex_unit_dirty;
+ extern uint32_t vgl_tex_unit_stale;
++extern uint32_t vgl_tex_frame_untouched;
+ extern void *vgl_direct_tex_prog;
+ extern uint8_t vgl_direct_tex_prev_ident;
+ extern uint32_t vgl_samplers_active_mask;
+diff --git a/source/tests.c b/source/tests.c
+index c959417..186e1cf 100644
+--- a/source/tests.c
++++ b/source/tests.c
+@@ -41,6 +41,103 @@ vector4f *scissor_test_vertices = NULL; // Scissor test region vertices
+ GLboolean skip_scissor_invalidation = GL_TRUE; // Flag whether to skip mask update bit invalidation pass during scissor test region update
+ #endif
+ 
++// Per-surface MASK_KEEP + MASK_CLIP (ported from Strikers v2.2 patches 0026 + 0055, unified with Melee MASK_KEEP).
++GLboolean vgl_mask_keep_on = GL_FALSE;
++uint32_t vgl_mask_keeps = 0;
++uint32_t vgl_mk_stat[4]; // rebuilds drawn, per-surface rebuilds kept, records dropped by stencil clear, scenes begun without valid record
++typedef struct {
++	const void *surface; // depth surface memory (NULL: unused)
++	uint32_t w, h; // target dimensions the mask was drawn for
++	int x, y, rw, rh; // sceGxm region (rows from top) when scissor is on
++	int gly; // GL y (rows from bottom) for FBO tile clip (MASK_CLIP)
++	uint8_t on, disp, valid;
++} vgl_mk_rec;
++#define VGL_MK_RECS 16
++static vgl_mk_rec vgl_mk_recs[VGL_MK_RECS];
++static vgl_mk_rec vgl_mk_scene_copy; // non-storing scene: tracks mask within this scene only
++static vgl_mk_rec *vgl_mk_cur = NULL; // open scene's mask record (NULL: unknown)
++static uint32_t vgl_mk_next = 0;
++
++void vglSetMaskKeep(GLboolean on) {
++	vgl_mask_keep_on = on ? GL_TRUE : GL_FALSE;
++}
++uint32_t vglGetMaskKeeps(void) {
++	return vgl_mask_keeps;
++}
++void vglGetMaskKeepStats(uint32_t *drawn, uint32_t *kept) {
++	if (drawn)
++		*drawn = vgl_mk_stat[0];
++	if (kept)
++		*kept = vgl_mk_stat[1];
++}
++
++// MASK_CLIP (Strikers v2.2 patch 0055): narrow the scissor-clear quad to the old scissor region when known.
++GLboolean vgl_mask_clip = GL_FALSE;
++uint32_t vgl_mc_stat[2]; // clears narrowed to old region, kilopixels of full-target clear saved
++void vglSetMaskClip(GLboolean enable) {
++	vgl_mask_clip = enable ? GL_TRUE : GL_FALSE;
++}
++void vglGetMaskClipStats(uint32_t *narrowed, uint32_t *kpx_saved) {
++	if (narrowed)
++		*narrowed = vgl_mc_stat[0];
++	if (kpx_saved)
++		*kpx_saved = vgl_mc_stat[1];
++}
++
++static vgl_mk_rec *vgl_mk_find(const void *surface) {
++	for (int i = 0; i < VGL_MK_RECS; i++) {
++		if (vgl_mk_recs[i].surface == surface)
++			return &vgl_mk_recs[i];
++	}
++	return NULL;
++}
++
++void vgl_mk_forget(const void *surface) {
++	vgl_mk_rec *r = vgl_mk_find(surface);
++	if (r) {
++		r->valid = 0;
++		r->surface = NULL;
++	}
++	if (vgl_mk_cur && vgl_mk_cur->surface == surface)
++		vgl_mk_cur = NULL;
++}
++
++void vgl_mk_scene_begin(SceGxmDepthStencilSurface *ds) {
++	vgl_mk_cur = NULL;
++	if (!ds || !ds->depthData) {
++		vgl_mk_stat[3]++;
++		return;
++	}
++	const GLboolean loads = sceGxmDepthStencilSurfaceGetForceLoadMode(ds) == SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED;
++	const GLboolean stores = sceGxmDepthStencilSurfaceGetForceStoreMode(ds) == SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED;
++	vgl_mk_rec *r = vgl_mk_find(ds->depthData);
++	if (!r) {
++		r = &vgl_mk_recs[vgl_mk_next];
++		vgl_mk_next = (vgl_mk_next + 1) % VGL_MK_RECS;
++		r->surface = ds->depthData;
++		r->valid = 0;
++	}
++	if (!loads)
++		r->valid = 0;
++	if (!r->valid)
++		vgl_mk_stat[3]++;
++	if (stores) {
++		vgl_mk_cur = r;
++	} else {
++		vgl_mk_scene_copy = *r;
++		vgl_mk_scene_copy.surface = NULL;
++		r->valid = 0;
++		vgl_mk_cur = &vgl_mk_scene_copy;
++	}
++}
++
++void vgl_mk_touch(void) {
++	if (vgl_mk_cur && vgl_mk_cur->valid) {
++		vgl_mk_cur->valid = 0;
++		vgl_mk_stat[2]++;
++	}
++}
++
+ // Stencil Test
+ uint8_t stencil_mask_front = 0xFF; // Current in use mask for stencil test on front
+ uint8_t stencil_mask_back = 0xFF; // Current in use mask for stencil test on back
+@@ -261,39 +358,86 @@ inline __attribute__((always_inline)) void update_alpha_test_settings() {
+ 
+ void update_scissor_test() {
+ 	const float scissor_depth = 1.0f;
++
++	uint32_t active_w, active_h;
++	if (is_rendering_display) {
++		active_w = DISPLAY_WIDTH;
++		active_h = DISPLAY_HEIGHT;
++	} else {
++		active_w = in_use_framebuffer->width;
++		active_h = in_use_framebuffer->height;
++	}
++	region_target_w = active_w;
++	region_target_h = active_h;
++
++	// Converting openGL scissor test region to sceGxm one (clamping empty/out-of-bounds cleanly)
++	region.x = region.gl_x < 0 ? 0 : region.gl_x;
++	region.w = region.gl_w;
++	region.h = region.gl_h;
++	region.y = (int)active_h - region.gl_y - region.gl_h;
++	if (region.gl_x < 0)
++		region.w += region.gl_x;
++	if (region.y < 0) {
++		region.h += region.y;
++		region.y = 0;
++	}
++	if (region.w < 0 || region.x >= (int)active_w) {
++		region.x = 0;
++		region.w = 0;
++	} else if (region.x + region.w > (int)active_w) {
++		region.w = (int)active_w - region.x;
++	}
++	if (region.h < 0 || region.y >= (int)active_h) {
++		region.y = 0;
++		region.h = 0;
++	} else if (region.y + region.h > (int)active_h) {
++		region.h = (int)active_h - region.y;
++	}
++
++	// Hoisted per-surface MASK_KEEP (Strikers v2.2): if the loaded depth/stencil surface already holds
++	// this exact mask, skip drawing both quads without mutating VP/FP/viewport/cull/stencil state.
++	const GLboolean mk_same = vgl_mk_cur && vgl_mk_cur->valid &&
++		vgl_mk_cur->on == (scissor_test_state ? 1 : 0) &&
++		vgl_mk_cur->disp == (is_rendering_display ? 1 : 0) &&
++		vgl_mk_cur->w == active_w && vgl_mk_cur->h == active_h &&
++		(!scissor_test_state || (vgl_mk_cur->x == region.x && vgl_mk_cur->y == region.y && vgl_mk_cur->rw == region.w && vgl_mk_cur->rh == region.h));
++#ifdef MASK_SKIP
++	if (vgl_mask_keep_on && mk_same && !vgl_mask_skip_next) {
++#else
++	if (vgl_mask_keep_on && mk_same) {
++#endif
++		vgl_mk_stat[1]++;
++		vgl_mask_keeps++;
++		if (scissor_test_state)
++			vector4f_convert_to_local_space(scissor_test_vertices, region.x, region.y, region.w, region.h);
++		goto mask_early_done;
++	}
++	vgl_mk_stat[0]++;
++
+ #if defined(STORE_DEPTH_STENCIL) && defined(DEPTH_HINT) && defined(MASK_SKIP) && defined(MASK_KEEP)
+ 	{
+-		// MASK_KEEP (patch 0018, see gxm.c vgl_mask_keep): the update at the start of a framebuffer-object scene that began without
+-		// loading its depth/stencil surface, with the scissor test off, on a surface whose background mask was set for it: the mask is
+-		// set on every pixel already, which is all the full-target quad below would do. Only the region and its clip are set as the
+-		// quad's path leaves them (the whole target). Nothing is drawn, no program, viewport, cull or stencil state is touched.
+-		extern GLboolean vgl_mask_skip_next;
++		// Hoisted unloaded-scene background MASK_KEEP (patch 0018/0021): scene began without loading its
++		// depth/stencil surface and with background mask set to 1, scissor off: skip drawing without clobbering draw state.
+ 		extern SceGxmDepthStencilSurface *vgl_mask_keep_ds;
+-		extern uint32_t vgl_mask_keeps;
+ 		SceGxmDepthStencilSurface *kept = vgl_mask_keep_ds;
+ 		vgl_mask_keep_ds = NULL; // (one use: a later update in the scene draws as before)
+ 		const GLboolean kept_here = is_rendering_display ? (kept == &gxm_depth_stencil_surface) : (in_use_framebuffer && in_use_framebuffer->depthbuffer_ptr == kept);
+ 		if (kept && vgl_mask_skip_next && !scissor_test_state && kept_here) {
++			if (vgl_mk_cur) {
++				vgl_mk_cur->on = 0;
++				vgl_mk_cur->disp = is_rendering_display ? 1 : 0;
++				vgl_mk_cur->w = active_w;
++				vgl_mk_cur->h = active_h;
++				vgl_mk_cur->x = region.x;
++				vgl_mk_cur->y = region.y;
++				vgl_mk_cur->rw = region.w;
++				vgl_mk_cur->rh = region.h;
++				vgl_mk_cur->gly = (region.gl_y >= 0 && region.gl_y + region.h <= (int)active_h) ? region.gl_y : -1;
++				vgl_mk_cur->valid = 1;
++			}
+ 			vgl_mask_skip_next = GL_FALSE;
+ 			vgl_mask_keeps++;
+-			const uint32_t active_w = is_rendering_display ? DISPLAY_WIDTH : in_use_framebuffer->width, active_h = is_rendering_display ? DISPLAY_HEIGHT : in_use_framebuffer->height;
+-			region_target_w = active_w;
+-			region_target_h = active_h;
+-			region.x = region.gl_x < 0 ? 0 : region.gl_x;
+-			region.w = region.gl_w;
+-			region.h = region.gl_h;
+-			region.y = active_h - region.gl_y - region.gl_h;
+-			if (region.y < 0)
+-				region.y = 0;
+-			if (region.x + region.w > active_w)
+-				region.w = active_w - region.x;
+-			if (region.y + region.h > active_h)
+-				region.h = active_h - region.y;
+-#ifndef DISABLE_TILE_CLIPPER
+-			sceGxmSetRegionClip(gxm_context, SCE_GXM_REGION_CLIP_OUTSIDE, 0, 0, active_w - 1, active_h - 1);
+-#endif
+-			dirty_scissor_state = GL_FALSE;
+-			return;
++			goto mask_early_done;
+ 		}
+ 	}
+ #endif
+@@ -305,40 +449,47 @@ void update_scissor_test() {
+ 	// Invalidating viewport and culling
+ 	invalidate_viewport();
+ 	sceGxmSetCullMode(gxm_context, SCE_GXM_CULL_NONE);
+-	
+-	uint32_t active_w, active_h;
+-	if (is_rendering_display) {
+-		active_w = DISPLAY_WIDTH;
+-		active_h = DISPLAY_HEIGHT;
+-	} else {
+-		active_w = in_use_framebuffer->width;
+-		active_h = in_use_framebuffer->height;		
+-	}
+-	region_target_w = active_w;
+-	region_target_h = active_h;
+-	
+-	// Converting openGL scissor test region to sceGxm one
+-	region.x = region.gl_x < 0 ? 0 : region.gl_x;
+-	region.w = region.gl_w;
+-	region.h = region.gl_h;
+-	region.y = active_h - region.gl_y - region.gl_h;
+-	
+-	// Optimizing region
+-	if (region.y < 0)
+-		region.y = 0;
+-	if (region.x + region.w > active_w)
+-		region.w = active_w - region.x;
+-	if (region.y + region.h > active_h)
+-		region.h = active_h - region.y;
+ 
+ #ifndef DISABLE_TILE_CLIPPER
+ 	// Invalidating internal tile based region clip
+-	sceGxmSetRegionClip(gxm_context, SCE_GXM_REGION_CLIP_OUTSIDE, 0, 0, active_w - 1, active_h - 1);
++	vgl_set_region_clip_safe(0, 0, (int32_t)active_w, (int32_t)active_h, active_w, active_h);
+ #endif
++
++	// MASK_CLIP (Strikers v2.2 patch 0055): capture the region the surface's mask holds now before updating record
++	GLboolean mc_have = GL_FALSE;
++	int mc_x = 0, mc_y = 0, mc_w = 0, mc_h = 0;
++	if (vgl_mask_clip && scissor_test_state && vgl_mk_cur && vgl_mk_cur->valid && vgl_mk_cur->on && vgl_mk_cur->disp == (is_rendering_display ? 1 : 0) &&
++		vgl_mk_cur->w == active_w && vgl_mk_cur->h == active_h && vgl_mk_cur->rw > 0 && vgl_mk_cur->rh > 0 && vgl_mk_cur->x >= 0 && vgl_mk_cur->y >= 0 &&
++		vgl_mk_cur->x + vgl_mk_cur->rw <= (int)active_w && vgl_mk_cur->y + vgl_mk_cur->rh <= (int)active_h) {
++		mc_have = GL_TRUE;
++		mc_x = vgl_mk_cur->x;
++		mc_w = vgl_mk_cur->rw;
++		mc_h = vgl_mk_cur->rh;
++#ifndef HAVE_UNFLIPPED_FBOS
++		mc_y = is_rendering_display ? vgl_mk_cur->y : vgl_mk_cur->gly;
++#else
++		mc_y = vgl_mk_cur->y;
++#endif
++		if (mc_y < 0 || mc_y >= (int)active_h || mc_h <= 0)
++			mc_have = GL_FALSE;
++		else if (mc_y + mc_h > (int)active_h)
++			mc_h = (int)active_h - mc_y;
++	}
++	if (vgl_mk_cur) {
++		vgl_mk_cur->on = scissor_test_state ? 1 : 0;
++		vgl_mk_cur->disp = is_rendering_display ? 1 : 0;
++		vgl_mk_cur->w = active_w;
++		vgl_mk_cur->h = active_h;
++		vgl_mk_cur->x = region.x;
++		vgl_mk_cur->y = region.y;
++		vgl_mk_cur->rw = region.w;
++		vgl_mk_cur->rh = region.h;
++		vgl_mk_cur->gly = (region.gl_y >= 0 && region.gl_y + region.h <= (int)active_h) ? region.gl_y : -1;
++		vgl_mk_cur->valid = 1;
++	}
+ 	
+ #ifdef STORE_DEPTH_STENCIL
+ #ifdef MASK_SKIP
+-	extern GLboolean vgl_mask_skip_next;
+ 	extern uint32_t vgl_mask_skips;
+ 	if (vgl_mask_skip_next) {
+ 		vgl_mask_skip_next = GL_FALSE;
+@@ -361,6 +512,14 @@ void update_scissor_test() {
+ 		// Calculating scissor test region vertices
+ 		vector4f_convert_to_local_space(scissor_test_vertices, region.x, region.y, region.w, region.h);
+ 
++#ifndef DISABLE_TILE_CLIPPER
++		// MASK_CLIP: narrow the clear quad to only the region that currently has mask bits set
++		if (mc_have) {
++			vgl_set_region_clip_safe(mc_x, mc_y, mc_w, mc_h, active_w, active_h);
++			vgl_mc_stat[0]++;
++			vgl_mc_stat[1] += ((uint32_t)active_w * active_h - (uint32_t)mc_w * mc_h) / 1000;
++		}
++#endif
+ 		sceGxmSetPrecomputedVertexState(gxm_context, &scissor_clear_vertex_state);
+ 
+ 		// Cleaning stencil surface mask update bit on the whole screen
+@@ -379,6 +538,10 @@ void update_scissor_test() {
+ 		sceGxmDrawPrecomputed(gxm_context, &clear_draw_state);
+ 
+ 		sceGxmSetPrecomputedVertexState(gxm_context, NULL);
++#ifndef DISABLE_TILE_CLIPPER
++		if (mc_have)
++			vgl_set_region_clip_safe(0, 0, (int32_t)active_w, (int32_t)active_h, active_w, active_h);
++#endif
+ 	}
+ 
+ 	// Setting stencil surface mask update bit on the scissor test region
+@@ -398,6 +561,8 @@ void update_scissor_test() {
+ 	// (patch 0038: GT3 Revisited's reserve checks)
+ 	void *vertex_buffer = NULL;
+ 	if (sceGxmReserveVertexDefaultUniformBuffer(gxm_context, &vertex_buffer) < 0 || !vertex_buffer) {
++		if (vgl_mk_cur)
++			vgl_mk_cur->valid = 0;
+ 		static int ulog = 0;
+ 		if (ulog < 8) {
+ 			ulog++;
+@@ -414,23 +579,27 @@ void update_scissor_test() {
+ 	validate_viewport();
+ 	change_cull_mode();
+ 
++	// Restoring original stencil test settings
++	refresh_stencil_settings();
++
++	vglRestoreVertexUniformBuffer();
++
++mask_early_done:
+ #ifndef DISABLE_TILE_CLIPPER
+-	// Reducing GPU workload by performing tile granularity clipping
++	// Reducing GPU workload by performing tile granularity clipping.
++	// Always reset full-target clip when scissor is off so MASK_KEEP early exits
++	// never inherit a smaller region clip from a previous pass or smaller target.
+ 	if (scissor_test_state) {
++		int32_t clip_y = region.y;
+ #ifndef HAVE_UNFLIPPED_FBOS
+-		if (!is_rendering_display) {
+-			uint32_t y = region.gl_y > 0 ? region.gl_y : 0;
+-			sceGxmSetRegionClip(gxm_context, SCE_GXM_REGION_CLIP_OUTSIDE, region.x, y, region.x + region.w - 1, y + region.h - 1);
+-		} else
++		if (!is_rendering_display)
++			clip_y = region.gl_y > 0 ? region.gl_y : 0;
+ #endif
+-			sceGxmSetRegionClip(gxm_context, SCE_GXM_REGION_CLIP_OUTSIDE, region.x, region.y, region.x + region.w - 1, region.y + region.h - 1);
++		vgl_set_region_clip_safe(region.x, clip_y, region.w, region.h, active_w, active_h);
++	} else {
++		vgl_set_region_clip_safe(0, 0, (int32_t)active_w, (int32_t)active_h, active_w, active_h);
+ 	}
+ #endif
+-
+-	// Restoring original stencil test settings
+-	refresh_stencil_settings();
+-
+-	vglRestoreVertexUniformBuffer();
+ 	dirty_scissor_state = GL_FALSE;
+ }
+ 
+diff --git a/source/textures.c b/source/textures.c
+index 0fca621..9dc0780 100644
+--- a/source/textures.c
++++ b/source/textures.c
+@@ -133,7 +133,7 @@ static inline __attribute__((always_inline)) void _glTexParameterx(texture *tex,
+ 			if (tex->status == TEX_VALID) {
+ 				vglSetTexMinFilter(&tex->gxm_tex, tex->min_filter);
+ 				vglSetTexMipFilter(&tex->gxm_tex, tex->mip_filter);
+-				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
++				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 1);
+ 			}
+ 			break;
+ 		case GL_TEXTURE_MAG_FILTER: // Mag Filter
+@@ -330,7 +330,7 @@ static inline __attribute__((always_inline)) void _glTexParameteri(texture *tex,
+ 			if (tex->status == TEX_VALID) {
+ 				vglSetTexMinFilter(&tex->gxm_tex, tex->min_filter);
+ 				vglSetTexMipFilter(&tex->gxm_tex, tex->mip_filter);
+-				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
++				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 1);
+ 			}
+ 			break;
+ 		case GL_TEXTURE_MAG_FILTER: // Mag Filter
+@@ -590,7 +590,7 @@ static inline __attribute__((always_inline)) void _glTexImage2D_CubeIMPL(texture
+ 	vglSetTexMagFilter(&tex->gxm_tex, tex->mag_filter);
+ 	vglSetTexMipFilter(&tex->gxm_tex, tex->mip_filter);
+ 	vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
+-	vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
++	vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 1);
+ 	if (gamma_correction)
+ 		vglSetTexGammaMode(&tex->gxm_tex, SCE_GXM_TEXTURE_GAMMA_BGR);
+ 	tex->gxm_tex_ver++;
+@@ -944,7 +944,7 @@ static inline __attribute__((always_inline)) void _glTexImage2D_FlatIMPL(texture
+ 	vglSetTexMagFilter(&tex->gxm_tex, tex->mag_filter);
+ 	vglSetTexMipFilter(&tex->gxm_tex, tex->mip_filter);
+ 	vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
+-	vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
++	vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 1);
+ 	if (gamma_correction)
+ 		vglSetTexGammaMode(&tex->gxm_tex, SCE_GXM_TEXTURE_GAMMA_BGR);
+ 
+@@ -2309,7 +2309,7 @@ static void _glGenerateMipmapTex(texture *tex, GLboolean generate, int max_level
+ 	vglSetTexMagFilter(&tex->gxm_tex, tex->mag_filter);
+ 	vglSetTexMipFilter(&tex->gxm_tex, tex->mip_filter);
+ 	vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
+-	vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
++	vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 1);
+ 	tex->gxm_tex_ver++;
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
+@@ -2968,7 +2968,7 @@ void vglSetupTexture(GLenum target, void *data, SceGxmTextureFormat format, SceG
+ 	vglSetTexMagFilter(&new_tex, tex->mag_filter);
+ 	vglSetTexMipFilter(&new_tex, tex->mip_filter);
+ 	vglSetTexLodBias(&new_tex, tex->lod_bias);
+-	vglSetTexMipmapCount(&new_tex, tex->use_mips ? mip_count : 0);
++	vglSetTexMipmapCount(&new_tex, tex->use_mips ? mip_count : 1);
+ 
+ 	if (tex->status == TEX_VALID) {
+ 		gpu_free_texture_data(tex);
+diff --git a/source/utils/glsl_utils.c b/source/utils/glsl_utils.c
+index 7de3337..4a39ddc 100644
+--- a/source/utils/glsl_utils.c
++++ b/source/utils/glsl_utils.c
+@@ -33,17 +33,19 @@ typedef struct {
+ 	char *data;
+ 	size_t len;
+ 	size_t capacity;
++	GLboolean oom;
+ } glsl_buffer;
+ 
+ static inline __attribute__((always_inline)) void glsl_buffer_reset(glsl_buffer *buf) {
+ 	buf->len = 0;
++	buf->oom = GL_FALSE;
+ 	if (buf->data) {
+ 		buf->data[0] = 0;
+ 	}
+ }
+ 
+ static void glsl_buffer_reserve(glsl_buffer *buf, size_t needed) {
+-	if (needed <= buf->capacity) {
++	if (buf->oom || needed <= buf->capacity) {
+ 		return;
+ 	}
+ 
+@@ -53,12 +55,20 @@ static void glsl_buffer_reserve(glsl_buffer *buf, size_t needed) {
+ 		capacity = grown > capacity ? grown : needed;
+ 	}
+ 
+-	buf->data = vgl_realloc(buf->data, capacity);
++	char *next = (char *)vglRealloc(buf->data, capacity);
++	if (!next) {
++		buf->oom = GL_TRUE;
++		return;
++	}
++	buf->data = next;
+ 	buf->capacity = capacity;
+ }
+ 
+ static inline __attribute__((always_inline)) void glsl_buffer_append(glsl_buffer *buf, const char *src, size_t len) {
+ 	glsl_buffer_reserve(buf, buf->len + len + 1);
++	if (buf->oom || !buf->data) {
++		return;
++	}
+ 	vgl_fast_memcpy(buf->data + buf->len, src, len);
+ 	buf->len += len;
+ 	buf->data[buf->len] = 0;
+@@ -67,15 +77,24 @@ static inline __attribute__((always_inline)) void glsl_buffer_append(glsl_buffer
+ static inline __attribute__((always_inline)) void glsl_buffer_init(glsl_buffer *buf, const char *src, size_t len, size_t padding) {
+ 	glsl_buffer_reset(buf);
+ 	glsl_buffer_reserve(buf, len + padding + 1);
++	if (buf->oom || !buf->data) {
++		return;
++	}
+ 	vgl_fast_memcpy(buf->data, src, len);
+ 	buf->len = len;
+ 	buf->data[len] = 0;
+ }
+ 
+ static void glsl_buffer_replace(glsl_buffer *buf, size_t offset, size_t removed_len, const char *replacement, size_t replacement_len) {
++	if (buf->oom || !buf->data) {
++		return;
++	}
+ 	size_t tail = offset + removed_len;
+ 	size_t new_len = buf->len - removed_len + replacement_len;
+ 	glsl_buffer_reserve(buf, new_len + 1);
++	if (buf->oom || !buf->data) {
++		return;
++	}
+ 	sceClibMemmove(buf->data + offset + replacement_len, buf->data + tail, buf->len - tail + 1);
+ 	if (replacement_len) {
+ 		vgl_fast_memcpy(buf->data + offset, replacement, replacement_len);
+@@ -96,23 +115,35 @@ static inline __attribute__((always_inline)) void glsl_buffer_swap(glsl_buffer *
+ }
+ 
+ static void glsl_replace_marker(glsl_buffer *buf, GLsizei preamble_size, const char *marker, const char *replacement) {
++	if (buf->oom || !buf->data) {
++		return;
++	}
+ 	char *type = strstr(buf->data + preamble_size, marker);
+ 	size_t replacement_len = strlen(replacement);
+-	while (type) {
++	while (type && !buf->oom && buf->data) {
+ 		size_t offset = type - buf->data;
+ 		glsl_buffer_replace(buf, offset, 1, replacement, replacement_len);
++		if (buf->oom || !buf->data) {
++			return;
++		}
+ 		type = strstr(buf->data + preamble_size, marker);
+ 	}
+ }
+ 
+ static void glsl_replace_marker_progressive(glsl_buffer *buf, GLsizei preamble_size, const char *marker, const char *prefix, const char *suffix) {
++	if (buf->oom || !buf->data) {
++		return;
++	}
+ 	char *type = strstr(buf->data + preamble_size, marker);
+ 	uint8_t idx = 1;
+-	while (type) {
++	while (type && !buf->oom && buf->data) {
+ 		char line[32];
+ 		int line_len = sprintf(line, "%s%u%s", prefix, idx++, suffix);
+ 		size_t offset = type - buf->data;
+ 		glsl_buffer_replace(buf, offset, 1, line, line_len);
++		if (buf->oom || !buf->data) {
++			return;
++		}
+ 		type = strstr(buf->data + preamble_size, marker);
+ 	}
+ }
+@@ -187,6 +218,10 @@ int vglEnableAsyncCompiler(void) {
+ 	return 0;
+ }
+ 
++int vglShaderCompilerLockInit(void) {
++	return vglEnableAsyncCompiler();
++}
++
+ int vgl_compiler_enabled(void) {
+ 	return vgl_compiler_mutex_on;
+ }
+@@ -1629,39 +1664,50 @@ void glsl_translator_process(shader *s) {
+ 	vgl_free(s->source);
+ 
+ 	// Manually handle * operator replacements for vector * matrix and matrix * vector operations support
+-	if (glsl_inject_mul(work_a.data, src_len, &work_b, preamble_size)) {
++	if (!work_a.oom && work_a.data && glsl_inject_mul(work_a.data, src_len, &work_b, preamble_size)) {
+ 		glsl_buffer_swap(&work_a, &work_b);
+ 	}
+ 	// Manually handle global variables, adding "static" to them
+-	if (glsl_handle_globals(work_a.data, &work_b, preamble_size)) {
++	if (!work_a.oom && work_a.data && glsl_handle_globals(work_a.data, &work_b, preamble_size)) {
+ 		glsl_buffer_swap(&work_a, &work_b);
+ 	}
+ #ifdef HAVE_GLSL_UBOS
+ 	// Manually handle ubos
+-	if (glsl_handle_ubos(work_a.data, &work_b, preamble_size)) {
++	if (!work_a.oom && work_a.data && glsl_handle_ubos(work_a.data, &work_b, preamble_size)) {
+ 		glsl_buffer_swap(&work_a, &work_b);
+ 	}
+ #endif
+ 
+ #ifdef HAVE_GLSL_TEXTURE_SIZE
+ 	// Manually handle textureSize calls
+-	glsl_handle_tex_size(work_a.data, preamble_size, s->sized_samplers, &s->sized_samplers_num);
+-	if (s->sized_samplers_num > 0) {
+-		glsl_buffer_reset(&work_b);
+-		glsl_buffer_reserve(&work_b, work_a.len + (s->sized_samplers_num * 32) + 1);
+-		for (uint8_t i = 0; i < s->sized_samplers_num; i++) {
+-			char sampler_decl[32];
+-			int sampler_decl_len = sprintf(sampler_decl, "uniform float2 vgl_smp%u;\n", i);
+-			glsl_buffer_append(&work_b, sampler_decl, sampler_decl_len);
++	if (!work_a.oom && work_a.data) {
++		glsl_handle_tex_size(work_a.data, preamble_size, s->sized_samplers, &s->sized_samplers_num);
++		if (s->sized_samplers_num > 0) {
++			glsl_buffer_reset(&work_b);
++			glsl_buffer_reserve(&work_b, work_a.len + (s->sized_samplers_num * 32) + 1);
++			for (uint8_t i = 0; i < s->sized_samplers_num; i++) {
++				char sampler_decl[32];
++				int sampler_decl_len = sprintf(sampler_decl, "uniform float2 vgl_smp%u;\n", i);
++				glsl_buffer_append(&work_b, sampler_decl, sampler_decl_len);
++			}
++			glsl_buffer_append(&work_b, work_a.data, work_a.len);
++			glsl_buffer_swap(&work_a, &work_b);
+ 		}
+-		glsl_buffer_append(&work_b, work_a.data, work_a.len);
+-		glsl_buffer_swap(&work_a, &work_b);
+ 	}
+ #endif
+ 	glsl_buffer_release(&work_b);
++	if (work_a.oom || !work_a.data) {
++		glsl_buffer_release(&work_a);
++		s->source = NULL;
++		s->size = 0;
++		s->is_glsl = GL_FALSE;
++		vgl_compiler_unlock();
++		return;
++	}
+ 	
+ 	// Keep only the actually used amount of mem alive
+-	s->source = vgl_realloc(work_a.data, work_a.len + 1);
++	char *shrunk = (char *)vglRealloc(work_a.data, work_a.len + 1);
++	s->source = shrunk ? shrunk : work_a.data;
+ #ifdef DEBUG_GLSL_TRANSLATOR
+ 	vgl_log("%s:%d %s: GLSL translation output (%s shader):\n\n%s\n\n", __FILE__, __LINE__, __func__, glsl_is_first_shader ? "first" : "second", s->source);
+ #endif
+diff --git a/source/utils/glsl_utils.h b/source/utils/glsl_utils.h
+index 67ad5d0..d876365 100644
+--- a/source/utils/glsl_utils.h
++++ b/source/utils/glsl_utils.h
+@@ -54,6 +54,7 @@ extern glsl_override_t glsl_override;
+ #define GLSL_LOW() (glsl_override.active ? glsl_override.low : glsl_precision_low)
+ #define GLSL_FS_ONLY() (glsl_override.active ? glsl_override.fs_only : glsl_precision_fs_only)
+ int vgl_compiler_enabled(void);
++int vglShaderCompilerLockInit(void);
+ void vgl_compiler_lock(void);
+ void vgl_compiler_unlock(void);
+ extern GLenum prev_shader_type;
+diff --git a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
+index ede850b..0510ee1 100644
+--- a/source/utils/gpu_utils.c
++++ b/source/utils/gpu_utils.c
+@@ -464,13 +464,15 @@ void gpu_alloc_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format, const
+ 
+ 	if (texture_data) {
+ 		// Initializing texture data buffer
++		GLboolean flushed = GL_FALSE;
+ 		if (data) {
+ 			uint8_t *src = (uint8_t *)data;
+ 			uint8_t *dst;
+ 			if (fast_store) { // Internal Format and Data Format are the same, we can just use vgl_fast_memcpy for better performance
+-				if (aligned_w == w) // Texture size is already aligned, we can use a single vgl_fast_memcpy for better performance
++				if (aligned_w == w) { // Texture size is already aligned, we can use a single vgl_fast_memcpy for better performance
+ 					vgl_tex_copy(texture_data, src, tex_size); // patch 0041
+-				else {
++					flushed = GL_TRUE;
++				} else {
+ 					uint32_t line_size = w * bpp;
+ 					for (int i = 0; i < h; i++) {
+ 						dst = ((uint8_t *)texture_data) + (aligned_w * bpp) * i;
+@@ -492,6 +494,8 @@ void gpu_alloc_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format, const
+ 		} else {
+ 			vgl_memset(texture_data, 0, tex_size);
+ 		}
++		if (!flushed && __builtin_expect(vgl_addr_needs_dcache_flush(texture_data), 0))
++			vgl_dcache_flush(texture_data, (size_t)tex_size);
+ 
+ 		// Initializing texture and validating it
+ 		tex->mip_count = 1;
+@@ -803,22 +807,19 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 			texture_data = tex->data;
+ 			mip_count = mip_level;
+ 		} else {
+-			// Flush any in-flight sceGxmTransferCopy BEFORE vgl_realloc may relocate or free tex->data.
++			// Flush any in-flight sceGxmTransferCopy BEFORE copying tex->data into a new 16-byte aligned buffer (never use 8-byte-aligned vgl_realloc or free in-flight storage immediately).
+ 			sceGxmTransferFinish();
+-			texture_data = vgl_realloc(tex->data, tex_size);
+-			if (!texture_data) {
+-				// Reallocation in the same mspace failed, try manually.
+-				texture_data = gpu_alloc_mapped_for_gpu_tex(tex_size);
+-				if (texture_data) {
+-					const int old_data_size = gpu_get_compressed_mipchain_size(mip_count, aligned_max_width, aligned_max_height, format);
+-					vgl_memcpy(texture_data, tex->data, old_data_size);
+-					gpu_free_texture_data(tex);
++			texture_data = gpu_alloc_mapped_for_gpu_tex(tex_size);
++			if (texture_data) {
++				const int old_data_size = gpu_get_compressed_mipchain_size(mip_count, aligned_max_width, aligned_max_height, format);
++				if (tex->data && old_data_size > 0) {
++					vgl_fast_memcpy(texture_data, tex->data, old_data_size);
++					if (__builtin_expect(vgl_addr_needs_dcache_flush(texture_data), 0))
++						vgl_dcache_flush(texture_data, (size_t)old_data_size);
+ 				}
+-			}
+-
+-			// Set new mip count.
+-			if (texture_data)
++				gpu_free_texture_data(tex);
+ 				mip_count = mip_level;
++			}
+ 		}
+ 	} else {
+ 		mip_count = mip_level;
+@@ -918,10 +919,12 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 		} else {
+ 			vgl_memset(mip_data, 0, mip_size);
+ 		}
++		if (!used_transfer && __builtin_expect(vgl_addr_needs_dcache_flush(mip_data), 0))
++			vgl_dcache_flush(mip_data, (size_t)mip_size);
+ 
+ 		// Initializing texture and validating it
+ 		tex->mip_count = mip_count + 1;
+-		vglInitSwizzledTexture(&tex->gxm_tex, texture_data, format, tex_width, tex_height, tex->use_mips ? tex->mip_count : 0);
++		vglInitSwizzledTexture(&tex->gxm_tex, texture_data, format, tex_width, tex_height, tex->use_mips ? tex->mip_count : 1);
+ 		tex->palette_data = NULL;
+ 		tex->status = TEX_VALID;
+ 		tex->data = texture_data;
+@@ -1033,7 +1036,10 @@ void gpu_alloc_mipmaps_ex(int level, texture *tex, GLboolean generate) {
+ 			}
+ 			if (copy_bytes > size)
+ 				copy_bytes = size;
+-			vgl_memcpy(texture_data, old_data, copy_bytes);
++			if (__builtin_expect(vgl_addr_needs_dcache_flush(texture_data) || vgl_addr_needs_dcache_flush(old_data), 0))
++				vgl_fast_memcpy(texture_data, old_data, copy_bytes);
++			else
++				vgl_memcpy(texture_data, old_data, copy_bytes);
+ 			if (__builtin_expect(vgl_addr_needs_dcache_flush(texture_data), 0))
+ 				vgl_dcache_flush(texture_data, copy_bytes);
+ 			gpu_free_texture_data(tex);
+@@ -1041,6 +1047,7 @@ void gpu_alloc_mipmaps_ex(int level, texture *tex, GLboolean generate) {
+ 
+ 		// Performing a chain downscale process to generate requested mipmaps
+ 		GLboolean pending_transfer = GL_FALSE;
++		GLboolean had_transfer = GL_FALSE;
+ 		if (generate) {
+ 			SceGxmTransferFormat fmt = tex_format_to_transfer(format);
+ 			uint8_t *curPtr = (uint8_t *)texture_data;
+@@ -1053,7 +1060,7 @@ void gpu_alloc_mipmaps_ex(int level, texture *tex, GLboolean generate) {
+ 			for (int j = 0; j < level - 1; j++) {
+ 				if (curWidth <= 1 || curHeight <= 1)
+ 					break;
+-				uint32_t curSrcStride = VGL_ALIGN(curWidth, 8);
++				uint32_t curSrcStride = (j == 0) ? VGL_ALIGN(orig_w, 8) : VGL_ALIGN(curWidth, 8);
+ 				uint32_t curDstStride = VGL_ALIGN(curWidth >> 1, 8);
+ 				uint8_t *dstPtr = curPtr + jumps[j];
+ 				int hw_ok = 0;
+@@ -1068,6 +1075,7 @@ void gpu_alloc_mipmaps_ex(int level, texture *tex, GLboolean generate) {
+ 				}
+ 				if (hw_ok) {
+ 					pending_transfer = GL_TRUE;
++					had_transfer = GL_TRUE;
+ 				} else { // sceGxmTransferDownscale unsupported size or format rejection: fall back to CPU downscaling
+ 					if (pending_transfer) {
+ 						sceGxmTransferFinish();
+@@ -1103,7 +1111,7 @@ void gpu_alloc_mipmaps_ex(int level, texture *tex, GLboolean generate) {
+ 		tex->status = TEX_VALID;
+ 		tex->data = texture_data;
+ #ifndef TEXTURES_SPEEDHACK
+-		if (pending_transfer)
++		if (had_transfer)
+ 			tex->last_frame = vgl_framecount;
+ 		else if (texture_data != old_data)
+ 			tex->last_frame = OBJ_NOT_USED;
+diff --git a/source/utils/gxm_cache.h b/source/utils/gxm_cache.h
+index 9237c44..d6fcd36 100644
+--- a/source/utils/gxm_cache.h
++++ b/source/utils/gxm_cache.h
+@@ -120,6 +120,11 @@ static inline __attribute__((always_inline)) void vgl_gxs_RegionClip(SceGxmConte
+ }
+ static inline __attribute__((always_inline)) int vgl_gxs_VertexTexture(SceGxmContext *ctx, unsigned int idx, const SceGxmTexture *tex) {
+ 	if (idx < 4) { // (units 0-3 cached; higher units pass through)
++		if (!tex) {
++			if (ctx == gxm_context)
++				vgl_gxs_valid &= ~(1u << (GXS_VTEX0 + idx));
++			return sceGxmSetVertexTexture(ctx, idx, tex);
++		}
+ 		const uint32_t *w = (const uint32_t *)tex;
+ 		if (!vgl_gxs_need(ctx, GXS_VTEX0 + idx, w, 4))
+ 			return 0;
+diff --git a/source/utils/gxm_utils.h b/source/utils/gxm_utils.h
+index 0231a61..3193295 100644
+--- a/source/utils/gxm_utils.h
++++ b/source/utils/gxm_utils.h
+@@ -108,10 +108,14 @@ static inline __attribute__((always_inline)) void vglGetTexSizes(SceGxmTexture *
+ 	}
+ }
+ static inline __attribute__((always_inline)) void vglSetTexUMode(SceGxmTexture *texture, SceGxmTextureAddrMode addrMode) {
++	if (sceGxmTextureGetType(texture) == SCE_GXM_TEXTURE_LINEAR && addrMode != SCE_GXM_TEXTURE_ADDR_CLAMP)
++		addrMode = SCE_GXM_TEXTURE_ADDR_CLAMP;
+ 	SceGxmTextureInternal *tex = (SceGxmTextureInternal *)texture;
+ 	tex->control_words[0] = ((addrMode << 6) & 0x1C0) | tex->control_words[0] & 0xFFFFFE3F;
+ }
+ static inline __attribute__((always_inline)) void vglSetTexVMode(SceGxmTexture *texture, SceGxmTextureAddrMode addrMode) {
++	if (sceGxmTextureGetType(texture) == SCE_GXM_TEXTURE_LINEAR && addrMode != SCE_GXM_TEXTURE_ADDR_CLAMP)
++		addrMode = SCE_GXM_TEXTURE_ADDR_CLAMP;
+ 	SceGxmTextureInternal *tex = (SceGxmTextureInternal *)texture;
+ 	tex->control_words[0] = ((addrMode << 3) & 0x38) | tex->control_words[0] & 0xFFFFFFC7;
+ }
+@@ -140,7 +144,8 @@ static inline __attribute__((always_inline)) void vglSetTexLodBias(SceGxmTexture
+ }
+ static inline __attribute__((always_inline)) void vglSetTexMipmapCount(SceGxmTexture *texture, uint32_t count) {
+ 	SceGxmTextureInternal *tex = (SceGxmTextureInternal *)texture;
+-	tex->control_words[0] = tex->control_words[0] & 0xFFE1FFFF | (((count - 1) & 0xF) << 17);
++	uint32_t mp = count > 0 ? (count > 16 ? 16 : count) : 1;
++	tex->control_words[0] = tex->control_words[0] & 0xFFE1FFFF | (((mp - 1) & 0xF) << 17);
+ }
+ static inline __attribute__((always_inline)) void vglSetTexGammaMode(SceGxmTexture *texture, SceGxmTextureGammaMode mode) {
+ 	SceGxmTextureInternal *tex = (SceGxmTextureInternal *)texture;
+@@ -152,21 +157,24 @@ static inline __attribute__((always_inline)) void vglSetTexPalette(SceGxmTexture
+ }
+ static inline __attribute__((always_inline)) void vglInitLinearTexture(SceGxmTexture *texture, const void *data, SceGxmTextureFormat texFormat, unsigned int width, unsigned int height, unsigned int mipCount) {
+ 	SceGxmTextureInternal *tex = (SceGxmTextureInternal *)texture;
+-	tex->control_words[0] = ((mipCount - 1) & 0xF) << 17 | 0x3E00090 | texFormat & 0x80000000;
++	uint32_t mp = mipCount > 0 ? (mipCount > 16 ? 16 : mipCount) : 1;
++	tex->control_words[0] = ((mp - 1) & 0xF) << 17 | 0x3E00090 | texFormat & 0x80000000;
+ 	tex->control_words[1] = (height - 1) | 0x60000000 | ((width - 1) << 12) | texFormat & 0x1F000000;
+ 	tex->control_words[2] = (uint32_t)data & 0xFFFFFFFC;
+ 	tex->control_words[3] = ((texFormat & 0x7000) << 16) | 0x80000000;
+ }
+ static inline __attribute__((always_inline)) void vglInitCubeTexture(SceGxmTexture *texture, const void *data, SceGxmTextureFormat texFormat, unsigned int width, unsigned int height, unsigned int mipCount) {
+ 	SceGxmTextureInternal *tex = (SceGxmTextureInternal *)texture;
+-	tex->control_words[0] = ((mipCount - 1) & 0xF) << 17 | 0x3E00090 | texFormat & 0x80000000;
++	uint32_t mp = mipCount > 0 ? (mipCount > 16 ? 16 : mipCount) : 1;
++	tex->control_words[0] = ((mp - 1) & 0xF) << 17 | 0x3E00090 | texFormat & 0x80000000;
+ 	tex->control_words[1] = (31 - __builtin_clz(height)) | 0x40000000 | ((31 - __builtin_clz(width)) << 16) | texFormat & 0x1F000000;
+ 	tex->control_words[2] = (uint32_t)data & 0xFFFFFFFC;
+ 	tex->control_words[3] = ((texFormat & 0x7000) << 16) | 0x80000000;
+ }
+ static inline __attribute__((always_inline)) void vglInitSwizzledTexture(SceGxmTexture *texture, const void *data, SceGxmTextureFormat texFormat, unsigned int width, unsigned int height, unsigned int mipCount) {
+ 	SceGxmTextureInternal *tex = (SceGxmTextureInternal *)texture;
+-	tex->control_words[0] = ((mipCount - 1) & 0xF) << 17 | 0x3E00090 | texFormat & 0x80000000;
++	uint32_t mp = mipCount > 0 ? (mipCount > 16 ? 16 : mipCount) : 1;
++	tex->control_words[0] = ((mp - 1) & 0xF) << 17 | 0x3E00090 | texFormat & 0x80000000;
+ 	tex->control_words[1] = (height - 1) | 0xA0000000 | ((width - 1) << 12) | texFormat & 0x1F000000;
+ 	tex->control_words[2] = (uint32_t)data & 0xFFFFFFFC;
+ 	tex->control_words[3] = ((texFormat & 0x7000) << 16) | 0x80000000;
+diff --git a/source/utils/mem_utils.c b/source/utils/mem_utils.c
+index fc2f20b..521cf12 100644
+--- a/source/utils/mem_utils.c
++++ b/source/utils/mem_utils.c
+@@ -633,28 +633,65 @@ vglMemType vgl_mem_get_type_by_addr(void *addr) {
+ extern void kuKernelFlushCaches(const void *ptr, SceSize len) __attribute__((weak));
+ extern int kuPowerGetSysClockFrequency(void) __attribute__((weak));
+ 
++static GLboolean vgl_allow_kubridge_flush = GL_TRUE;
++static int vgl_kubridge_flush_state = -1; // -1: unprobed, 0: unavailable/disallowed, 1: available
++
++void vglSetAllowKubridgeFlush(GLboolean allow) {
++	GLboolean want = allow ? GL_TRUE : GL_FALSE;
++	__atomic_store_n(&vgl_allow_kubridge_flush, want, __ATOMIC_RELEASE);
++	__atomic_store_n(&vgl_kubridge_flush_state, want ? -1 : 0, __ATOMIC_RELEASE);
++}
++
++void vglFlushCacheIfNeeded(const void *addr, size_t size) {
++	if (addr && size && vgl_addr_needs_dcache_flush(addr))
++		vgl_dcache_flush(addr, size);
++}
++
+ void vgl_dcache_flush(const void *addr, size_t size) {
+ 	if (!addr || !size)
+ 		return;
+-	static int kubridge_state = -1; // -1: unprobed, 0: unavailable, 1: available
+-	if (kubridge_state < 0) {
+-		void (*ku_flush)(const void *, SceSize) = kuKernelFlushCaches;
+-		int (*ku_clk)(void) = kuPowerGetSysClockFrequency;
+-		__asm__ volatile("" : "+r"(ku_flush), "+r"(ku_clk));
+-		kubridge_state = (ku_flush != NULL && (ku_clk == NULL || ku_clk() > 0)) ? 1 : 0;
+-	}
+-	if (kubridge_state > 0) {
+-		kuKernelFlushCaches(addr, (SceSize)size);
++	int st = __atomic_load_n(&vgl_kubridge_flush_state, __ATOMIC_ACQUIRE);
++	if (__builtin_expect(st < 0, 0)) {
++		if (!__atomic_load_n(&vgl_allow_kubridge_flush, __ATOMIC_ACQUIRE)) {
++			st = 0;
++		} else {
++			void (*ku_flush)(const void *, SceSize) = kuKernelFlushCaches;
++			int (*ku_clk)(void) = kuPowerGetSysClockFrequency;
++			__asm__ volatile("" : "+r"(ku_flush), "+r"(ku_clk));
++			st = (ku_flush != NULL && ku_clk != NULL && ku_clk() > 0) ? 1 : 0;
++		}
++		__atomic_store_n(&vgl_kubridge_flush_state, st, __ATOMIC_RELEASE);
++	}
++	uintptr_t start = (uintptr_t)addr & ~(uintptr_t)63u;
++	uintptr_t end = ((uintptr_t)addr + size + 63u) & ~(uintptr_t)63u;
++	if (end <= start)
++		return;
++	if (st > 0) {
++		kuKernelFlushCaches((const void *)start, (SceSize)(end - start));
+ 		return;
+ 	}
+ 	vglMemType type = vgl_mem_get_type_by_addr((void *)addr);
+ 	if ((unsigned)type < VGL_MEM_ALL && mempool_uid[type] >= 0) {
+-		sceKernelSyncVMDomain(mempool_uid[type], (void *)addr, (SceSize)size);
++		int r = sceKernelSyncVMDomain(mempool_uid[type], (void *)start, (SceSize)(end - start));
++		if (r < 0) {
++			static GLboolean warned_syncvm = GL_FALSE;
++			if (!warned_syncvm) {
++				warned_syncvm = GL_TRUE;
++				vgl_log("[VGL_DCACHE] warning: sceKernelSyncVMDomain(type=%d, uid=0x%08X, addr=%p, size=%u) failed: 0x%08X\n",
++					(int)type, (unsigned)mempool_uid[type], (void *)start, (unsigned)(end - start), (unsigned)r);
++			}
++		}
+ 	}
+ }
+ 
+ size_t vgl_mem_get_free_space(vglMemType type) {
+-	if ((unsigned)type >= VGL_MEM_EXTERNAL) {
++	if (type == VGL_MEM_ALL) {
++		size_t size = 0;
++		for (int i = 0; i < VGL_MEM_EXTERNAL; i++) {
++			size += vgl_mem_get_free_space(i);
++		}
++		return size;
++	} else if ((unsigned)type >= VGL_MEM_EXTERNAL) {
+ 		return 0;
+ #ifdef PHYCONT_ON_DEMAND
+ 	} else if (type == VGL_MEM_PHYCONT) {
+@@ -670,12 +707,6 @@ size_t vgl_mem_get_free_space(vglMemType type) {
+ 			return info.size_phycont;
+ 		}
+ #endif
+-	} else if (type == VGL_MEM_ALL) {
+-		size_t size = 0;
+-		for (int i = 0; i < VGL_MEM_EXTERNAL; i++) {
+-			size += vgl_mem_get_free_space(i);
+-		}
+-		return size;
+ #ifdef HAVE_CUSTOM_HEAP
+ 	} else {
+ 		return tm_free[type];
+@@ -706,8 +737,10 @@ size_t vgl_mem_get_total_space(vglMemType type) {
+ 			size += vgl_mem_get_total_space(i);
+ 		}
+ 		return size;
+-	} else {
++	} else if ((unsigned)type < VGL_MEM_ALL) {
+ 		return mempool_size[type];
++	} else {
++		return 0;
+ 	}
+ }
+ 
+diff --git a/source/utils/wrcopy.c b/source/utils/wrcopy.c
+index d3dbbe5..4c03790 100644
+--- a/source/utils/wrcopy.c
++++ b/source/utils/wrcopy.c
+@@ -3,6 +3,7 @@
+  *  - vgl_wr_copy: NEON 64B / vstm 128B / DMA copies into uncached pools (stream buffers, uniform ring) with mode 3 -> mode 1 NEON fallback.
+  *  - vgl_tex_copy: DMA engine contiguous linear texture upload copy (8 KiB+, full span strictly below 0x81000000).
+  */
++#include "../shared.h"
+ #include <stdint.h>
+ #include <string.h>
+ #include <psp2/kernel/clib.h>
+@@ -13,7 +14,7 @@
+ #define vgl_fast_memcpy sceClibMemcpy
+ #endif
+ 
+-#define VGL_WRCOPY_MIN 192u
++#define VGL_WRCOPY_MIN 64u
+ #define VGL_DMA_ADDR_LIMIT 0x81000000u
+ #ifndef VGL_WR_ADDR
+ #define VGL_WR_ADDR(p) ((uint32_t)(uintptr_t)(p))
+@@ -67,7 +68,9 @@ void vglWriteCopyVariant(int mode, void *dst, const void *src, uint32_t n) {
+ 	const uint8_t *s = (const uint8_t *)src;
+ 	if (mode == 3) {
+ 		if (n >= 0x2000u) {
+-			if (VGL_DMA_SPAN_OK(s, n) && VGL_DMA_SPAN_OK(d, n)) {
++			if (VGL_DMA_SPAN_OK(s, n) && VGL_DMA_SPAN_OK(d, n) && !vgl_addr_needs_dcache_flush(d)) {
++				if (vgl_addr_needs_dcache_flush(s))
++					vgl_dcache_flush((void *)s, n);
+ 				if (sceDmacMemcpy(d, s, n) >= 0) {
+ 					vgl_wr_stat[4]++;
+ 					vgl_wr_stat[5] += n;
+@@ -145,12 +148,20 @@ void vglTextureCopyStats(uint32_t *out6) {
+ 		out6[i] = vgl_tex_stat[i];
+ }
+ void vgl_tex_copy(void *dst, const void *src, uint32_t n) {
++	if (__builtin_expect(vgl_addr_needs_dcache_flush(dst), 0)) {
++		vgl_tex_stat[3]++;
++		vgl_fast_memcpy(dst, src, n);
++		vgl_dcache_flush(dst, n);
++		return;
++	}
+ 	const int m = vgl_tex_mode;
+ 	if (m == 0) {
+ 		vgl_fast_memcpy(dst, src, n);
+ 		return;
+ 	}
+ 	if (n >= 0x2000u && VGL_DMA_SPAN_OK(src, n) && VGL_DMA_SPAN_OK(dst, n)) {
++		if (vgl_addr_needs_dcache_flush(src))
++			vgl_dcache_flush((void *)src, n);
+ 		const uint64_t t0 = sceKernelGetProcessTimeWide();
+ 		if (sceDmacMemcpy(dst, src, n) >= 0) {
+ 			vgl_tex_stat[0]++;
+diff --git a/source/vitaGL.h b/source/vitaGL.h
+index c28300d..db729db 100644
+--- a/source/vitaGL.h
++++ b/source/vitaGL.h
+@@ -1302,6 +1302,7 @@ uint32_t vglGetDirectFlips(void);
+ uint32_t vglGetDirectRefusals(void);
+ uint32_t vglGetDisplayTextures(void);
+ uint32_t vglGetDisplayFailure(uint32_t *out); // patch 0032: the last vglMakeDisplayTexture refusal's details (10 words); returns the refusal count
++uint32_t vglGetDisplayFlipFailures(void); // patch 0061: count of failed sceDisplaySetFrameBuf calls in display_queue_callback
+ 
+ // Replaces original texture data pointer with a new one in a GL texture.
+ void vglOverloadTexDataPointer(GLenum target, void *data);
+@@ -1423,11 +1424,18 @@ void vglReserveTextureLevels(GLsizei width, GLsizei height, GLint levels);
+ // object and touching no GXM state, so any thread but the GL thread's may call it. 0: both entries are in the cache; else see
+ // custom_shaders.c (bit 0x100: a failure; -1: cannot run).
+ int vglEnableAsyncCompiler(void);
++int vglShaderCompilerLockInit(void);
+ int vglCompileShaderPairToCache(const char *vs_src, const char *fs_src, GLboolean fs_low_precision, int *compiled);
+ 
+ // Allows to swap between triple and double buffering. Default value: GL_TRUE.
+ void vglUseTripleBuffering(GLboolean usage);
+ uint32_t vglGetMaskSkips(void); /* MASK_SKIP builds */
++void vglSetMaskKeep(GLboolean on); /* MASK_KEEP: unloaded background mask keep + per-surface mask keep (default GL_FALSE) */
++void vglSetMaskKeepDisplay(GLboolean on); /* MASK_KEEP: background mask keep for display scene (default GL_FALSE) */
++uint32_t vglGetMaskKeeps(void); /* MASK_KEEP: total mask quads skipped */
++void vglGetMaskKeepStats(uint32_t *drawn, uint32_t *kept); /* Per-surface MASK_KEEP stats (drawn vs kept) */
++void vglSetMaskClip(GLboolean enable); /* MASK_CLIP: clip scissor-clear quad to previous scissor region (default GL_FALSE) */
++void vglGetMaskClipStats(uint32_t *narrowed, uint32_t *kpx_saved); /* MASK_CLIP stats */
+ GLint vglFramebufferDepthTexture(GLuint fb); /* DEPTH_SAMPLE builds: the row width in samples, 0 when refused */
+ void vglSetNextSceneDepthModes(GLboolean load, GLboolean store); /* DEPTH_HINT builds */
+ GLboolean vglSetNextSceneValidRegion(GLint xMax, GLint yMax); /* VP26_VALID_REGION builds (patch 0028): the region (0,0)-(xMax,yMax) */
+@@ -1534,6 +1542,10 @@ void vglSetLazyClear(GLboolean on);
+ // Returns number of unused custom program slots (MAX_CUSTOM_PROGRAMS - live).
+ unsigned vglGetFreeProgramSlots(void);
+ 
++// Safe Mode gate for kubridge D-cache flush probing/calls (default GL_TRUE; GL_FALSE forces sceKernelSyncVMDomain fallback).
++void vglSetAllowKubridgeFlush(GLboolean allow);
++void vglFlushCacheIfNeeded(const void *addr, size_t size);
++
+ // Allows vitaGL to use newlib memory once all internal mempools are exhausted. Default value: GL_TRUE.
+ void vglUseExtraMem(GLboolean usage);
+ 
+-- 
+2.43.0
+

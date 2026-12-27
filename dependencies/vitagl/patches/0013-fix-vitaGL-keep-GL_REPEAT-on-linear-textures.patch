@@ -1,0 +1,40 @@
+From e98807645e44d823270e8b6d5410c14ccf313319 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:09:00 -0500
+Subject: [PATCH 13/13] fix(vitaGL): keep GL_REPEAT on linear textures
+
+The previous commit forced every non-clamp address mode to CLAMP on linear textures. The SDK's validation
+(as reimplemented by Vita3K, SceGxm verify_texture_mode) refuses only MIRROR and the border modes there, so
+linear textures that tile (non power-of-two, under 8 texels, front-end mip chains) stopped repeating.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+---
+ source/utils/gxm_utils.h | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/source/utils/gxm_utils.h b/source/utils/gxm_utils.h
+index 3193295..dce1d65 100644
+--- a/source/utils/gxm_utils.h
++++ b/source/utils/gxm_utils.h
+@@ -108,14 +108,14 @@ static inline __attribute__((always_inline)) void vglGetTexSizes(SceGxmTexture *
+ 	}
+ }
+ static inline __attribute__((always_inline)) void vglSetTexUMode(SceGxmTexture *texture, SceGxmTextureAddrMode addrMode) {
+-	if (sceGxmTextureGetType(texture) == SCE_GXM_TEXTURE_LINEAR && addrMode != SCE_GXM_TEXTURE_ADDR_CLAMP)
+-		addrMode = SCE_GXM_TEXTURE_ADDR_CLAMP;
++	if (sceGxmTextureGetType(texture) == SCE_GXM_TEXTURE_LINEAR && addrMode == SCE_GXM_TEXTURE_ADDR_MIRROR)
++		addrMode = SCE_GXM_TEXTURE_ADDR_CLAMP; // (MIRROR needs a swizzled texture; REPEAT and MIRROR_CLAMP are valid on linear ones)
+ 	SceGxmTextureInternal *tex = (SceGxmTextureInternal *)texture;
+ 	tex->control_words[0] = ((addrMode << 6) & 0x1C0) | tex->control_words[0] & 0xFFFFFE3F;
+ }
+ static inline __attribute__((always_inline)) void vglSetTexVMode(SceGxmTexture *texture, SceGxmTextureAddrMode addrMode) {
+-	if (sceGxmTextureGetType(texture) == SCE_GXM_TEXTURE_LINEAR && addrMode != SCE_GXM_TEXTURE_ADDR_CLAMP)
+-		addrMode = SCE_GXM_TEXTURE_ADDR_CLAMP;
++	if (sceGxmTextureGetType(texture) == SCE_GXM_TEXTURE_LINEAR && addrMode == SCE_GXM_TEXTURE_ADDR_MIRROR)
++		addrMode = SCE_GXM_TEXTURE_ADDR_CLAMP; // (MIRROR needs a swizzled texture; REPEAT and MIRROR_CLAMP are valid on linear ones)
+ 	SceGxmTextureInternal *tex = (SceGxmTextureInternal *)texture;
+ 	tex->control_words[0] = ((addrMode << 3) & 0x38) | tex->control_words[0] & 0xFFFFFFC7;
+ }
+-- 
+2.43.0
+

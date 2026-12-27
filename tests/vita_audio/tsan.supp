@@ -1,0 +1,5 @@
+# One-word statistics and the latency target: written by one thread, read by others for the log line and the fill level.
+race:stat_max
+race:audio_log_stats
+race:audio_output_thread
+race:mix_ahead_thread

@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "releaseId": "melee-v1.0",
+  "titleId": "MLHD00001",
+  "displayName": "Super Smash Bros. Melee HD",
+  "version": "1.0",
+  "minInstallerVersion": "1.1",
+  "visibility": "public",
+  "releaseState": "ready",
+  "recipeId": "melee",
+  "package": {
+    "path": "Melee-HD-Vita.vpk",
+    "sha256": "b509d2bec5f32e14bcbbc8780cfde4eec3435aebf40d35f26e4137a49c242cbc",
+    "runtimeSha256": "e5e026908b790b018e869cb4f49747cc7f0be78b5c506364a92162094ab77f1c"
+  },
+  "requiredInputs": [
+    {
+      "id": "game",
+      "label": "GameCube USA game file (GALE01, version 1.02)",
+      "kind": "melee-disc"
+    },
+    {
+      "id": "shader",
+      "label": "Shader compiler (libshacccg.suprx)",
+      "kind": "shader-compiler"
+    }
+  ],
+  "optionalInputs": [],
+  "destinations": {
+    "data": "ux0:data/melee-hd/game"
+  },
+  "preparation": [],
+  "protectedPaths": [
+    "ux0:data/melee-hd/save",
+    "ux0:data/melee-hd/online",
+    "ux0:data/melee-hd/settings.bin",
+    "ux0:data/melee-hd/control-settings.bin",
+    "ux0:data/melee-hd/config.txt",
+    "ux0:data/melee-hd/textures",
+    "ux0:data/melee-hd/overlay",
+    "ux0:data/melee-hd/art"
+  ],
+  "prerequisites": [
+    "shader-compiler"
+  ],
+  "limits": {
+    "maxFiles": 10000,
+    "maxFileBytes": 2147483648,
+    "maxTotalBytes": 4294967296
+  },
+  "appUpdateFrom": []
+}

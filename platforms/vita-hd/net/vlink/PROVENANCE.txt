@@ -1,0 +1,19 @@
+vlink/: the multiplayer network stack, vendored from the Galaxy 3.1.2 client (net/src, net/include, net/deps), itself the Strikers Charged 1.3 net
+stack. Vendored files are the upstream ones with these changes only:
+
+  identity (mechanical)   frame magic SMGK/SMGF -> MLHK/MLHF, UDP port 41100 -> 41200, ad hoc id/group SMGV00001/SMGMP001 -> MLHD00001/MLHDMP01,
+                          user agent GalaxyVita -> MeleeVita, "X-Msc-Game: smg" -> "melee", SMG_* / smg_* names -> MLH_* / mlh_*
+                          (np_https_roots.h and monocypher are untouched)
+  include path            "../include/np_glue.h" -> "np_glue.h" (np_glue.h sits next to the sources here)
+  online/np_net.h         kMaxPeers 5: a room is 4 players + 2 spectators (6 slots)
+  online/np_signal*.{h,cpp}, online/np_online.{h,cpp}, vlink_online.cpp, online/np_online_api.h
+                          attach to a room the menus already hold: NpNetAttach(room, spectate, name) ("@CODE" = rejoin, "+CODE" = spectate),
+                          keepRoom (stopping the transport does not leave the room), the melee-online server's room view (peers[] before members[]),
+                          its pacing hints (nextWaitSec / nextPollMs), mesh topology by default (MLH_NET_TOPOLOGY=star for the old star)
+  hdsvc_pow.h             Galaxy mp_pow.h with the guard / namespace renamed
+  mp_name_filter.*        Galaxy mp_name_filter.* (namespace mp_nf kept; guard renamed)
+
+Everything else (VLink virtual network, STUN, NAT-PMP/UPnP, hole punching, TURN relay fallback, relay-only, ad hoc "Nearby", np_peer XChaCha20-Poly1305
+sessions, np_https + the bundled roots, the system keyboard wrapper) is as shipped by Galaxy. The Vita build compiles these files through the wrappers
+platforms/vita-hd/src/hdnet_net_*.cpp (NP_TARGET_VITA, NP_HAVE_MBEDTLS for the three np_https sources); the host build lists them in host/CMakeLists.txt.
+mbedtls itself is not in the tree: the Vita link takes the prebuilt prefix (include + libmbedtls / libmbedx509 / libmbedcrypto) from the build scripts.

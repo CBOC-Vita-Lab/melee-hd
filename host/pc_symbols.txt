@@ -1,0 +1,69 @@
+# Stub list for src/host_pc_gen.cpp. Regenerate (from the repo root):
+#   python3 host/tools/gen_stubs.py --out host/src/host_pc_gen.cpp --roots src,extern/aurora/include --symbols host/pc_symbols.txt \
+#     --include pc/pc.h,pc/net.h,pc/net_lan.h,pc/net_match.h,pc/net_chat.h,pc/net_rank.h,pc/net_rank_session.h,pc/net_rank_store.h,pc/slp.h,pc/music_stream.h,pc/file_cache.h,pc/textures.h,pc/input_poll.h,dolphin/thp.h
+# Per-symbol directives (weak, { body }, trailing /* note */, %header, %prelude): see the docstring of host/tools/gen_stubs.py.
+%header <stdlib.h>
+%prelude extern "C" __attribute__((weak)) int hdset_host_flag(int which) { (void) which; return 0; }   /* host_options_glue.c has the real one (HD Settings flags) */
+THPInit
+pc_file_cache_get
+pc_file_cache_mark
+pc_file_cache_preload
+pc_file_cache_get_size
+pc_file_cache_put
+pc_file_cache_require
+pc_file_cache_start_prewarm
+pc_get_hud_mode { const char* e = getenv("MELEE_HOST_HUD_MODE"); return e ? atoi(e) : 0; }  /* host: 1 = Wide HUD */
+pc_gfx_scene
+pc_input_poll_init
+pc_is_free_camera_enabled
+pc_is_frozen_stadium_enabled { return hdset_host_flag(1) != 0; }
+pc_is_unlock_all_enabled { return hdset_host_flag(0) != 0; }
+pc_music_stream_is_playing
+pc_music_stream_open
+pc_music_stream_set_volume
+pc_music_stream_stop
+pc_net_desync weak /* hdnet_game.c has the real one where it is linked */
+pc_net_init
+pc_net_match_clipboard_code
+pc_net_match_contacts
+pc_net_match_copy_code
+pc_net_match_identity
+pc_net_match_local_code
+pc_net_match_opponent_code
+pc_net_match_poll
+pc_net_match_poll_publication
+pc_net_match_profile_directory
+pc_net_match_progress
+pc_net_match_publication
+pc_net_match_publish_rank
+pc_net_match_seed
+pc_net_match_start
+pc_net_match_start_frame
+pc_net_match_state
+pc_net_match_stop
+pc_rank_display
+pc_rank_session_abort
+pc_rank_session_active
+pc_rank_session_choose_stage
+pc_rank_session_game
+pc_rank_session_poll
+pc_rank_session_seconds
+pc_rank_session_set_complete
+pc_rank_session_stage
+pc_rank_session_stage_available
+pc_rank_session_stage_begin
+pc_rank_session_stage_port
+pc_rank_session_stage_prompt
+pc_rank_session_state
+pc_rank_session_stocks
+pc_rank_store_close
+pc_rank_store_current
+pc_rank_store_open
+pc_set_net_target
+pc_slp_match_end
+pc_slp_match_start
+pc_slp_pre_frame
+pc_slp_tick_begin
+pc_slp_tick_end
+pc_textures_init
+pc_thp_decode_frame

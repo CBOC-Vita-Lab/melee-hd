@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 13:02:00 +0000
+Subject: [PATCH] fix(vitaGL): STRICT_DRAW_COMPLIANCE packed flags (upstream
+ 7fac544, c5f2359, a5c5448)
+
+The two client-memory draw paths still wrote is_packed[attr_idx] and read is_packed[i]: with an
+attribute map out of order, a draw could read another attribute's vertex data. Ported the upstream
+fixes to this fork's two remaining paths (the third already had them): flags indexed by draw slot,
+nothing packed against a disabled attribute 0, disabled attributes skipped.
+(c5f2359's glReadPixels variable rename is not taken: no behaviour change.)
+---
+ source/custom_shaders.c | 26 ++++++++++++++++++++------
+ 1 file changed, 20 insertions(+), 6 deletions(-)
+
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index 4794e1c..60ceb57 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -1750,13 +1750,19 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ 	vbo *target_vbo = (vbo *)cur_vao->vertex_attrib_vbo[p->attr_map[0]];
+ #ifdef STRICT_DRAW_COMPLIANCE
+ 	GLboolean is_packed[VERTEX_ATTRIBS_NUM];
+-	vgl_memset(is_packed, GL_TRUE, p->attr_num * sizeof(GLboolean));
++	// upstream c5f2359 / a5c5448: attribute 0 disabled (a constant) = nothing to pack against
++	GLboolean packed_compatible = cur_vao->vertex_attrib_state & (1 << p->attr_map[0]) ? GL_TRUE : GL_FALSE;
++	vgl_memset(is_packed, packed_compatible, p->attr_num * sizeof(GLboolean));
+ #else
+ 	GLboolean is_packed = p->attr_num > 1;
+ 	if (is_packed) {
+ #endif
+ 		for (int i = 0; i < p->attr_num; i++) {
+ 			uint8_t attr_idx = p->attr_map[i];
++#ifdef STRICT_DRAW_COMPLIANCE
++			if (!(cur_vao->vertex_attrib_state & (1 << attr_idx)))
++				continue; // disabled attributes use their constant value (upstream c5f2359)
++#endif
+ 			vbo *attr_vbo = (vbo *)cur_vao->vertex_attrib_vbo[attr_idx];
+ 			if (attr_vbo) {
+ #ifdef STRICT_DRAW_COMPLIANCE
+@@ -1770,8 +1776,9 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ #endif
+ #ifdef STRICT_DRAW_COMPLIANCE
+ 			} else {
+-				if (!(cur_vao->vertex_attrib_offsets[p->attr_map[0]] + streams[0].stride > cur_vao->vertex_attrib_offsets[attr_idx] && cur_vao->vertex_attrib_offsets[attr_idx] >= cur_vao->vertex_attrib_offsets[p->attr_map[0]])) {
+-					is_packed[attr_idx] = GL_FALSE;
++				if (packed_compatible && !(cur_vao->vertex_attrib_offsets[p->attr_map[0]] + streams[0].stride > cur_vao->vertex_attrib_offsets[attr_idx] && cur_vao->vertex_attrib_offsets[attr_idx] >= cur_vao->vertex_attrib_offsets[p->attr_map[0]])) {
++					is_packed[i] = GL_FALSE; // upstream 7fac544: indexed by draw slot (read as is_packed[i] below), not by attribute
++
+ 				}
+ #endif
+ 			}
+@@ -2015,13 +2022,19 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ 	vbo *target_vbo = (vbo *)cur_vao->vertex_attrib_vbo[p->attr_map[0]];
+ #ifdef STRICT_DRAW_COMPLIANCE
+ 	GLboolean is_packed[VERTEX_ATTRIBS_NUM];
+-	vgl_memset(is_packed, GL_TRUE, p->attr_num * sizeof(GLboolean));
++	// upstream c5f2359 / a5c5448: attribute 0 disabled (a constant) = nothing to pack against
++	GLboolean packed_compatible = cur_vao->vertex_attrib_state & (1 << p->attr_map[0]) ? GL_TRUE : GL_FALSE;
++	vgl_memset(is_packed, packed_compatible, p->attr_num * sizeof(GLboolean));
+ #else
+ 	GLboolean is_packed = p->attr_num > 1;
+ 	if (is_packed) {
+ #endif
+ 		for (int i = 0; i < p->attr_num; i++) {
+ 			uint8_t attr_idx = p->attr_map[i];
++#ifdef STRICT_DRAW_COMPLIANCE
++			if (!(cur_vao->vertex_attrib_state & (1 << attr_idx)))
++				continue; // disabled attributes use their constant value (upstream c5f2359)
++#endif
+ 			vbo *attr_vbo = (vbo *)cur_vao->vertex_attrib_vbo[attr_idx];
+ 			if (attr_vbo) {
+ #ifdef STRICT_DRAW_COMPLIANCE
+@@ -2035,8 +2048,9 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ #endif
+ #ifdef STRICT_DRAW_COMPLIANCE
+ 			} else {
+-				if (!(cur_vao->vertex_attrib_offsets[p->attr_map[0]] + streams[0].stride > cur_vao->vertex_attrib_offsets[attr_idx] && cur_vao->vertex_attrib_offsets[attr_idx] >= cur_vao->vertex_attrib_offsets[p->attr_map[0]])) {
+-					is_packed[attr_idx] = GL_FALSE;
++				if (packed_compatible && !(cur_vao->vertex_attrib_offsets[p->attr_map[0]] + streams[0].stride > cur_vao->vertex_attrib_offsets[attr_idx] && cur_vao->vertex_attrib_offsets[attr_idx] >= cur_vao->vertex_attrib_offsets[p->attr_map[0]])) {
++					is_packed[i] = GL_FALSE; // upstream 7fac544: indexed by draw slot (read as is_packed[i] below), not by attribute
++
+ 				}
+ #endif
+ 			}

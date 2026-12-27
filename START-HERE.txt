@@ -1,0 +1,73 @@
+Super Smash Bros. Melee HD for PS Vita & PS TV - Version 1.0
+=============================================================
+
+Thanks for downloading Melee HD! This is Melee's own game code running
+natively on the Vita: a sharp 960x544 widescreen picture, with online,
+local and four-player PS TV play.
+
+
+What You Need
+-------------
+- A Vita or PS TV with homebrew enabled, VitaShell, and "Enable Unsafe
+  Homebrew" turned on in HENkaku Settings.
+- Your own Super Smash Bros. Melee, GameCube, USA, version 1.02 (GALE01),
+  as a plain .iso or an extracted folder. No game files are included.
+  (.rvz/.gcz/.ciso: convert to .iso in Dolphin first; see PREPARE-GAME.md.)
+- libshacccg.suprx in ur0:data/ (most homebrew-ready Vitas have it).
+- About 1.6 GB of free space.
+
+
+Easy Install
+------------
+CBOC Vita Installer on your computer can do it for you once Melee HD is in its list (see DESKTOP-INSTALL.md).
+Pick Melee HD, choose your game file and click Install.
+
+
+Manual Install
+--------------
+1. Copy Melee-HD-Vita.vpk to ux0:VPK/ on the Vita.
+2. Copy your game to ux0:data/melee-hd/GALE01.iso
+   (or an extracted disc to ux0:data/melee-hd/game/).
+   The old ux0:data/melee/GALE01.iso location still works.
+3. Install the VPK in VitaShell. Don't unzip it.
+4. Launch Melee HD from the LiveArea.
+
+On PS TV, put the game on a USB drive and see INSTALL.md.
+Optional for the smoothest play: PSVshell (500 MHz) and CapUnlocker
+(fourth CPU core). With both, the game aims for 60 fps. Without them,
+"Auto" picks a steady 30 at normal game speed (HD Settings -> Display
+-> Frame Rate to choose).
+
+
+Updating
+--------
+Install the new VPK over the old one. Your game, saves, settings and
+online account stay put. Saves live in ux0:data/melee-hd/save/;
+back that folder up now and then.
+
+
+Have Fun
+--------
+Handheld: Square attacks, Cross/Triangle jump, R shields, L grabs. In
+menus Cross confirms and Circle goes back. Press Triangle in Button
+Layout for the Classic (GameCube-style), Competitive or Rear Grab preset.
+PS TV: L2/R2 analog shields, R1 is Grab, L1 light shield (Triangle in
+Button Layout has a Swapped Face preset).
+Controls in a muddle? Hold START + SELECT while the game starts.
+The game won't start? Hold L + R while it launches for a Safe Start.
+A Safe Start notice appears after a crash or an L + R hold; the next
+start is normal.
+Pause and press SELECT, or go to Options -> HD SETTINGS, to change
+the picture, rules and controls.
+
+  Online play needs this version on every console; older builds can't
+  match with it.
+
+  Full install guide:  INSTALL.md
+  Controls:            CONTROLS.md
+  What's new:          CHANGELOG.md
+  Known issues:        KNOWN-ISSUES.md
+  Bugs and ideas:      https://github.com/CBOC-Vita-Lab/melee-hd/issues
+
+Melee HD is an unofficial fan project, not affiliated with Nintendo,
+HAL Laboratory or Sony.

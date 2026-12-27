@@ -1,0 +1,21 @@
+vitaGL as linked into Melee HD (LGPL-3.0-or-later; COPYING.LESSER of the upstream tree)
+
+Upstream:   https://github.com/Rinnegatamante/vitaGL
+Base:       9bf3e3f4e55efd1f4a191b179144f7f9a98cd925  (30 Oct 2026, "Avoid setting dirty flags when program doesn't change in glUseProgram.")
+Patches:    patches/*.patch, in file-name order, applied with `git apply` (0000) and `git am` / `git apply` (0001...) from the tree's root:
+  0000-vitagl-9bf3e3f-to-vgl312-base.patch   the Galaxy port's vgl312 set (its tools/vitagl patches 0001-0052 + hand edits) as one diff
+  0001-0008                                   Melee HD's own changes on top (git format-patch, one commit each)
+  0009-0010                                  later fixes (see each patch's header)
+  0011-0012                                  direct-draw stale mask, cache flushes, mipmap sync; Strikers v2.2 / Galaxy 3.2.3 fixes
+  0013                                       GL_REPEAT kept on linear textures
+  0014                                       uniform images made ahead on another core (GXV_BE_PREP)
+Build:      build_vitagl.sh <patched tree> <out prefix> [<melee-hd root>]   (define set, flags, and vgx_shader_reader.h from vgx/vgx/vita)
+All in one: tools/build_vita_deps.sh (fetches the base commit, applies the patches, builds lib/libvitaGL.a + include/vitaGL.h).
+
+The result reproduces the libvitaGL.a of Melee HD's VPK: applying the patches to the base gives a tree identical (diff -r) to the one the
+shipped library was built from. To relink Melee HD against a modified vitaGL, see docs/BUILDING-VITA.md ("Relinking LGPL components").
+
+Other prebuilt libraries in the link:
+  vitaShaRK (LGPL-3.0-or-later)  https://github.com/Rinnegatamante/vitaShaRK  df24065e65098b2d1ac533760109ad4367573f28, unmodified
+  SceShaccCgExt (GPL-3.0)   https://github.com/bythos14/SceShaccCgExt  fb0e9d338525b067f3679ab33571323336493cca, unmodified
+  math-neon, taiHEN and kubridge stubs: unmodified VitaSDK packages

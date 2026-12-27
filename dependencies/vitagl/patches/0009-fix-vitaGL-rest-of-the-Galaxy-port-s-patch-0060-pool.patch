@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 12:38:32 +0000
+Subject: [PATCH] fix(vitaGL): rest of the Galaxy port's patch 0060 (pool
+ bounds, precomp in-flight window, depth-texture binds)
+
+vgl_free / vgl_malloc_usable_size / vgl_realloc / the allocators treat a type outside the pools (an
+unknown pointer: vgl_mem_get_type_by_addr answers -1) as newlib memory instead of indexing
+mempool_mspace[-1] (a real crash in the Infected port). VGL_PC_INFLIGHT 6 instead of 5: a reused
+precomputed record must not still be read by the GPU. vglFramebufferDepthTexture and
+vglTexImageDepthBuffer forget the direct draw's texture program like the blit paths.
+---
+ source/custom_shaders.c  |  2 +-
+ source/framebuffers.c    |  2 ++
+ source/utils/mem_utils.c | 22 +++++++++++-----------
+ 3 files changed, 14 insertions(+), 12 deletions(-)
+
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index fdbd0b2..4794e1c 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -2443,7 +2443,7 @@ GLboolean vglDirectPackedTypes(void) {
+ 
+ // Precomputed GXM draws for static-VBO vglDrawElementsDirect hits (Wave 7, opt-in via vglPrecompDirectDraws).
+ #define VGL_PC_SLOT 256
+-#define VGL_PC_INFLIGHT (FRAME_PURGE_FREQ + 1)
++#define VGL_PC_INFLIGHT (FRAME_PURGE_FREQ + 2) /* 6 (Galaxy 0060): a reused record must not still be read by the GPU */
+ typedef struct {
+ 	const SceGxmVertexProgram *vprog;
+ 	const void *stream;
+diff --git a/source/framebuffers.c b/source/framebuffers.c
+index 5527787..e8b724b 100644
+--- a/source/framebuffers.c
++++ b/source/framebuffers.c
+@@ -1062,6 +1062,7 @@ GLint vglFramebufferDepthTexture(GLuint fb) {
+ 	tex->gxm_tex_ver++;
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_prog = NULL;
+ 	return row;
+ }
+ #endif
+@@ -1091,6 +1092,7 @@ void vglTexImageDepthBuffer(GLenum target) {
+ 		tex->gxm_tex_ver++;
+ 		vgl_tex_state_gen++;
+ 		vgl_tex_unit_dirty = ~0u;
++		vgl_direct_tex_prog = NULL;
+ 	} break;
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, target)
+diff --git a/source/utils/mem_utils.c b/source/utils/mem_utils.c
+index 0f12757..fc2f20b 100644
+--- a/source/utils/mem_utils.c
++++ b/source/utils/mem_utils.c
+@@ -654,7 +654,7 @@ void vgl_dcache_flush(const void *addr, size_t size) {
+ }
+ 
+ size_t vgl_mem_get_free_space(vglMemType type) {
+-	if (type == VGL_MEM_EXTERNAL) {
++	if ((unsigned)type >= VGL_MEM_EXTERNAL) {
+ 		return 0;
+ #ifdef PHYCONT_ON_DEMAND
+ 	} else if (type == VGL_MEM_PHYCONT) {
+@@ -713,7 +713,7 @@ size_t vgl_mem_get_total_space(vglMemType type) {
+ 
+ size_t vgl_malloc_usable_size(void *ptr) {
+ 	vglMemType type = vgl_mem_get_type_by_addr(ptr);
+-	if (type == VGL_MEM_EXTERNAL)
++	if ((unsigned)type >= VGL_MEM_EXTERNAL)
+ 		return malloc_usable_size(ptr);
+ #ifdef PHYCONT_ON_DEMAND
+ 	else if (type == VGL_MEM_PHYCONT) {
+@@ -741,7 +741,7 @@ void vgl_free(void *ptr) {
+ 	S24_MEM_BEGIN();
+ 	s24_took(type, ptr, -1);
+ #endif
+-	if (type == VGL_MEM_EXTERNAL)
++	if ((unsigned)type >= VGL_MEM_EXTERNAL)
+ #ifdef HAVE_WRAPPED_ALLOCATORS
+ 		__real_free(ptr);
+ #else
+@@ -759,7 +759,7 @@ void vgl_free(void *ptr) {
+ 		tm_max_failed_alloc[type] = tm_free[type] + 1;
+ 	}
+ #else
+-	else if (mempool_mspace[type])
++	else if ((unsigned)type < VGL_MEM_EXTERNAL && mempool_mspace[type])
+ 		sceClibMspaceFree(mempool_mspace[type], ptr);
+ #endif
+ #ifdef VP29_SLOW24
+@@ -782,7 +782,7 @@ static void *vgl_realloc_s24(void *ptr, size_t size);
+ #define vgl_realloc vgl_realloc_s24
+ #endif
+ void *vgl_malloc(size_t size, vglMemType type) {
+-	if (type == VGL_MEM_EXTERNAL)
++	if ((unsigned)type >= VGL_MEM_EXTERNAL)
+ #ifdef HAVE_WRAPPED_ALLOCATORS
+ 		return __real_malloc(size);
+ #else
+@@ -796,14 +796,14 @@ void *vgl_malloc(size_t size, vglMemType type) {
+ 	else if (size <= tm_max_failed_alloc[type])
+ 		return heap_alloc(type, size, MEM_ALIGNMENT);
+ #else
+-	else if (mempool_mspace[type])
++	else if ((unsigned)type < VGL_MEM_EXTERNAL && mempool_mspace[type])
+ 		return sceClibMspaceMalloc(mempool_mspace[type], size);
+ #endif
+ 	return NULL;
+ }
+ 
+ void *vgl_calloc(size_t num, size_t size, vglMemType type) {
+-	if (type == VGL_MEM_EXTERNAL)
++	if ((unsigned)type >= VGL_MEM_EXTERNAL)
+ #ifdef HAVE_WRAPPED_ALLOCATORS
+ 		return __real_calloc(num, size);
+ #else
+@@ -827,14 +827,14 @@ void *vgl_calloc(size_t num, size_t size, vglMemType type) {
+ 		return ret;
+ 	}
+ #else
+-	else if (mempool_mspace[type])
++	else if ((unsigned)type < VGL_MEM_EXTERNAL && mempool_mspace[type])
+ 		return sceClibMspaceCalloc(mempool_mspace[type], num, size);
+ #endif
+ 	return NULL;
+ }
+ 
+ void *vgl_memalign(size_t alignment, size_t size, vglMemType type) {
+-	if (type == VGL_MEM_EXTERNAL)
++	if ((unsigned)type >= VGL_MEM_EXTERNAL)
+ #ifdef HAVE_WRAPPED_ALLOCATORS
+ 		return __real_memalign(alignment, size);
+ #else
+@@ -848,7 +848,7 @@ void *vgl_memalign(size_t alignment, size_t size, vglMemType type) {
+ 	else if (size <= tm_max_failed_alloc[type])
+ 		return heap_alloc(type, size, alignment);
+ #else
+-	else if (mempool_mspace[type])
++	else if ((unsigned)type < VGL_MEM_EXTERNAL && mempool_mspace[type])
+ 		return sceClibMspaceMemalign(mempool_mspace[type], alignment, size);
+ #endif
+ 	return NULL;
+@@ -863,7 +863,7 @@ void *vgl_realloc(void *ptr, size_t size) {
+ #endif
+ 	}
+ 	vglMemType type = vgl_mem_get_type_by_addr(ptr);
+-	if (type == VGL_MEM_EXTERNAL) {
++	if ((unsigned)type >= VGL_MEM_EXTERNAL) {
+ #ifdef HAVE_WRAPPED_ALLOCATORS
+ 		return __real_realloc(ptr, size);
+ #else
