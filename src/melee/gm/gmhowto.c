@@ -1,4 +1,7 @@
 #include "gmhowto.h"
+#ifdef TARGET_PC
+#include <melee/mn/mntouch.h>
+#endif
 
 #include "gm_unsplit.h"
 #include "gmmain_lib.h"
@@ -71,6 +74,9 @@ void gm_Scene_HowTo_OnFrame(void)
         var_r31 = true;
     }
 #define HOWTO_DONE (lbMthp_8001F604() != 0)
+#endif
+#ifdef TARGET_PC
+    mnTouch_Anywhere(PAD_BUTTON_START); /* a tap is enough */
 #endif
     if (HOWTO_DONE ||
         (gm_GetButtonsTriggered(PAD_MAX_CONTROLLERS) &

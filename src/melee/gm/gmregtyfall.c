@@ -1,4 +1,7 @@
 #include "gmregtyfall.h"
+#ifdef TARGET_PC
+#include <melee/mn/mntouch.h>
+#endif
 
 #include "forward.h"
 #include "gm_unsplit.h"
@@ -585,6 +588,9 @@ void gm_Scene_ToyFall_OnEnter(void* unused)
 
 void gm_Scene_ToyFall_OnFrame(void)
 {
+#ifdef TARGET_PC
+    mnTouch_Anywhere(PAD_BUTTON_START); /* a tap is enough */
+#endif
     if (gm_804D6740 != 0) {
         gm_804D6740--;
     } else if (gm_GetButtonsTriggered(gm_801BF010()) & PAD_BUTTON_START) {

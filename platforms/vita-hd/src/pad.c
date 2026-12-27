@@ -77,6 +77,7 @@ static MeleePadLatch s_latch; /* Frame Rate 30: sample taken at the odd refresh 
 static int s_touch_ready;
 static int s_touch_down;
 static int s_touch_triggered;
+static int s_touch_age; /* PADReads since then: a finger nobody asked for (in a match) does not wait for the next menu */
 static int s_touch_x;
 static int s_touch_y;
 
@@ -354,8 +355,9 @@ static void update_rear(void)
 
 static void update_touch(void)
 {
-    SceTouchData touch;
-    int down;
+    SceTouchData buf[8], touch;
+    static uint64_t last_stamp;
+    int down, n, k;
 
     /* A PS TV has no touchscreen or rear touch panel (both stay not ready); a handheld in PS TV mode (MiniVitaTV) keeps them. */
     if (!s_touch_ready && !s_back_ready)
@@ -363,12 +365,28 @@ static void update_touch(void)
     update_rear();
     if (!s_touch_ready)
         return;
-    memset(&touch, 0, sizeof(touch));
-    if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1) < 1) {
+    /* The last few samples: at Frame Rate 30 a quick tap can come and go between two reads. */
+    memset(buf, 0, sizeof(buf));
+    n = sceTouchPeek(SCE_TOUCH_PORT_FRONT, buf, 8);
+    if (n < 1) {
         s_touch_down = 0;
         return;
     }
+    if (n > 8) n = 8;
+    touch = buf[0];
+    for (k = 1; k < n; ++k)
+        if (buf[k].timeStamp > touch.timeStamp) touch = buf[k];
+    if (touch.reportNum == 0 && !s_touch_down && last_stamp != 0) {
+        uint64_t const newest = touch.timeStamp;
+        for (k = 0; k < n; ++k)
+            if (buf[k].reportNum > 0 && buf[k].timeStamp > last_stamp) touch = buf[k];
+        last_stamp = newest;
+    } else {
+        last_stamp = touch.timeStamp;
+    }
     down = touch.reportNum > 0;
+    if (s_touch_triggered && ++s_touch_age > 12)
+        s_touch_triggered = 0;
     if (down && !s_touch_down) {
         int const width =
             s_touch_panel.maxDispX - s_touch_panel.minDispX;
@@ -390,6 +408,7 @@ static void update_touch(void)
             if (s_touch_y > 543)
                 s_touch_y = 543;
             s_touch_triggered = 1;
+            s_touch_age = 0;
         }
     }
     s_touch_down = down;
@@ -883,8 +902,10 @@ static int read_handheld(SceCtrlData* vita)
     return read;
 }
 
+extern void mnTouch_Pads(PADStatus* st); /* src/melee/mn/mntouch.c: what a tap in a menu presses */
 #ifndef MELEE_VITA_RELEASE
 extern void melee_pad_script(PADStatus* st);
+extern int melee_pad_script_touch(int* x, int* y);
 #endif
 
 /* A latched port sample as a SceCtrlData (the rest of the struct is unused by fill_status). */
@@ -998,8 +1019,13 @@ u32 PADRead(PADStatus* status)
         }
     }
 #ifndef MELEE_VITA_RELEASE
-    melee_pad_script(&status[0]); /* pad_script.c: presses from config.txt */
+    {
+        int x, y;
+        melee_pad_script(&status[0]); /* pad_script.c: presses from config.txt */
+        if (melee_pad_script_touch(&x, &y)) { s_touch_x = x; s_touch_y = y; s_touch_triggered = 1; s_touch_age = 0; }
+    }
 #endif
+    mnTouch_Pads(&status[0]);
     if (s_menu_nav_polls > 0)
         --s_menu_nav_polls;
     boot_reset_check();
@@ -1128,6 +1154,7 @@ bool melee_vita_pad_ext_buttons_seen(void)
 
 bool melee_vita_pad_touch_triggered(int* x, int* y)
 {
+    if (!melee_vita_touch_menus()) s_touch_triggered = 0;
     if (!s_touch_triggered || x == NULL || y == NULL)
         return false;
     *x = s_touch_x;

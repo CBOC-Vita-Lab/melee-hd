@@ -1,4 +1,7 @@
 #include "gmapproach.h"
+#ifdef TARGET_PC
+#include <melee/mn/mntouch.h>
+#endif
 
 #include "gm_unsplit.h"
 #include "gmscene.h"
@@ -127,6 +130,9 @@ static void gm_801ADB04(void)
 
 void gm_Scene_Approach_OnFrame(void)
 {
+#ifdef TARGET_PC
+    mnTouch_Anywhere(PAD_BUTTON_START); /* a tap is enough */
+#endif
     if (gm_80480D98.xC++ >= 0xB4 &&
         (HSD_PadCopyStatus[gm_80480D98.xE].trigger &
          (HSD_PAD_A | HSD_PAD_START)))

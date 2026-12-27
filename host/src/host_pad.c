@@ -5,7 +5,7 @@
  *     <f>[-<f1>][@<port>]:<item>|<item>...   entries separated by ',' or newlines, '#' comments
  *   <f> first frame, <f1> last frame (default: held 6 frames), port 1..4 (default 1).
  *   items: A B X Y Z L R START UP DOWN LEFT RIGHT (d-pad), SX=<-1..1> SY= CX= CY= (sticks),
- *          LT=<0..1> RT= (analog triggers; L/R also set the digital bit).
+ *          LT=<0..1> RT= (analog triggers; L/R also set the digital bit), T=<x>/<y> (a finger on the touch screen, once, 960x544).
  *   n<f>[-<f1>]: frames of the network match instead (0 = its first shared frame), so consoles that started apart press together.
  * Example: MELEE_HOST_INPUT="600:START,660-720:SX=1|A,900@2:B"
  * Port 1 is connected by default; ports named in the script are connected too. Without a script every
@@ -67,6 +67,7 @@ typedef struct Ev {
     u8 lt, rt;
     int net;
     int has_sx, has_sy, has_cx, has_cy, has_lt, has_rt;
+    int touch, tx, ty, touched; /* T=<x>/<y>: a finger there, once (960x544) */
 } Ev;
 
 #define MAXEV 4096
@@ -119,6 +120,7 @@ static void parse(char* spec) {
             else if (!strncmp(it, "SY=", 3)) e.has_sy = 1, e.sy = stick(atof(it + 3)), e.rsy = (int)(atof(it + 3) * 127.0);
             else if (!strncmp(it, "CX=", 3)) e.has_cx = 1, e.cx = stick(atof(it + 3)), e.rcx = (int)(atof(it + 3) * 127.0);
             else if (!strncmp(it, "CY=", 3)) e.has_cy = 1, e.cy = stick(atof(it + 3)), e.rcy = (int)(atof(it + 3) * 127.0);
+            else if (!strncmp(it, "T=", 2)) e.touch = 1, e.tx = atoi(it + 2), e.ty = strchr(it, '/') ? atoi(strchr(it, '/') + 1) : 0;
             else if (!strncmp(it, "LT=", 3)) e.has_lt = 1, e.lt = (u8)(atof(it + 3) * 255.0);
             else if (!strncmp(it, "RT=", 3)) e.has_rt = 1, e.rt = (u8)(atof(it + 3) * 255.0);
             else {
@@ -182,6 +184,17 @@ void PADClampCircle(PADStatus* st) { (void)st; }
 int host_monkey_pad(int port, u32 sample, PADStatus* st) __attribute__((weak));
 int32_t hdnet_frame(void) __attribute__((weak));
 
+/* mntouch.c and the title: a scripted finger */
+static int s_touch, s_touch_x, s_touch_y;
+bool melee_vita_pad_touch_triggered(int* x, int* y) {
+    if (!s_touch) return false;
+    s_touch = 0;
+    *x = s_touch_x;
+    *y = s_touch_y;
+    return true;
+}
+extern void mnTouch_Pads(PADStatus* st);
+
 u32 PADRead(PADStatus* status) {
     host_pad_cfg();
     u32 f = s_sample++;
@@ -194,11 +207,12 @@ u32 PADRead(PADStatus* status) {
         }
         if (host_monkey_pad) host_monkey_pad(port, f, st);
         for (int i = 0; i < s_nev; i++) {
-            const Ev* e = &s_ev[i];
+            Ev* e = &s_ev[i];
             if (e->port != port) continue;
             if (e->net) { int32_t nf = hdnet_frame ? hdnet_frame() : -1; if (nf < 0 || (u32)nf < e->f0 || (u32)nf > e->f1) continue; }
             else if (f < e->f0 || f > e->f1) continue;
             st->button |= e->buttons;
+            if (e->touch && !e->touched) { e->touched = 1; s_touch = 1; s_touch_x = e->tx; s_touch_y = e->ty; fprintf(stderr, "[touch] %u: %d,%d\n", f, e->tx, e->ty); }
             if (e->has_sx) st->stickX = e->sx;
             if (e->has_sy) st->stickY = e->sy;
             if (e->has_cx) st->substickX = e->cx;
@@ -229,5 +243,6 @@ u32 PADRead(PADStatus* status) {
         if ((st->button & PAD_TRIGGER_L) && !st->triggerLeft) st->triggerLeft = 255;
         if ((st->button & PAD_TRIGGER_R) && !st->triggerRight) st->triggerRight = 255;
     }
+    if (s_connected[0]) mnTouch_Pads(&status[0]);
     return 0;
 }

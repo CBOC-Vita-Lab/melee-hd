@@ -132,6 +132,12 @@ The Kongo Jungle match had about seven seconds in which the GPU needed 17-18 ms 
 - **Saves:** Memory Card writes are deferred while a networked session runs and flushed when it ends; the card is also flushed on suspend.
 - **Service:** `melee.psvita.dev`, a Cloudflare Worker with a SQLite Durable Object (separate repository). What it stores: PRIVACY.md.
 
+## Version 1.1 Changes
+
+- **Touch in the menus** (`src/melee/mn/mntouch.c`): a tap never changes the game's state by itself. It becomes d-pad steps, stick movement and button presses on the local pad, at the end of `PADRead`, so sounds, rules and lockstep sessions work as with a pad in the hand. List pages register their rows and prompts each frame; the character and stage select steer the hand to the finger and press there, allowing for the input delay of a networked session. A press or a stick movement on the pad cancels it. The last eight touch samples are read, so a short tap isn't lost at Frame Rate 30. Option: `touch_off` in `settings.bin` (a byte that was reserved).
+- **READY TO FIGHT in the one-player character selects:** the original draws that bar for Versus only.
+- The simulation is unchanged, and so is the network build id (`4d4c48440005`): 1.0 and 1.1 play together.
+
 ## Version 1.0 Changes
 
 The first release. Engineering summary:

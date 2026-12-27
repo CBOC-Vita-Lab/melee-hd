@@ -36,6 +36,9 @@
 #include <sysdolphin/baselib/dobj.h>
 #include <sysdolphin/baselib/matrk.h>
 #include <sysdolphin/baselib/sobjlib.h>
+#ifdef TARGET_PC
+#include <melee/mn/mntouch.h>
+#endif
 
 /* 479D30 */ static HSD_GObjLibInitDataType gobj_init_data;
 /* 479D58 */ static struct gm_80479D58_t gm_80479D58;
@@ -353,6 +356,22 @@ static void prof_picture_done(void)
     }
 }
 
+#ifdef TARGET_PC
+static int s_scene_kind = -1;
+/* Stage intros, cutscenes and other pages that only wait for START: a tap does it too. */
+static void scene_tap(void)
+{
+    switch (s_scene_kind) {
+    case GS_INTRO_NORMAL: case GS_REGEND_CONGRATS: case GS_CUTSCENE_LUIGI: case GS_CUTSCENE_BRINSTAR: case GS_CUTSCENE_EXPLOSION: case GS_CUTSCENE_3KIRBYS:
+    case GS_CUTSCENE_GIANTKIRBY: case GS_CUTSCENE_STARFOX: case GS_CUTSCENE_FZERO: case GS_CUTSCENE_METAL: case GS_CUTSCENE_BOWSERTOY: case GS_CUTSCENE_GIGATRANSFORM:
+    case GS_CUTSCENE_GIGADEFEATED: case GS_MOVIE_END: case GS_MOVIE_OMAKE15:
+        mnTouch_Anywhere(PAD_BUTTON_START);
+        break;
+    default: break;
+    }
+}
+#endif
+
 static bool gm_RunSimTick_inner(void (*on_frame)(void), struct gm_80479D58_t* temp_r25)
 {
     lb_800198E0();
@@ -370,6 +389,9 @@ static bool gm_RunSimTick_inner(void (*on_frame)(void), struct gm_80479D58_t* te
             gm_EvaluateAllControllerInputs();
         }
         if (lb_80019A30(0) && on_frame != NULL) {
+#ifdef TARGET_PC
+            scene_tap();
+#endif
             on_frame();
         }
     }
@@ -497,6 +519,7 @@ void gm_801A4D34(void (*on_frame)(void), GameSceneInfo* info)
     PAD_STACK(28);
 
 #ifdef TARGET_PC
+    s_scene_kind = info == NULL ? -1 : (int) info->scene_kind;
     pc_bootui_scene(info == NULL ? 0 : (info->scene_kind == GS_VS || info->scene_kind == GS_SUDDEN_DEATH || info->scene_kind == GS_TRAINING ||
                                         info->scene_kind == GS_CAMERA_VS) ? 1 : (info->scene_kind == GS_TITLE || info->scene_kind == GS_SSS) ? 2 : 0);
 #endif

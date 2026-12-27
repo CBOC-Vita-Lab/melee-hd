@@ -13,6 +13,10 @@ This roadmap covers the PS Vita & PS TV port only. The upstream [melee-pc](https
 - Online (Ranked best-of-three, rooms, connect codes, friends, relay), Same Wi-Fi with Direct IP and room codes, Nearby (experimental) and four-pad PS TV play.
 - Crash-safe saves, `.gci` import and export between Vitas, sleep and resume recovery, keep-awake, LiveArea art from your disc, and experimental HD texture packs.
 
+## Shipped In 1.1
+
+- Touch in the menus, the character and stage select and the results; the READY TO FIGHT bar in the one-player character selects.
+
 ## Next Candidates
 
 - **Hardware matrix:** stock 444 MHz measurements, multi-console Same Wi-Fi, Nearby and 3–4 player online tests, relay tests, four-pad PS TV with analog triggers, and long sleep/resume runs.

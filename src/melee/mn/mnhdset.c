@@ -15,6 +15,7 @@
 #include "forward.h"
 #include "inlines.h"
 #include "mnmain.h"
+#include "mntouch.h"
 #include "mnvitatex.h"
 #include "mnvitaui.h"
 #include "types.h"
@@ -381,6 +382,7 @@ static float midY(float cy, float scale) { return cy - 14.15f * scale + 1.3f; }
 
 static void uiBegin(void)
 {
+    mnTouch_Begin();
     nprim = 0;
     cur[0] = cur[1] = cur[2] = 0;
 }
@@ -407,6 +409,29 @@ static void hdsetPrompts(const char* tmpl)
     char buf[128];
     melee_vita_ui_format(buf, (int) sizeof buf, tmpl);
     ui_text(A_RIGHT, SCR_R, 458, 0.44f, C_WHITE, "%s", buf);
+    {
+        /* a tap on a prompt presses its button; the parts stand three spaces apart, laid out from the right */
+        static const struct { const char* t; u32 b; } k[] = { { "{A}", PAD_BUTTON_A }, { "{B}", PAD_BUTTON_B }, { "{X}", PAD_BUTTON_X }, { "{Y}", PAD_BUTTON_Y }, { "{START}", PAD_BUTTON_START } };
+        const float gap = textW("   ", 0.44f);
+        const char* end = tmpl + strlen(tmpl);
+        float x = SCR_R;
+        while (end > tmpl) {
+            const char* a = end;
+            char part[64], shown[80];
+            size_t i;
+            while (a > tmpl && !(a[-1] == ' ' && a - 2 >= tmpl && a[-2] == ' ')) a--;
+            snprintf(part, sizeof part, "%.*s", (int) (end - a), a);
+            melee_vita_ui_format(shown, (int) sizeof shown, part);
+            {
+                const float w = textW(shown, 0.44f);
+                for (i = 0; i < sizeof k / sizeof k[0]; i++)
+                    if (strncmp(part, k[i].t, strlen(k[i].t)) == 0) mnTouch_Button(x - w - 10.0f, 446, w + 20.0f, 34, k[i].b);
+                x -= w + gap;
+            }
+            end = a;
+            while (end > tmpl && end[-1] == ' ') end--;
+        }
+    }
 }
 
 /* ---- the page ------------------------------------------------------------- */
@@ -470,6 +495,7 @@ static const Row rows_controls[] = {
     { "CARDINAL SNAP", "Pulls near-straight stick angles onto the axis. 0 is off.", RK_SCALE, HDS_NOTCH, 0, 10, NULL, false, false },
     { "SNAPBACK FILTER", "Ignores the weak bounce after a stick release.", RK_CHOICE, HDS_SNAPBACK, 0, 2, n_snap, false, false },
     { "LIGHT SHIELD", "How hard the Light Shield button presses.", RK_SCALE, HDS_LIGHTSHIELD, 1, 10, NULL, false, false },
+    { "TOUCH IN MENUS", "Tap menus, fighters and stages. Matches use buttons only.", RK_TOGGLE, HDS_TOUCH, 0, 1, n_onoff, false, true },
     { "VIBRATION", "Controller vibration strength. 0 is off.", RK_SCALE, HDS_RUMBLE, 0, 10, NULL, false, true },
     R_RESTORE,
 };
@@ -637,6 +663,7 @@ static void tabs(void)
         } else {
             ui_panel(tx0, 78, tw, 28, 6, 1, RGBA(0x08, 0x10, 0x38, 0xB8), RGBA(0x40, 0x58, 0xA0, 0xC0));
         }
+        mnTouch_Tab(tx0, 72, tw, 38, on);
         ui_text(A_CENTER, tx0 + tw / 2, midY(92, 0.46f), 0.46f, on ? (GXColor) C_DARK : (GXColor) C_GOLD, "%s", pages[i].name);
     }
     melee_vita_ui_format(b, (int) sizeof b, pstv ? "{R1}" : "{R}");
@@ -913,6 +940,7 @@ static void layoutFrame(u32 in, int port)
         }
         /* the action's name first, its Melee letter after it: "ATTACK (A)" */
         ui_text(A_LEFT, SCR_L + 12, midY(y + 14, 0.42f), 0.42f, sel ? (GXColor) C_DARK : (GXColor) C_GOLD, "%s", mapActName(i, act, sizeof act));
+        mnTouch_Row(SCR_L, y - 3, 292, 34, sel, PAD_BUTTON_A);
         if (sel && listen_t > 0) ui_text(A_RIGHT, 318, midY(y + 14, 0.42f), 0.42f, C_DARK, "PRESS A BUTTON");
         else ui_text(A_RIGHT, 318, midY(y + 14, 0.42f), 0.42f, sel ? (GXColor) C_DARK : (GXColor) C_WHITE, "%s", ph >= 0 ? hdset_map_phys_name(ph) : "NOT SET");
     }
@@ -1045,6 +1073,13 @@ static void pageFrame(u32 in, int port)
             ui_text(A_LEFT, SCR_L + 20, midY(y + 18, 0.52f), 0.52f, !avail ? (sel ? (GXColor) C_DIMSEL : (GXColor) C_DIM) : sel ? (GXColor) C_DARK : (GXColor) C_GOLD, "%s", r->label);
         }
         drawValue(r, y, sel);
+        /* the name selects, the value changes: a slider by its left and right half, a choice back on its left and on (around) on its right */
+        mnTouch_Row(SCR_L, y - 3, SCR_W, ROW_DY, sel, r->kind == RK_ACTION || r->kind == RK_RESTORE ? PAD_BUTTON_A : 0);
+        if (avail && r->kind == RK_TOGGLE) mnTouch_RowPart(400, SCR_R - 400, PAD_BUTTON_A);
+        else if (avail && (r->kind == RK_SCALE || r->kind == RK_CHOICE)) {
+            mnTouch_RowPart(380, r->kind == RK_SCALE ? 88 : 110, PAD_BUTTON_LEFT);
+            mnTouch_RowPart(r->kind == RK_SCALE ? 468 : 490, r->kind == RK_SCALE ? 132 : 110, r->kind == RK_SCALE ? PAD_BUTTON_RIGHT : PAD_BUTTON_A);
+        }
     }
     if (row_top > 0) ui_arrow(320, 114, 0, -4, C_GOLD);              /* more above */
     if (row_top + VIS_ROWS < nvis) ui_arrow(320, 388, 0, 4, C_GOLD); /* more below (above note at y=398) */

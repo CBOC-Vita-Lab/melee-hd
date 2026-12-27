@@ -1,4 +1,7 @@
 #include "gmregclear.h"
+#ifdef TARGET_PC
+#include <melee/mn/mntouch.h>
+#endif
 
 #include <Runtime/platform.h>
 
@@ -780,6 +783,9 @@ void fn_8017FF1C(HSD_GObj* gobj)
         fn_80168F2C(0);
     }
 
+#ifdef TARGET_PC
+    mnTouch_Anywhere(PAD_BUTTON_A | PAD_BUTTON_START); /* a tap is enough */
+#endif
     for (i = 0; i < 6; i++) {
         if (Player_GetPlayerSlotType(i) == Gm_PKind_Human &&
             (HSD_PadMasterStatus[(u8) Player_GetPadPort(i)].trigger &

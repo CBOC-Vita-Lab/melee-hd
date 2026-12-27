@@ -148,6 +148,15 @@ void fn_8023201C(HSD_GObj* gobj)
     u32 buttons;
     PAD_STACK(0x30);
 
+#ifdef TARGET_PC
+    {
+        extern void mn_TouchRules(HSD_JObj**, const u16*, const u8*, int);
+        u8 rows[6];
+        int i, n = 0;
+        for (i = 0; i < 6; i++) if (mnRulePlus_IsOptionVisible((u8) i)) rows[n++] = (u8) (i | (i == 5 ? 0x80 : 0));
+        mn_TouchRules(data->xC, mn_803ED1D0.x0, rows, n);
+    }
+#endif
     buttons = mn_80229624(4);
     mn_804A04F0.buttons = buttons;
 

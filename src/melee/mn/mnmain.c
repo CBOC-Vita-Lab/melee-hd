@@ -44,6 +44,9 @@
 #include <melee/lb/lbmthp.h>
 #include <melee/sc/types.h>
 #include <sysdolphin/baselib/cobj.h> // IWYU pragma: keep
+#ifdef TARGET_PC
+#include "mntouch.h"
+#endif
 #include <sysdolphin/baselib/controller.h>
 #include <sysdolphin/baselib/displayfunc.h>
 #include <sysdolphin/baselib/dobj.h>
@@ -692,6 +695,8 @@ u32 mn_80229624(u32 slot)
     if (melee_vita_pad_menu_nav != NULL) {
         melee_vita_pad_menu_nav();
     }
+    if (slot == 4 && mn_804A04F0.cur_menu != MENU_KIND_MAIN && mn_804A04F0.cur_menu != MENU_KIND_22 && mn_804A04F0.cur_menu != MENU_KIND_ONLINE)
+        mnTouch_BackTab();
 #endif
     if (mn_804D6BC8.cooldown != 0) {
         Menu_DecrementAnimTimer();
@@ -937,6 +942,61 @@ static void mn_UpdatePcLabels(MainMenuData* data, bool alive)
                             (GXColor*) (mn_804A04F0.hovered_selection == i
                                             ? &hovered
                                             : &idle));
+    }
+}
+#endif
+
+#ifdef TARGET_PC
+/* The upper left tab with the page's name: a tap goes back. */
+static void mn_TouchBack(void) { mnTouch_Button(-20.0f, 14.0f, 430.0f, 62.0f, PAD_BUTTON_B); }
+
+/* The page's entries, where they are drawn (the tree slides in and out). */
+static void mn_TouchRows(MainMenuData* data)
+{
+    float y[12], top = 0.0f;
+    bool sel[12];
+    int i, n = 0;
+    const int count = mn_803EB6B0[data->menu_kind].selection_count;
+    if (mn_804D6BAC == NULL || data->menu_kind != mn_804A04F0.cur_menu) return;
+    for (i = 0; i < count && n < 12; i++) {
+        Vec3 pos;
+        float x;
+        if (mn_80229938(data->menu_kind, i) == 0) continue;
+        lb_8000B1CC(data->tree[mn_803EAE68[n]], NULL, &pos);
+        if (!mnTouch_ToCanvas(GET_COBJ(mn_804D6BAC), pos.x, pos.y, pos.z, &x, &y[n])) return;
+        sel[n++] = mn_804A04F0.hovered_selection == i;
+    }
+    if (n < 2) return;
+    mnTouch_Begin();
+    if (data->menu_kind != MENU_KIND_MAIN) mn_TouchBack();
+    for (i = 0; i < n; i++) {
+        /* half way to the neighbours, at most the height of a bar and a bit */
+        const float up = i > 0 ? (y[i] - y[i - 1]) * 0.5f : 26.0f, down = i + 1 < n ? (y[i + 1] - y[i]) * 0.5f : 26.0f;
+        const float a = y[i] - (up > 32.0f ? 32.0f : up), b = y[i] + (down > 32.0f ? 32.0f : down);
+        if (b - a < 4.0f || a < top - 1.0f) return; /* still unfolding */
+        mnTouch_Row(10.0f, a, 420.0f, b - a, sel[i], PAD_BUTTON_A);
+        top = b;
+    }
+}
+
+/* Custom Rules and Additional Rules: `slots` joints hold the visible entries from the top; the value's left and right half step it. */
+void mn_TouchRules(HSD_JObj** slot_joints, const u16* slots, const u8* rows, int n)
+{
+    int i;
+    if (mn_804D6BAC == NULL) return;
+    mnTouch_Begin();
+    mn_TouchBack();
+    for (i = 0; i < n; i++) {
+        Vec3 pos;
+        float x, y;
+        const bool opens = (rows[i] & 0x80) != 0;
+        lb_8000B1CC(slot_joints[slots[i]], NULL, &pos);
+        if (!mnTouch_ToCanvas(GET_COBJ(mn_804D6BAC), pos.x, pos.y, pos.z, &x, &y)) return;
+        mnTouch_Row(90.0f, y - 18.0f, 440.0f, 36.0f, mn_804A04F0.hovered_selection == (rows[i] & 0x7F), opens ? PAD_BUTTON_A : 0);
+        if (!opens) {
+            mnTouch_RowPart(310.0f, 94.0f, PAD_BUTTON_LEFT);
+            mnTouch_RowPart(404.0f, 126.0f, PAD_BUTTON_RIGHT);
+        }
     }
 }
 #endif
@@ -1539,6 +1599,7 @@ void fn_8022AFEC(HSD_GObj* gp)
     mn_UpdatePcLabels(final_data,
                       final_data->state != MENU_STATE_EXIT_FROM &&
                           final_data->state != MENU_STATE_ENTER_FROM);
+    if (final_data->state != MENU_STATE_EXIT_FROM && final_data->state != MENU_STATE_ENTER_FROM) mn_TouchRows(final_data);
 #endif
     if (var_r26 != 0) {
         data->menu_kind = mn_804A04F0.cur_menu;

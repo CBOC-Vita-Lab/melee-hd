@@ -301,6 +301,7 @@ static struct CSSDoorsData2 data2 = {
 #ifdef TARGET_PC
 #include "pc/region.h"
 #include "pc/file_cache.h"
+#include "mntouch.h"
 #include <melee/pl/player.h>
 /* The character-select header and token counters are composed by index out
  * of SdSlChr, and the USA build's layout does not exist on PAL: there the
@@ -3773,6 +3774,10 @@ void fn_80262648(HSD_GObj* gobj)
     HSD_JObjAnimAll(jobj);
 }
 
+#ifdef TARGET_PC
+static bool css_banner; /* READY TO FIGHT is up */
+#endif
+
 void fn_80262F44(HSD_GObj* gobj)
 {
     HSD_JObj* jobj = GET_JOBJ(gobj);
@@ -3798,9 +3803,28 @@ void fn_80262F44(HSD_GObj* gobj)
         {
             mnCharSel_804D6CF7 = 0;
         } else {
+#ifdef TARGET_PC
+            /* The one-player screens take START here without saying so.  The Vita shows them the same READY TO FIGHT / PRESS START bar as a Vs match. */
+            if (mnCharSel_804D6CF7 == 0) {
+                HSD_ForeachAnim(jobj, JOBJ_TYPE, ALL_TYPE_MASK, HSD_AObjReqAnim, AOBJ_ARG_AF, 0.0);
+            } else if (mnCharSel_804D6CF7 > 100) {
+                HSD_ForeachAnim(jobj, JOBJ_TYPE, ALL_TYPE_MASK, HSD_AObjReqAnim, AOBJ_ARG_AF, 10.0);
+                mnCharSel_804D6CF7 = 10;
+            }
+            mnCharSel_804D6CF7++;
+            HSD_JObjClearFlagsAll(jobj, JOBJ_HIDDEN);
+            HSD_JObjAnimAll(jobj);
+            css_banner = true;
+            goto solo_ready;
+#else
             mnCharSel_804D6CF7 = 1;
+#endif
         }
         HSD_JObjSetFlagsAll(jobj, JOBJ_HIDDEN);
+#ifdef TARGET_PC
+        css_banner = false;
+    solo_ready:;
+#endif
     } else {
         valid_count = 0;
 
@@ -3852,8 +3876,14 @@ void fn_80262F44(HSD_GObj* gobj)
             mnCharSel_804D6CF7++;
             HSD_JObjClearFlagsAll(jobj, JOBJ_HIDDEN);
             HSD_JObjAnimAll(jobj);
+#ifdef TARGET_PC
+            css_banner = true;
+#endif
         } else {
         hide:
+#ifdef TARGET_PC
+            css_banner = false;
+#endif
             mnCharSel_804D6CF7 = 0;
             mnCharSel_804D6CF2 = 10;
             HSD_JObjSetFlagsAll(jobj, JOBJ_HIDDEN);
@@ -5508,6 +5538,159 @@ void mnCharSel_Scene_OnEnter(void* arg0)
     mnCharSel_802640A0();
 }
 
+#ifdef TARGET_PC
+/* ---- the touch screen (mntouch.h) ----------------------------------------------------------------------------------------------------------
+ * A tap on a fighter brings the player's token there, whatever the hand is doing; on a CPU's token or door it picks that token up for the next tap.
+ * Everything goes through the stick and A / B, so it is the same as playing the screen by hand, online too. */
+enum { TM_CURSOR, TM_TOKEN };
+/* where the hand's finger points, from its own place */
+#define TOUCH_TIP_X 4.8f
+#define TOUCH_TIP_Y -0.6f
+static MnTouchPlan touch_plan;
+
+/* the inverse of getStickDelta and the 0.0002 of the cursor */
+static float cssStickFor(float want, float* stick)
+{
+    float step = want > 1.2f ? 1.2f : want;
+    float r = sqrtf(step / 0.0002f + 200.0f);
+    if (r < 16.0f) r = 16.0f;
+    if (r > 80.0f) r = 80.0f;
+    *stick = r;
+    return (r * r - 200.0f) * 0.0002f;
+}
+
+static void cssPick(int door) /* the hand to a lying token, and pick it up */
+{
+    const struct CSSCharModel* m = mnCharSel_804A0BD0[door];
+    mnTouch_PlanAdd(&touch_plan, MNT_GLIDE, TM_CURSOR, m->x8 - 3.8f, m->xC + 2.6f, 0);
+    mnTouch_PlanAdd(&touch_plan, MNT_PRESS, 0, 0, 0, HSD_PAD_A);
+}
+
+static void cssPressAt(float x, float y)
+{
+    mnTouch_PlanAdd(&touch_plan, MNT_GLIDE, TM_CURSOR, x, y, 0);
+    mnTouch_PlanAdd(&touch_plan, MNT_PRESS, 0, 0, 0, HSD_PAD_A);
+}
+
+static void cssTap(float cx, float cy, struct CSSCursorData* c, int own)
+{
+    HSD_CObj* const cam = GET_COBJ(mnCharSel_804D6CB8);
+    const bool solo = mnCharSel_804D6CF5 == 1;
+    const bool holds = c->x5 == 1 && c->x6 < 4;
+    const bool training = solo && mnCharSel_804D6CB0->match_type == 0x17; /* the second fighter there is a computer's */
+    const int doors = training ? 2 : solo ? 1 : getDoorCount(mnCharSel_804D6CB0);
+    float wx, wy;
+    int i;
+
+    mnTouch_PlanClear(&touch_plan);
+    if (css_banner && cy > 158.0f && cy < 224.0f) {
+        mnTouch_PlanAdd(&touch_plan, MNT_PRESS, 0, 0, 0, HSD_PAD_START);
+        return;
+    }
+    if (cx > 500.0f && cy < 74.0f) { /* BACK: as holding B does, with or without a token in the hand */
+        mnTouch_PlanAdd(&touch_plan, MNT_HOLD, 0, 0, 0, HSD_PAD_B);
+        return;
+    }
+    if (!mnTouch_ToWorld(cam, 0.0f, cx, cy, &wx, &wy)) return;
+    if (c->x5 == 1 && c->x6 >= 4) mnTouch_PlanAdd(&touch_plan, MNT_PRESS, 0, 0, 0, HSD_PAD_A); /* lets go of a level slider */
+
+    for (i = 0; i < 0x19; i++) {
+        const float tx = (icons[i].bound_l + icons[i].bound_r) * 0.5f, ty = (icons[i].bound_u + icons[i].bound_d) * 0.5f;
+        if (wx <= icons[i].bound_l || wx >= icons[i].bound_r || wy >= icons[i].bound_u || wy <= icons[i].bound_d) continue;
+        if (icons[i].state < 1) return;
+        if (!holds) {
+            int j;
+            for (j = 0; j < doors && (!solo || training); j++) {
+                const struct CSSCharModel* m = mnCharSel_804A0BD0[j];
+                if (j == own || mnCharSel_803F0DFC.doors[j].p_kind != 1 || m->x5 != 0 || mnCharSel_803F0DFC.doors[j].sel_icon >= 0x19) continue;
+                if ((m->x8 - wx) * (m->x8 - wx) + (m->xC - wy) * (m->xC - wy) < 6.0f) {
+                    cssPick(j);
+                    return;
+                }
+            }
+            if (mnCharSel_803F0DFC.doors[own].sel_icon >= 0x19 || mnCharSel_804A0BD0[own]->x5 != 0) { /* nothing picked yet: the hand has the token as soon as it is up here (and an empty slot is a player's then) */
+                cssPressAt(tx - 2.7f, ty + 2.0f);
+                return;
+            }
+            if (c->x10 > 1.0f && c->x10 < 21.0f) mnTouch_PlanAdd(&touch_plan, MNT_PRESS, 0, 0, 0, HSD_PAD_B); /* B calls the token back into the hand */
+            else cssPick(own);
+        }
+        mnTouch_PlanAdd(&touch_plan, MNT_GLIDE, TM_TOKEN, tx, ty, 0);
+        mnTouch_PlanAdd(&touch_plan, MNT_PRESS, 0, 0, 0, HSD_PAD_A);
+        return;
+    }
+    if (holds && !solo && wy < 0.0f) return; /* the hand would drop the token down there */
+    if (solo) {
+        if (training && !holds && cx > 430.0f && cx < 596.0f && cy > 256.0f && mnCharSel_804A0BD0[1]->x5 == 0 && mnCharSel_803F0DFC.doors[1].sel_icon < 0x19) {
+            cssPick(1);
+            return;
+        }
+        /* the stock and level arrows: their places are the hand's, the finger tip is up and to the right of it */
+        const float hx = wx - TOUCH_TIP_X, hy = wy - TOUCH_TIP_Y;
+        if (mnCharSel_804D6CB0->match_type < 0xDU && hy < data2.x108 + 1.0f && hy > data2.x10c - 1.0f) {
+            if (hx > data2.xf8 - 1.0f && hx < data2.xfc + 1.0f) cssPressAt((data2.xf8 + data2.xfc) * 0.5f, (data2.x108 + data2.x10c) * 0.5f);
+            else if (hx > data2.x100 - 1.0f && hx < data2.x104 + 1.0f) cssPressAt((data2.x100 + data2.x104) * 0.5f, (data2.x108 + data2.x10c) * 0.5f);
+        }
+        if (mnCharSel_804D6CB0->match_type <= 0xDU && hy < mnCharSel_803F0EBC.cpubtn_top + 1.0f && hy > mnCharSel_803F0EBC.cpubtn_btm - 1.0f) {
+            const float y = (mnCharSel_803F0EBC.cpubtn_top + mnCharSel_803F0EBC.cpubtn_btm) * 0.5f;
+            if (hx > mnCharSel_803F0EBC.cpudown_left - 1.0f && hx < mnCharSel_803F0EBC.cpudown_right + 1.0f) cssPressAt((mnCharSel_803F0EBC.cpudown_left + mnCharSel_803F0EBC.cpudown_right) * 0.5f, y);
+            else if (hx > mnCharSel_803F0EBC.cpuup_left - 1.0f && hx < mnCharSel_803F0EBC.cpuup_right + 1.0f) cssPressAt((mnCharSel_803F0EBC.cpuup_left + mnCharSel_803F0EBC.cpuup_right) * 0.5f, y);
+        }
+        return;
+    }
+    if (cy < 70.0f) {
+        if (pc_net_active()) return; /* the room holds the rules */
+        if (cx < 150.0f) cssPressAt(-28.0f, 23.5f);      /* the MELEE / TEAM sign */
+        else cssPressAt(-1.0f, 23.5f);                   /* the rules plate */
+        return;
+    }
+    i = (int) floorf((wx + 30.0f) / 15.4f);
+    if (wy < -0.5f && i >= 0 && i < doors) {
+        CSSDoor* d = &mnCharSel_803F0DFC.doors[i];
+        if (wy > -5.5f) { /* HMN / CPU / none */
+            cssPressAt((d->togglebtn_left + d->togglebtn_right) * 0.5f, -2.2f);
+            return;
+        }
+        if (d->p_kind == 1) {
+            HSD_JObj* knob;
+            Vec3 at;
+            lb_80011E24(mnCharSel_804D6CC0, &knob, gmMainLib_GetGameRules()->handicap != 0 ? d->cpuslider2_joint : d->cpuslider_joint, -1);
+            lb_8000B1CC(knob, NULL, &at);
+            if (fabsf(wy - at.y) < 2.6f) { /* the level: pick the knob up, bring it under the finger, let go */
+                cssPressAt(at.x - 2.9f, at.y + 1.7f);
+                mnTouch_PlanAdd(&touch_plan, MNT_GLIDE, TM_CURSOR, wx - 2.9f, at.y + 1.7f, 0);
+                mnTouch_PlanAdd(&touch_plan, MNT_PRESS, 0, 0, 0, HSD_PAD_A);
+                return;
+            }
+            if (mnCharSel_804A0BD0[i]->x5 == 0 && d->sel_icon < 0x19) cssPick(i);
+        } else if (i == own && d->p_kind == 0 && wy > -14.0f && mnCharSel_804A0BD0[i]->x5 == 0 && d->sel_icon < 0x19) {
+            cssPick(i);
+        }
+    }
+}
+
+static void cssTouchFrame(void)
+{
+    const int own = mnCharSel_804D6CF5 == 1 ? 0 : pc_net_active() ? pc_net_local_player() : 0;
+    struct CSSCursorData* c;
+    float cx, cy;
+    if (mnCharSel_804D6CF6 != 0 || own < 0 || own > 3) { mnTouch_PlanClear(&touch_plan); return; }
+    if (mnCharSel_804D6CF5 == 1 && mnCharSel_804D6CF0 != 0) return; /* another controller's screen */
+    c = mnCharSel_804A0BC0[own];
+    if (c == NULL || c->x5 == 3) return;
+    if (mnCharSel_803F0E8C[c->x4].data->state != 0) { /* the name list has the cursor */
+        mnTouch_PlanClear(&touch_plan);
+        (void) mnTouch_TakeTap(&cx, &cy);
+        return;
+    }
+    if (mnTouch_PadBusy()) mnTouch_PlanClear(&touch_plan);
+    if (mnTouch_TakeTap(&cx, &cy)) cssTap(cx, cy, c, own);
+    if (mnTouch_PlanMode(&touch_plan) == TM_TOKEN && !(c->x5 == 1 && c->x6 < 4)) mnTouch_PlanClear(&touch_plan); /* the token is gone */
+    if (mnTouch_PlanMode(&touch_plan) == TM_TOKEN) mnTouch_PlanRun(&touch_plan, c->xC + 2.7f, c->x10 - 2.0f, cssStickFor, false);
+    else mnTouch_PlanRun(&touch_plan, c->xC, c->x10, cssStickFor, false);
+}
+#endif
+
 void mnCharSel_Scene_OnFrame(void)
 {
     int num_slots;
@@ -5589,6 +5772,9 @@ void mnCharSel_Scene_OnFrame(void)
         gm_801A4B60();
         return;
     }
+#ifdef TARGET_PC
+    cssTouchFrame();
+#endif
     if (mnCharSel_804D6CF2 != 0) {
         mnCharSel_804D6CF2--;
     }

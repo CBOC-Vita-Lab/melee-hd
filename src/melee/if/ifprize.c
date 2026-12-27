@@ -11,6 +11,9 @@
 #include <melee/lb/lbarchive.h>
 #include <melee/lb/lbaudio_ax.h>
 #include <melee/lb/lblanguage.h>
+#ifdef TARGET_PC
+#include <melee/mn/mntouch.h>
+#endif
 #include <melee/lb/lbspdisplay.h>
 #include <melee/sc/types.h>
 #include <melee/ty/toy.h>
@@ -150,6 +153,9 @@ void fn_802FE470(HSD_GObj* gobj)
             break;
         case 1:
             un_803F9D48.x2 = 0xA;
+#ifdef TARGET_PC
+            mnTouch_Anywhere(PAD_BUTTON_A);
+#endif
             if (gm_GetButtonsTriggered(PAD_MAX_CONTROLLERS) &
                 (PAD_BUTTON_A | PAD_BUTTON_START))
             {

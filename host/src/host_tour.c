@@ -330,6 +330,36 @@ static void tour_walk(unsigned age)
     }
 }
 
+/* MELEE_HOST_ITEM_TEST=<first kind>-<last kind>: every 400 ticks the next item lies in front of player 1; what the fighter does with it is logged.  The pad
+ * script (or nobody) picks it up and throws it. */
+static void item_test(unsigned age)
+{
+    static int kind = -1, motion = -1, held = -2;
+    static unsigned t0;
+    static HSD_GObj* item;
+    const char* e = getenv("MELEE_HOST_ITEM_TEST");
+    int first, last;
+    HSD_GObj* g = fighter(0);
+    Fighter* fp;
+    if (e == NULL || sscanf(e, "%d-%d", &first, &last) != 2 || g == NULL || age < 300) return;
+    fp = GET_FIGHTER(g);
+    if ((age - 300) % 400 == 0) {
+        kind = kind < 0 ? first : kind + 1;
+        if (kind > last) return;
+        if (fp->item_gobj != NULL) fprintf(stderr, "[item] still holding the last one\n");
+        fp->cur_pos.x = 0;
+        item = drop_item((ItemKind) kind, g, 6.0F);
+        t0 = age;
+        fprintf(stderr, "[item] kind %d: %s\n", kind, item != NULL ? "placed" : "not made");
+    }
+    if (kind < 0 || kind > last) return;
+    if (fp->motion_id != motion || (fp->item_gobj != NULL ? (int) itGetKind(fp->item_gobj) : -1) != held) {
+        motion = fp->motion_id;
+        held = fp->item_gobj != NULL ? (int) itGetKind(fp->item_gobj) : -1;
+        fprintf(stderr, "[item] kind %d +%u: motion %d holds %d\n", kind, age - t0, motion, held);
+    }
+}
+
 /* after each simulation tick (host_phase.c's HSD_GObj_RunProcs wrap) */
 void host_tour_tick(void)
 {
@@ -337,7 +367,7 @@ void host_tour_tick(void)
     static unsigned age, total, ticks;
     static int on = -1;
     if (on < 0) on = getenv("MELEE_HOST_SCENE_MAX") || getenv("MELEE_HOST_CSS_SKIP") || getenv("MELEE_HOST_TOUR_ITEMS") || getenv("MELEE_HOST_TOUR_POKEMON") ||
-                     getenv("MELEE_HOST_TOUR_HATS") || getenv("MELEE_HOST_TOUR_KO") || getenv("MELEE_HOST_TOUR_WALK") || getenv("MELEE_HOST_TOUR_TROPHIES") || getenv("MELEE_HOST_BOOT_MODE");
+                     getenv("MELEE_HOST_TOUR_HATS") || getenv("MELEE_HOST_TOUR_KO") || getenv("MELEE_HOST_TOUR_WALK") || getenv("MELEE_HOST_TOUR_TROPHIES") || getenv("MELEE_HOST_BOOT_MODE") || getenv("MELEE_HOST_ITEM_TEST");
     if (!on || gm_804D6720 == NULL) return;
     if (gm_801A4BA8() < ticks || gm_804D6720 != last) { last = gm_804D6720; age = 0; s_fights += fight_scene(); }   /* a new scene: its tick counter starts again */
     ticks = gm_801A4BA8();
@@ -383,6 +413,7 @@ void host_tour_tick(void)
         tour_hats(age);
         tour_ko(age);
         tour_walk(age);
+        item_test(age);
     }
 }
 

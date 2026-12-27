@@ -1,5 +1,8 @@
 #include "gmresultplayer.h"
 
+#ifdef TARGET_PC
+#include <melee/mn/mntouch.h>
+#endif
 #include <placeholder.h>
 
 #ifdef TARGET_PC
@@ -1339,6 +1342,9 @@ void fn_80179350(HSD_GObj* arg0)
                         &data->player_data[i].stats_position);
         }
     }
+#ifdef TARGET_PC
+    if (data->x1 < 4) mnTouch_Anywhere(PAD_BUTTON_START); /* a tap is START, page after page */
+#endif
     fn_80179350_update(data, match_end, arg0);
 #ifdef TARGET_PC
     gmResult_WideUpdate();

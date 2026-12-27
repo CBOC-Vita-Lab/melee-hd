@@ -91,6 +91,9 @@ static s8 mnStageSel_804D6CAC;
 static s8 mnStageSel_804D6CAD;
 static u8 mnStageSel_804D6CAE;
 static u8 mnStageSel_804D6CAF;
+#ifdef TARGET_PC
+static Vec3 sss_hand; /* where the cursor is */
+#endif
 
 struct StageSelUserData {
     u16 x0;
@@ -100,6 +103,7 @@ struct StageSelUserData {
 
 #ifdef TARGET_PC
 #include "pc/net.h"
+#include "mntouch.h"
 #include "pc/net_lan.h"
 #include "pc/net_rank_session.h"
 #include <sysdolphin/baselib/sislib.h>
@@ -526,6 +530,9 @@ void fn_8025A310(HSD_GObj* gobj)
 
     HSD_JObjSetTranslate(jobj, &sp1C);
     lb_8000B1CC(jobj, NULL, &sp1C);
+#ifdef TARGET_PC
+    sss_hand = sp1C;
+#endif
     for (i = 0; i < 0x1E; i++) {
         if (mnStageSel_803F06D0[i].x8 != 0) {
             lb_8000B1CC(mnStageSel_803F06D0[i].x0, NULL, &sp10);
@@ -1065,6 +1072,49 @@ static void mnStageSel_PcPrefetchHover(void)
 }
 #endif
 
+#ifdef TARGET_PC
+/* ---- the touch screen (mntouch.h): a tap on a stage moves the cursor there and picks it ---- */
+static float sssStickFor(float want, float* stick)
+{
+    float step = want > 1.5f ? 1.5f : want;
+    int v = (int) (30.0f + step / 0.03f);
+    if (v > 80) v = 80;
+    *stick = (float) v;
+    return 0.03f * (float) (v - 30);
+}
+
+static void sssTouchFrame(void)
+{
+    static MnTouchPlan plan;
+    HSD_CObj* const cam = GET_COBJ(mnStageSel_804D6C9C);
+    float x, y;
+    int i;
+    const int chooser = mnStageSel_804D50A0 < 0 ? 0 : mnStageSel_804D50A0; /* -1: anybody */
+    if (mnStageSel_804D6CAF != 0 || chooser != (pc_net_active() ? pc_net_local_player() : 0))
+    {
+        mnTouch_PlanClear(&plan); /* somebody else chooses, or the choice is made */
+        return;
+    }
+    if (mnTouch_PadBusy()) mnTouch_PlanClear(&plan);
+    if (mnTouch_TakeTap(&x, &y)) {
+        mnTouch_PlanClear(&plan);
+        for (i = 0; i < 0x1E; i++) {
+            Vec3 at;
+            float x0, y0, x1, y1;
+            if (mnStageSel_803F06D0[i].x8 == 0) continue;
+            lb_8000B1CC(mnStageSel_803F06D0[i].x0, NULL, &at);
+            if (!mnTouch_ToCanvas(cam, at.x - mnStageSel_803F06D0[i].xC, at.y + mnStageSel_803F06D0[i].x10, at.z, &x0, &y0) ||
+                !mnTouch_ToCanvas(cam, at.x + mnStageSel_803F06D0[i].xC, at.y - mnStageSel_803F06D0[i].x10, at.z, &x1, &y1)) continue;
+            if (x < x0 || x > x1 || y < y0 || y > y1) continue;
+            mnTouch_PlanAdd(&plan, MNT_GLIDE, 0, at.x, at.y, 0);
+            mnTouch_PlanAdd(&plan, MNT_PRESS, 0, 0, 0, HSD_PAD_A);
+            break;
+        }
+    }
+    mnTouch_PlanRun(&plan, sss_hand.x, sss_hand.y, sssStickFor, true);
+}
+#endif
+
 /// OnFrame
 void mnStageSel_Scene_OnFrame(void)
 {
@@ -1155,6 +1205,9 @@ void mnStageSel_Scene_OnFrame(void)
         mnStageSel_804D6CA4 -= 1;
         return;
     }
+#ifdef TARGET_PC
+    sssTouchFrame();
+#endif
     if (sss_data->x1 == 0 && b_pressed && mnStageSel_804D6CAF == 0)
     {
         sfxBack();

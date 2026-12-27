@@ -74,6 +74,7 @@ extern int melee_options_net_locked(void); /* options.c: an online match holds s
 
 bool hdset_available(HdSetId id)
 {
+    if (id == HDS_TOUCH) return !hdset_is_pstv(); /* a PS TV has no touch screen */
     return id == HDS_RUMBLE ? hdset_rumble_capable() : true;
 }
 
@@ -125,6 +126,7 @@ int hdset_get(HdSetId id)
     case HDS_RUMBLE: return s_edit.rumble;
     case HDS_PERF_MODE: return s_edit.performance_mode;
     case HDS_FRAME_RATE: return s_edit.frame_rate;
+    case HDS_TOUCH: return !s_edit.touch_off;
     case HDS_CAMERA_ZOOM: {
         int z = s_edit.camera_zoom;
         int idx;
@@ -165,6 +167,7 @@ void hdset_set(HdSetId id, int v)
     case HDS_RUMBLE: s_edit.rumble = (unsigned char) v; break;
     case HDS_PERF_MODE: s_edit.performance_mode = (unsigned char) v; break;
     case HDS_FRAME_RATE: s_edit.frame_rate = (unsigned char) v; break;
+    case HDS_TOUCH: s_edit.touch_off = v == 0; break;
     case HDS_CAMERA_ZOOM: {
         int idx = v < 0 ? 0 : v > 10 ? 10 : v;
         s_edit.camera_zoom = (unsigned char) (85 + idx * 5);

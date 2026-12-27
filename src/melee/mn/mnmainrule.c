@@ -174,6 +174,18 @@ void fn_8022F538(HSD_GObj* arg0)
     (void) U32_TO_F32;
 
     data = HSD_GObjGetUserData(mn_804D6BD0);
+#ifdef TARGET_PC
+    {
+        extern void mn_TouchRules(HSD_JObj**, const u16*, const u8*, int);
+        u8 rows[7];
+        int i, n = 0;
+        for (i = 0; i < 7; i++) {
+            if (gm_GetCurrentGameMode() == GM_TOURNAMENT && i == 4) continue;
+            rows[n++] = (u8) (i | (i >= 5 ? 0x80 : 0)); /* Item Switch and Additional Rules open a page */
+        }
+        mn_TouchRules(((struct mn_802307F8_t*) mn_804D6BD0->user_data)->xC_u.xC, mn_803EC600, rows, n);
+    }
+#endif
     buttons = mn_80229624(4);
     mn_804A04F0.buttons = buttons;
     if ((buttons & 0x200) != 0) {

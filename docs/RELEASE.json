@@ -1,14 +1,14 @@
 {
   "schemaVersion": 2,
-  "releaseId": "melee-v1.0",
-  "version": "1.0",
+  "releaseId": "melee-v1.1",
+  "version": "1.1",
   "date": "2026-12-27",
   "titleId": "MLHD00001",
-  "appVer": "01.00",
+  "appVer": "01.10",
   "package": {
     "path": "Melee-HD-Vita.vpk",
-    "sha256": "b509d2bec5f32e14bcbbc8780cfde4eec3435aebf40d35f26e4137a49c242cbc",
-    "runtimeSha256": "e5e026908b790b018e869cb4f49747cc7f0be78b5c506364a92162094ab77f1c"
+    "sha256": "59ac17b497fa0559107f0089346d832e3ac415cf4d0b95a58dfa70f2be6ae04b",
+    "runtimeSha256": "536392d25c3660220b97b562b476810bdff70c9828f34f30ebd8fa353888b836"
   },
   "shaderPack": {
     "path": "app0:shaderpack/melee-hd.vsp",
@@ -18,8 +18,8 @@
     "sha256": "cdf02eeeaad2e3cc56b03a8c683ba1596ae56955aacb72745190e74736f983eb"
   },
   "source": {
-    "revision": "v1.0",
-    "commit": "v1.0",
+    "revision": "v1.1",
+    "commit": "v1.1",
     "manifest": "docs/SOURCE-MANIFEST.json"
   },
   "buildOptions": {
@@ -38,7 +38,7 @@
   },
   "verification": {
     "hostTests": "all host tests passed (run again on the release commit)",
-    "physicalVita": "on a PS Vita (PSVshell 500 MHz profile, CapUnlocker) on 27 December 2026: a test build of the release code played all 29 stages in one start with four computer players and items on Very High (28 at 59.7 fps or more, Kongo Jungle 57.4), opened the title, the main menu, the online hub (signed in to the live service twice) and the Same Wi-Fi lobby; it played Same Wi-Fi matches over a home network against a simulated console on a desktop, as the guest and as the host of a room with a code, from the character select through the results into a second match, with the checksums of about 20,000 shared frames equal on both sides, and an online match against a local copy of the online service; the release build itself was installed and started on a card with saves from an earlier build and left them unchanged. Matches between two real consoles were not part of these checks",
+    "physicalVita": "on a PS Vita (PSVshell 500 MHz profile, CapUnlocker) on 27 December 2026: a test build of this code went by taps alone from the main menu through the Versus character select (own fighter, a computer player) and the stage select into a match, at Frame Rate 60 and 30, and from a one-player character select into its mode; items (capsule, crate, barrel, egg, party ball and others) were picked up and thrown; a Same Wi-Fi match against the released 1.0, simulated on a desktop, ran into a second match with the checksums of 10,304 shared frames equal on both sides; the release build itself was installed and started on a card with saves from an earlier build and left them unchanged. The 29-stage speed run was made with 1.0, whose game and renderer code this version keeps",
     "desktopInstaller": false
   },
   "publicReleaseAccepted": true

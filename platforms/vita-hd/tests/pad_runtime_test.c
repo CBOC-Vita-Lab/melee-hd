@@ -6,6 +6,10 @@ int sceKernelGetModelForCDialog(void);
 
 #include "../src/pad.c"
 void melee_pad_script(PADStatus* st) { (void) st; } /* pad_script.c: test builds only */
+int melee_pad_script_touch(int* x, int* y) { (void) x; (void) y; return 0; }
+static bool f_touch_menus = true;
+bool melee_vita_touch_menus(void) { return f_touch_menus; }
+void mnTouch_Pads(PADStatus* st) { (void) st; } /* mntouch.c has its own checks */
 #include "../src/hdset_pad.c"
 
 #include <stdio.h>
@@ -30,13 +34,19 @@ int sceCtrlSetActuator(int p, const SceCtrlActuator* a) { (void) p; (void) a; re
 int sceCtrlGetControllerPortInfo(SceCtrlPortInfo* i) { memcpy(i->port, f_type, sizeof(f_type)); return 0; }
 static int f_back_reads;          /* sceTouchPeek calls on the rear panel */
 static int f_back_x = -1, f_back_y; /* one finger on it, or -1 */
-int sceTouchSetSamplingState(int a, int b) { (void) b; return a == SCE_TOUCH_PORT_BACK ? 0 : -1; }
-int sceTouchGetPanelInfo(int a, SceTouchPanelInfo* p) { if (a != SCE_TOUCH_PORT_BACK) return -1; memset(p, 0, sizeof(*p)); p->maxDispX = 1919; p->minDispY = 108; p->maxDispY = 889; return 0; }
+static int f_front;               /* the screen's own panel answers */
+static SceTouchData f_front_buf[8];
+static int f_front_n;
+int sceTouchSetSamplingState(int a, int b) { (void) b; return a == SCE_TOUCH_PORT_BACK || f_front ? 0 : -1; }
+int sceTouchGetPanelInfo(int a, SceTouchPanelInfo* p) { if (a != SCE_TOUCH_PORT_BACK && !f_front) return -1; memset(p, 0, sizeof(*p)); p->maxDispX = 1919; p->minDispY = a == SCE_TOUCH_PORT_BACK ? 108 : 0; p->maxDispY = a == SCE_TOUCH_PORT_BACK ? 889 : 1087; return 0; }
 int sceTouchPeek(int a, SceTouchData* d, unsigned n)
 {
     (void) n;
-    if (a != SCE_TOUCH_PORT_BACK)
-        return 0;
+    if (a != SCE_TOUCH_PORT_BACK) {
+        if (!f_front || (int) n < f_front_n) return 0;
+        memcpy(d, f_front_buf, sizeof(*d) * (size_t) f_front_n);
+        return f_front_n;
+    }
     ++f_back_reads;
     memset(d, 0, sizeof(*d));
     if (f_back_x >= 0) { d->reportNum = 1; d->report[0].x = (int16_t) f_back_x; d->report[0].y = (int16_t) f_back_y; }
@@ -189,6 +199,49 @@ int main(void)
     melee_vita_pad_menu_nav();
     PADRead(st);
     CHECK(st[0].stickX < 50, "never in a match: %d", st[0].stickX);
+
+    /* the touch screen: one tap is told once, a quick one is not missed, an unused one goes stale */
+    {
+        int x = 0, y = 0, k;
+        uint64_t t = 1000;
+        neutral();
+        f_front = 1;
+        s_initialized = 0;
+        PADInit();
+#define FRONT(kk, on, px, py) do { memset(&f_front_buf[kk], 0, sizeof(f_front_buf[kk])); f_front_buf[kk].timeStamp = ++t; f_front_buf[kk].reportNum = (on); f_front_buf[kk].report[0].x = (int16_t) (px); f_front_buf[kk].report[0].y = (int16_t) (py); } while (0)
+        f_front_n = 1;
+        FRONT(0, 0, 0, 0);
+        PADRead(st);
+        CHECK(!melee_vita_pad_touch_triggered(&x, &y), "no finger, no tap");
+        FRONT(0, 1, 960, 544);
+        PADRead(st);
+        CHECK(melee_vita_pad_touch_triggered(&x, &y) && abs(x - 480) <= 1 && abs(y - 272) <= 1, "tap in the middle: %d %d", x, y);
+        FRONT(0, 1, 960, 544);
+        PADRead(st);
+        CHECK(!melee_vita_pad_touch_triggered(&x, &y), "a finger that stays is one tap");
+        FRONT(0, 0, 0, 0);
+        PADRead(st);
+        f_front_n = 4; /* came and went between two reads */
+        FRONT(0, 0, 0, 0); FRONT(1, 1, 200, 100); FRONT(2, 1, 200, 100); FRONT(3, 0, 0, 0);
+        PADRead(st);
+        CHECK(melee_vita_pad_touch_triggered(&x, &y) && abs(x - 100) <= 1 && abs(y - 50) <= 1, "quick tap: %d %d", x, y);
+        f_front_n = 1;
+        FRONT(0, 0, 0, 0);
+        PADRead(st);
+        CHECK(!melee_vita_pad_touch_triggered(&x, &y), "a quick tap is told once");
+        FRONT(0, 1, 10, 10);
+        PADRead(st);
+        for (k = 0; k < 14; ++k) { FRONT(0, 0, 0, 0); PADRead(st); }
+        CHECK(!melee_vita_pad_touch_triggered(&x, &y), "a tap nobody asked for goes stale");
+        f_touch_menus = false;
+        FRONT(0, 1, 10, 10);
+        PADRead(st);
+        CHECK(!melee_vita_pad_touch_triggered(&x, &y), "TOUCH IN MENUS off");
+        f_touch_menus = true;
+        CHECK(st[0].button == 0 && st[0].stickX == 0, "a finger on the screen is no button in pad.c");
+        f_front = 0;
+        neutral();
+    }
 
     /* system overlay owns the input */
     CHECK(rd(SCE_CTRL_SQUARE | VITA_CTRL_INTERCEPTED_BIT) == 0, "intercepted input is neutral");

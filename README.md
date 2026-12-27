@@ -12,6 +12,8 @@ Melee HD runs natively on PS Vita and PS TV. Take a shot at your Target Test rec
 
 You'll need your own **GameCube USA 1.02 disc** (`GALE01`). No game data is included. [Get started](#install)
 
+**New in 1.1:** tap your way through the menus, pick fighters and stages on the touch screen, and see **READY TO FIGHT / PRESS START** in single player too. [What's new](CHANGELOG.md)
+
 ## Highlights
 
 - **Native 960×544.** Matches and menus fill the Vita screen in widescreen, or you can switch back to the original 4:3 view.
@@ -31,6 +33,10 @@ On the handheld, **Square** attacks, **Circle** uses specials, **Cross** and **T
 If your thumb keeps reaching for **Cross** to attack, press **Triangle** in **Button Layout** and pick **Classic**. You can also put Grab on the rear touch pad, adjust how far the stick travels before a dash, or turn on the GameCube-style octagonal gate.
 
 On PS TV, squeeze **L2** or **R2** gently for a light shield or all the way for a full shield. **R1** grabs. DualShock 3 supports rumble, too. [All controls and presets](CONTROLS.md)
+
+### Tap to play
+
+On a handheld, tap a menu entry to open it and the page's name to go back. Tap a fighter, tap a stage, and you're in. Matches use the buttons and sticks. Prefer buttons everywhere? Turn off **Touch in Menus** under **HD Settings → Controls**. [What you can tap](CONTROLS.md#touch-in-menus)
 
 ### Set up the match you want
 
@@ -55,9 +61,9 @@ Open **Options → HD Settings** from the main menu. You can also pause an offli
 
 **Nearby (experimental)** · No router handy? This mode is designed to connect two handheld Vitas directly.
 
-Network play is **one player per console**, all on the same version. Melee HD uses input delay, not rollback. A slow connection can briefly pause the action for everyone. Putting the Vita to sleep disconnects you.
+Network play is **one player per console**. Versions 1.0 and 1.1 can play together. Melee HD uses input delay, not rollback. A slow connection can briefly pause the action for everyone. Putting the Vita to sleep disconnects you.
 
-> **A note on 1.0:** We tested network play with one real Vita and a second console simulated on a computer. We haven't verified a match between two physical Vitas yet. We'd especially like to hear how Nearby and three- or four-player rooms work for you. [Share your experience](https://github.com/CBOC-Vita-Lab/melee-hd/issues) · [Network limitations](KNOWN-ISSUES.md#online-and-local-play) · [Privacy](docs/PRIVACY.md)
+> **A note on network play:** We tested network play with one real Vita and a second console simulated on a computer. We haven't verified a match between two physical Vitas yet. We'd especially like to hear how Nearby and three- or four-player rooms work for you. [Share your experience](https://github.com/CBOC-Vita-Lab/melee-hd/issues) · [Network limitations](KNOWN-ISSUES.md#online-and-local-play) · [Privacy](docs/PRIVACY.md)
 
 ## Performance
 

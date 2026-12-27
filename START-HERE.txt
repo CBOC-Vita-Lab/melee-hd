@@ -1,4 +1,4 @@
-Super Smash Bros. Melee HD for PS Vita & PS TV - Version 1.0
+Super Smash Bros. Melee HD for PS Vita & PS TV - Version 1.1
 =============================================================
 
 Thanks for downloading Melee HD! This is Melee's own game code running
@@ -48,6 +48,7 @@ back that folder up now and then.
 
 Have Fun
 --------
+You can tap the menus, fighters and stages on the touch screen.
 Handheld: Square attacks, Cross/Triangle jump, R shields, L grabs. In
 menus Cross confirms and Circle goes back. Press Triangle in Button
 Layout for the Classic (GameCube-style), Competitive or Rear Grab preset.
@@ -60,8 +61,8 @@ start is normal.
 Pause and press SELECT, or go to Options -> HD SETTINGS, to change
 the picture, rules and controls.
 
-  Online play needs this version on every console; older builds can't
-  match with it.
+  Online play works between 1.0 and 1.1; older test builds can't
+  match with them.
 
   Full install guide:  INSTALL.md
   Controls:            CONTROLS.md

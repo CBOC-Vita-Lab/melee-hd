@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "mnmain.h"
+#include "mntouch.h"
 #include "mnvitaui.h"
 #include <dolphin/gx/GXStruct.h>
 #include <melee/lb/lbarchive.h>
@@ -214,6 +215,14 @@ void mnOnlineLobby_Update(const OnlineLobbyView* view)
         return;
     }
     lobby_frame++;
+    mnTouch_Begin();
+    mnTouch_Button(20.0f, 30.0f, 320.0f, 50.0f, PAD_BUTTON_B); /* the title: back */
+    if (view->screen == LOBBY_SCREEN_PLAYERS && view->phase == LOBBY_PHASE_FOUND) mnTouch_Button(32.0f, 384.0f, 576.0f, 52.0f, PAD_BUTTON_START);
+    for (i = 0; view->screen == LOBBY_SCREEN_MENU && i < view->menu_count && i < ONLINE_LOBBY_MENU_ROWS; i++)
+        mnTouch_Row(32.0f, ROW_Y0 + i * ROW_DY - 4.0f, 576.0f, ROW_DY, i == view->cursor, PAD_BUTTON_A);
+    for (i = 0; view->screen == LOBBY_SCREEN_KEYS && view->keys != NULL && i < ONLINE_LOBBY_KEY_ROWS * ONLINE_LOBBY_KEY_COLS; i++)
+        mnTouch_Row(KEY_X0 + (i % ONLINE_LOBBY_KEY_COLS) * KEY_DX - 12.0f, KEY_Y0 + (i / ONLINE_LOBBY_KEY_COLS) * KEY_DY - 4.0f, KEY_DX, KEY_DY, i == view->key_cursor,
+                    PAD_BUTTON_A);
     setLine(&lines[line_title], view->title != NULL ? view->title : "");
     setLine(&lines[line_subtitle], view->subtitle);
 

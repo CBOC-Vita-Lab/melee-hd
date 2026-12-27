@@ -1,5 +1,11 @@
 # What's New
 
+## Version 1.1 — December 27, 2026
+
+- **Tap to play.** On a handheld you can now use the touch screen from the title to the results: menus, rules, HD Settings, the online screens, fighters, computer players, stages. Matches still use the buttons. **HD Settings → Controls → Touch in Menus** switches it off.
+- **"Press START" in single player.** Once you've picked your fighter, Classic, Adventure, All-Star, Training and the other one-player modes now show the same **READY TO FIGHT / PRESS START** bar as Versus.
+- Plays online, Same Wi-Fi and Nearby with 1.0. Your saves and settings stay.
+
 ## Version 1.0 — December 27, 2026
 
 All of Melee, native on the Vita.

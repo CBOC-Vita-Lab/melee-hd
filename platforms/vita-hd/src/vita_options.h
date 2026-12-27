@@ -52,9 +52,11 @@ typedef struct MeleeOptions {
                               * (pace.c melee_pace_target_hz, vita_pace_core.h).  Was reserved[1] (zero in every older settings.bin = Auto). */
     uint8_t camera_zoom;     /* Offline-only optical FOV zoom in percent: 85..135 (5% steps in HD Settings; 0 in older settings.bin = default 100).
                               * Forced to 100% (1.0x) whenever online so simulation/render determinism is untouched.  Was reserved[0]. */
-    uint8_t reserved[4];
+    uint8_t touch_off;       /* 1 = the front touch screen does nothing in the menus.  Was reserved[0] (zero in every older settings.bin = on). */
+    uint8_t reserved[3];
 } MeleeOptions;
 
+bool melee_vita_touch_menus(void); /* the player's TOUCH IN MENUS */
 void melee_options_load(void);     /* settings.bin (defaults when missing or damaged) and config.txt */
 void melee_options_report(void);   /* after the boot screen is up: asks about an unreadable settings file, says that an older copy is used */
 const MeleeOptions* melee_options_get(void);

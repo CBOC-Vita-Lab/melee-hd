@@ -23,12 +23,12 @@ inline bool AppVersionValid(const char* v) {
 }
 
 // This game's version as built: the release build's -DNP_ONLINE_APP_VERSION, else the version of this source tree. Raise it with every release: it is also
-// part of the multiplayer fingerprint. No environment switch reaches this one. Melee HD v1.0: "1.0.0".
+// part of the multiplayer fingerprint. No environment switch reaches this one. Melee HD 1.1: "1.1.0".
 inline const char* BuiltAppVersion() {
 #ifdef NP_ONLINE_APP_VERSION
-    return AppVersionValid(NP_ONLINE_APP_VERSION) ? NP_ONLINE_APP_VERSION : "1.0.0";
+    return AppVersionValid(NP_ONLINE_APP_VERSION) ? NP_ONLINE_APP_VERSION : "1.1.0";
 #else
-    return "1.0.0";
+    return "1.1.0";
 #endif
 }
 

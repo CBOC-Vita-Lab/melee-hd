@@ -24,10 +24,27 @@ Every button and stick setting can be changed in **Options → HD SETTINGS → C
 - **Menus always use Cross and Circle** on a handheld: Cross confirms and Circle goes back in every menu, on the character and stage select, and in HD Settings (also over a paused match). Your layout takes over when the match starts, and the on-screen button hints follow along.
 - **In Event Match, Home-Run Contest and Multi-Man Melee**, Retry in the pause menu is Grab (Z): **L** on the Default layout. When Grab is on L or R, the retry happens as you let the button go, so that L + R + START can quit. (On **Classic**, SELECT is Grab, so open HD Settings with **L + R + SELECT** there.)
 - **Quit a paused match** on the handheld: hold **L + R** and press **START**. This uses the Vita's own L and R whatever your layout is (holding Cross as well is fine). If you were holding both when you paused, let one go first. The GameCube chord **L + R + A + START**, following your layout, still works; on PS TV it is **L2 + R2 + Cross + START**.
-- **Tap the screen** to skip the opening movie or start from the title screen (handheld only).
+- **The touch screen works in the menus** (handheld only): see [Touch in menus](#touch-in-menus).
 - **Controls in a muddle?** Hold **START + SELECT** for about half a second while the game starts to put the buttons back to their defaults. The game tells you when it has.
 - **Menu tabs:** on PS TV, **L1** and **R1** switch tabs in the menus (the tab icons show L1 / R1).
 - **Frame Rate 30:** your buttons are still read 60 times a second, so quick taps aren't lost.
+
+### Touch in menus
+
+On a handheld you can tap your way from the title screen into a match:
+
+- **Menus:** tap an entry to open it. Tap the page's name at the top left to go back.
+- **Rules and HD Settings:** tap a setting's name to select it, or its value to change it. The tabs and the button prompts at the bottom work too.
+- **Character select:** tap a fighter to pick it. To choose a computer player's fighter, tap its token or its picture first, then the fighter. The HMN/CPU labels, the CPU level, the Stock and Level arrows, the rules at the top, Melee/Team Battle and BACK all answer to a tap.
+- **Ready to fight?** Tap the **READY TO FIGHT / PRESS START** bar, or press START.
+- **Stage select:** tap a stage.
+- **Results and notices:** tap anywhere to continue.
+
+Matches are played with the buttons and sticks. A few screens still need the buttons too: see [Known Issues](KNOWN-ISSUES.md). To switch touch off, use **HD Settings → Controls → Touch in Menus**.
+
+### Items
+
+Stand next to an item and press **A** (**Square** on a handheld) to pick it up, then **A** again to throw it; hold a direction to aim. That goes for barrels and crates too. Swords, bats and blasters are used with **A**, and **Z** (**L** on a handheld) drops or throws whatever you hold.
 
 ### Layout presets
 
@@ -90,6 +107,7 @@ Open **Options → HD SETTINGS** in the main menu, or pause any offline match an
 | **Cardinal Snap** | 0–10 | 4 | Pulls near-straight angles onto the axis. 0 is off. |
 | **Snapback Filter** | Off, 1 frame, 2 frames | Off | Ignores the little bounce when you let go of the stick. |
 | **Light Shield** | 1–10 | 4 | How hard the Light Shield button presses. |
+| **Touch in Menus** *(handheld)* | Off, On | On | Tap menus, fighters and stages. Matches use buttons only. |
 | **Vibration** *(PS TV)* | 0–10 | 6 | One strength for every controller (DualShock 3 and 4). 0 is off. Rumble stops when the Vita sleeps. |
 
 Each page ends with **Restore Defaults** (press confirm twice).

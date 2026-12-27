@@ -33,6 +33,7 @@ typedef enum HdSetId {
     HDS_PERF_MODE,      /* 0 auto 60, 1 max quality, 2 low latency (restart) */
     HDS_FRAME_RATE,     /* 0 auto (60 with an overclocked 4-core setup, else 30), 1 = 60, 2 = 30 (live; game speed the same in all) */
     HDS_CAMERA_ZOOM,    /* 0..10 -> 85%..135% in 5% steps (3 = 100% default; offline-only, live) */
+    HDS_TOUCH,          /* 0/1: the front touch screen works Melee's menus (handheld only, live) */
     HDS_ID_COUNT
 } HdSetId;
 

@@ -105,6 +105,7 @@ static void sanitize(MeleeOptions* o)
     if (o->rumble > 10) o->rumble = 6;
     if (o->stick_snapback > 2) o->stick_snapback = 0;
     if (o->msaa_user > 1) o->msaa_user = 1;
+    if (o->touch_off > 1) o->touch_off = 0;
     if (o->frame_rate > 2) o->frame_rate = 0;
     if (o->camera_zoom == 0) o->camera_zoom = 100;
     if (o->camera_zoom < 85) o->camera_zoom = 85;
@@ -592,6 +593,8 @@ int melee_options_net_locked(void)
 {
     return s_net_lock;
 }
+
+bool melee_vita_touch_menus(void) { return melee_options_get()->touch_off == 0; }
 
 int melee_options_ucf_enabled(void)
 {

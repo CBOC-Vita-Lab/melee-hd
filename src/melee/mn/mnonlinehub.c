@@ -25,6 +25,7 @@
 #include "online_client.h"
 #include "online_namefilter.h"
 #include "mnonlineart.h"
+#include "mntouch.h"
 #include "types.h"
 #include <dolphin/gx.h>
 #include <melee/gm/gmscene.h>
@@ -322,6 +323,7 @@ static float textW(const char* s, float scale) { return (float) strlen(s) * 20.0
 
 static void uiBegin(void)
 {
+    mnTouch_Begin();
     nprim = 0;
     cur[0] = cur[1] = cur[2] = 0;
 }
@@ -620,6 +622,7 @@ static void chromeFooter(const char* desc, const Prompt* pr, int n)
         bool is_face = (g >= 0 && g <= 3);
         const char* pill = is_face ? pr[i].btn : vitaBtnName(pr[i].btn);
         size_t blen = strlen(pill);
+        const float right = x;
         float lw = (float) strlen(pr[i].label) * 22.0f * 0.44f;
         float bw = is_face ? 20.0f : (blen <= 1 ? 22.0f : 30.0f + (float) (blen - 2) * 9.0f);
         x -= lw;
@@ -633,6 +636,13 @@ static void chromeFooter(const char* desc, const Prompt* pr, int n)
         } else {
             ui_vitaGlyph(x - 10, 464, 10, pr[i].btn);
             x -= 20 + 22;
+        }
+        {   /* a tap on a prompt presses its button */
+            const char* const b = pr[i].btn;
+            const u32 press = strcmp(b, "A") == 0 ? PAD_BUTTON_A : strcmp(b, "B") == 0 ? PAD_BUTTON_B : strcmp(b, "X") == 0 ? PAD_BUTTON_X
+                            : strcmp(b, "Y") == 0 ? PAD_BUTTON_Y : strcmp(b, "START") == 0 ? PAD_BUTTON_START : strcmp(b, "L") == 0 ? PAD_TRIGGER_L
+                            : strcmp(b, "R") == 0 || strcmp(b, "L/R") == 0 ? PAD_TRIGGER_R : 0;
+            if (press != 0) mnTouch_Button(x + 12, 446, right - x - 4, 34, press);
         }
     }
     ui_dx = dx;
@@ -657,6 +667,7 @@ static void chromeHeader(const char* title, const char* right)
 /* one list row: gold on dark when idle, dark on bright gold when hovered */
 static void rowBar(float x, float y, float w, float h, bool sel)
 {
+    mnTouch_Row(x, y - 2, w, h + 4, sel, PAD_BUTTON_A);
     if (sel) {
         float p = 0.5f + 0.5f * sinf((float) ui_frame * 0.14f);
         GXColor top = RGBA((u8) (0xFF), (u8) (0xE8 - 10 * p), (u8) (0x70 - 30 * p), 0xFF);
@@ -2497,6 +2508,7 @@ static void friendsFrame(u32 in)
     for (i = 0; i < 3; i++) {
         float x = SCR_L + (float) i * 140;
         bool s = i == fr_tab;
+        mnTouch_Tab(x, 68, 132, 36, s);
         ui_panel(x, 74, 132, 24, 8, s ? 0 : 1, s ? (GXColor) C_ORANGE : (GXColor) RGBA(0x08, 0x10, 0x38, 0xB8), RGBA(0x40, 0x58, 0xA0, 0xC0));
         snprintf(hdr, sizeof hdr, "%s", tabs[i]);
         if (i == 1 && f->state == OC_READY && f->request_count) snprintf(hdr, sizeof hdr, "REQUESTS %d", f->request_count);
@@ -3268,6 +3280,10 @@ static void nameFrame(u32 in)
     ui_text(A_CENTER, 320, 320, 0.35f, C_DIM, "(USE DELETE ONLINE ACCOUNT IN SETTINGS TO REMOVE THEM).");
     ui_text(A_CENTER, 320, 346, 0.35f, C_DIM, "NAMES ARE CHECKED. KEEP IT FRIENDLY.");
     ui_text(A_CENTER, 320, 374, 0.36f, C_GREEN, "PRESS %s FOR OFFLINE LAN / NEARBY PLAY", vitaBtnName("X"));
+    if (wait_for != W_REGISTER) {
+        mnTouch_Button(150, 140, 340, 52, PAD_BUTTON_A);
+        mnTouch_Button(110, 366, 420, 30, PAD_BUTTON_X);
+    }
     chromeFooter(NULL, pr, 4);
     if (wait_for == W_REGISTER) return;
     if (in & (MenuInput_LTrigger | MenuInput_RTrigger)) {
@@ -3747,6 +3763,7 @@ void mnOnlineHub_Frame(void)
     if (nav_n > 0) screenFrame(nav[nav_n - 1], in);
     ui_dx = 0;
     ui_alpha = 1.0f;
+    if (modal) mnTouch_Begin(); /* only the dialog's own buttons take a finger */
     if (dlg.on) {
         dlgFrame(raw);
         toast_in = 0;
