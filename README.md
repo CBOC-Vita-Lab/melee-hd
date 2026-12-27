@@ -1,88 +1,106 @@
 # Super Smash Bros. Melee HD for PS Vita & PS TV
 
-**The GameCube classic, running natively on your PS Vita and PS TV.** No emulator and no streaming: Melee's own game code, rebuilt for the Vita, with a sharp `960×544` widescreen picture, a new HD Settings menu and four ways to play with friends.
+**Four stocks, no items, Final Destination.** Or put four players on Fountain of Dreams and crank the items up to Very High. That's how we tested it.
 
-![Four players on Fountain of Dreams at 960×544](store/screenshots/fountain-of-dreams.png)
+Melee HD runs natively on PS Vita and PS TV. Take a shot at your Target Test record on the bus, play a ranked set online, or grab three friends and settle it on the couch. No emulator, no streaming.
 
-**[Download the latest version](https://github.com/CBOC-Vita-Lab/melee-hd/releases/latest)** · [Install guide](INSTALL.md) · [Controls](CONTROLS.md) · [What's new](CHANGELOG.md)
+**[Download Melee HD](https://github.com/CBOC-Vita-Lab/melee-hd/releases/latest)** · [Install guide](INSTALL.md) · [Controls](CONTROLS.md) · [What's new](CHANGELOG.md) · [Leaderboard](https://melee.psvita.dev/leaderboard)
 
-You'll need your own copy of the game: *Super Smash Bros. Melee*, GameCube, USA, version 1.02 (`GALE01`).
+![Four players on Fountain of Dreams at 960×544, with the fighters reflected in the water](store/screenshots/fountain-of-dreams.png)
 
----
+*Fountain of Dreams on PS Vita. Four players, reflections intact, [59.9 FPS on average](#performance).*
 
-## New In Version 1.0
+You'll need your own **GameCube USA 1.02 disc** (`GALE01`). No game data is included. [Get started](#install)
 
-The first release: the whole game on your Vita.
+## Highlights
 
-- **A sharp, full picture.** Matches and menus are drawn at the Vita's own `960×544` with smoothed edges, and the resolution never drops.
-- **True widescreen.** Fill the screen from the title to the results, or keep the original 4:3 look.
-- **60 fps.** Full matches with four players and items. If a moment ever gets too heavy, it skips showing a picture before it slows your match.
-- **Play your friends.** Online with ranked sets and a [leaderboard](https://melee.psvita.dev/leaderboard), over the same Wi-Fi, between two nearby Vitas, or with up to four controllers on PS TV.
-- **Feels like a GameCube pad.** Tuned sticks, shield pressure on PS TV and full button remapping.
-- **Smooth first matches.** Graphics come prepared inside the download, so there is little to build while you play.
-- **Safe saves.** Saves are written carefully with a backup copy, and can move between Vitas.
-- **Quick to recover.** If a start ever fails, the next one turns the extras off by itself.
+- **Native 960×544.** Matches and menus fill the Vita screen in widescreen, or you can switch back to the original 4:3 view.
+- **Up to 60 FPS on Vita** with a 500 MHz overclock and the fourth CPU core enabled. Without those, Auto runs at 30 FPS with the same game speed.
+- **Four ways to play together.** Go online, share a Wi-Fi network, connect two nearby handhelds, or pair up to four controllers with a PS TV.
 
-## What To Expect
+| [![A four-player match on Yoshi's Story](store/screenshots/yoshis-story.png)](store/screenshots/yoshis-story.png) | [![A fight on the main platform of Pokémon Stadium](store/screenshots/pokemon-stadium.png)](store/screenshots/pokemon-stadium.png) | [![Four fighters on Final Destination](store/screenshots/final-destination.png)](store/screenshots/final-destination.png) |
+|:---:|:---:|:---:|
+| Yoshi's Story | Pokémon Stadium | Final Destination |
 
-| | |
-|---|---|
-| **Matches** | 60 fps. With four players and items on Very High, 28 of the 29 stages averaged 59.7 fps or more on a Vita, and Kongo Jungle about 57 |
-| **Heavy scenes** | Four players on Fountain of Dreams: 59.9 fps, items included. A few big screen effects can dip for a moment |
-| **Menus** | 59.9 fps on the main menu. A busy screen may settle at an even 30 |
-| **Picture** | `960×544`, smoothed edges |
-| **Without overclock plug-ins** | Auto picks a steady 30 and the game keeps its normal speed |
-| **Saves** | Kept on the Vita with a backup; move them between Vitas as `.gci` files |
+## Features
 
-*Figures are for a PS Vita overclocked to 500 MHz with the fourth core enabled (PSVshell and CapUnlocker).*
+### Make it feel like your controller
 
-To lock a steady 30 on any Vita (it also saves battery), open **HD Settings > Display** and set **Frame Rate** to **30 FPS**. A few things are still being worked on: see [Known Issues](KNOWN-ISSUES.md).
+On the handheld, **Square** attacks, **Circle** uses specials, **Cross** and **Triangle** jump, **R** shields and **L** grabs. In menus, **Cross** confirms and **Circle** goes back.
+
+If your thumb keeps reaching for **Cross** to attack, press **Triangle** in **Button Layout** and pick **Classic**. You can also put Grab on the rear touch pad, adjust how far the stick travels before a dash, or turn on the GameCube-style octagonal gate.
+
+On PS TV, squeeze **L2** or **R2** gently for a light shield or all the way for a full shield. **R1** grabs. DualShock 3 supports rumble, too. [All controls and presets](CONTROLS.md)
+
+### Set up the match you want
+
+- **Playing with friends on a fresh save?** Turn on **Unlock All** for every fighter and stage. Turn it off and you're back to your own unlocks. Your records and trophies still count.
+- **Practicing for a set?** Enable **Frozen Stadium** to skip Pokémon Stadium's transformations. Universal Controller Fix (UCF) is on by default for dashbacks and shield drops.
+- **Playing solo?** Use the right stick for smash attacks in Classic, Adventure and Event Match. Zoom in for a closer look on the handheld, or pull the camera back to see more of the stage.
+- **Prefer the original view?** Standard keeps Melee's 4:3 boundaries. Wide + HUD opens up the sides and moves the damage meters into the corners.
+
+Open **Options → HD Settings** from the main menu. You can also pause an offline match and press **SELECT** to fine-tune the camera or controls. On the Classic layout, use **L + R + SELECT**.
+
+| ![HD Settings showing the display options and camera zoom](store/screenshots/hd-settings.png) | ![Online menu with Quick Join, Rooms, Direct Connect, Friends and Ranked](store/screenshots/online-hub.png) |
+|:---:|:---:|
+| HD Settings | Online & local play |
+
+## Multiplayer
+
+**On the couch** · Pair up to four DualShock 3 or 4 controllers with one PS TV. Everyone plays on the same screen, no network needed.
+
+**Online** · Share a connect code with a friend, open a room for **2–4 players**, or play a ranked set and check the [leaderboard](https://melee.psvita.dev/leaderboard). Ranked always uses the original 4:3 stage boundaries.
+
+**Same Wi-Fi** · Choose **Direct Connect → Same Wi-Fi** to play on your local network without an online account. Set a four-digit room code to keep the match between friends.
+
+**Nearby (experimental)** · No router handy? This mode is designed to connect two handheld Vitas directly.
+
+Network play is **one player per console**, all on the same version. Melee HD uses input delay, not rollback. A slow connection can briefly pause the action for everyone. Putting the Vita to sleep disconnects you.
+
+> **A note on 1.0:** We tested network play with one real Vita and a second console simulated on a computer. We haven't verified a match between two physical Vitas yet. We'd especially like to hear how Nearby and three- or four-player rooms work for you. [Share your experience](https://github.com/CBOC-Vita-Lab/melee-hd/issues) · [Network limitations](KNOWN-ISSUES.md#online-and-local-play) · [Privacy](docs/PRIVACY.md)
+
+## Performance
+
+We tested **all 29 stages** on a PS Vita at **500 MHz** with the **fourth CPU core enabled** using PSVshell and CapUnlocker. Four players, items set to **Very High**, and the picture stayed at **960×544** throughout.
+
+| Four-player test on PS Vita | Average frame rate |
+|---|---:|
+| 28 of 29 stages | 59.7 FPS or better on each |
+| Kongo Jungle | About 57 FPS |
+
+These are averages, not a locked 60. Big effects can cause brief dips. In offline matches, the game can skip drawing a frame to keep the action moving at normal speed.
+
+**No overclock?** Leave **HD Settings → Display → Frame Rate** on **Auto**. Without the 500 MHz profile and fourth core, it draws 30 frames per second but still reads your inputs **60 times a second**. You can also select **30 FPS** to save battery.
+
+Most shaders come ready in the download. A new effect may still appear a moment late the first time you see it. [Known issues](KNOWN-ISSUES.md) · [Technical notes](docs/TECHNICAL.md)
 
 ## Install
 
-You need:
+You'll need a homebrew-enabled PS Vita or PS TV with VitaShell, **Enable Unsafe Homebrew** turned on, `ur0:data/libshacccg.suprx`, about **1.6 GB free**, and your own USA 1.02 copy of Melee (`GALE01`).
 
-- a Vita or PS TV with homebrew enabled and VitaShell;
-- your own **Super Smash Bros. Melee, GameCube, USA, version 1.02** (`GALE01`) as a plain `.iso` or an extracted folder;
-- the Vita's shader compiler module, `libshacccg.suprx` (most homebrew-ready Vitas already have it);
-- about 1.6 GB of free space.
+### With CBOC Vita Installer
+
+On Windows, Mac or Linux, open [CBOC Vita Installer](https://github.com/CBOC-Vita-Lab/vita-installer/releases/latest). Click **Get** next to **Super Smash Bros. Melee HD**, choose your game file and press **Install**. The installer checks your disc version and copies the files for you. [Desktop setup guide](DESKTOP-INSTALL.md)
 
 ### On the Vita
 
 1. Download **[Melee-HD-Vita.vpk](https://github.com/CBOC-Vita-Lab/melee-hd/releases/latest/download/Melee-HD-Vita.vpk)**.
-2. Turn your disc into a plain `GALE01.iso` with Dolphin ([how](PREPARE-GAME.md)).
-3. Copy the ISO to `ux0:data/melee-hd/GALE01.iso` on the Vita, and the VPK to `ux0:VPK/`.
-4. Install the VPK in VitaShell and launch the bubble.
+2. [Prepare your disc](PREPARE-GAME.md) as a plain `GALE01.iso`.
+3. Copy the ISO to `ux0:data/melee-hd/GALE01.iso` and the VPK to `ux0:VPK/`.
+4. Install the VPK in VitaShell and launch **Melee HD** from the LiveArea.
 
-The [full install guide](INSTALL.md) covers USB, FTP and memory card transfers, PS TV storage, optional plug-ins and what to do if something doesn't start.
+The [full install guide](INSTALL.md) covers extracted folders, PS TV USB storage, optional plug-ins and transfers.
 
-### With CBOC Vita Installer
+**Updating?** Install the new VPK over the old one. Your game file, saves, settings and online account stay put. The game keeps a backup of your save, and you can [move saves between Vitas](INSTALL.md#saves).
 
-[CBOC Vita Installer](https://github.com/CBOC-Vita-Lab/vita-installer/releases/latest) for Windows, Mac and Linux does these steps for you: click **Get** next to Melee HD, choose your game file and press **Install**. [Step-by-step guide](DESKTOP-INSTALL.md).
-
-**Updating? Just install the new VPK over the old one.** Your game file, saves, settings and online account stay put. Online play needs everyone on this version: older builds can't match with it.
-
-**Stuck at start?** Hold **L + R** while the game launches for a Safe Start, or see [Known Issues](KNOWN-ISSUES.md#if-something-goes-wrong).
-
-## Playing
-
-On a handheld Vita:
-
-- **Square** attacks (A), **Circle** uses specials (B), **Cross** and **Triangle** jump.
-- **R** shields and **L** grabs (Z).
-- In menus, **Cross** confirms and **Circle** goes back.
-- Prefer the GameCube-style layout (Cross attacks, SELECT grabs)? Press **Triangle** in Button Layout and pick **Classic**, or the **Competitive** or **Rear Grab** preset.
-
-On PS TV with DualShock 3 or 4, it's laid out like a GameCube pad: **L2** and **R2** are analog shields (press gently for a light shield), **R1** is Grab (Z), and **L1** holds a light shield. **L1** and **R1** also switch menu tabs. Prefer a different layout? Press **Triangle** in Button Layout for the **Swapped Face** preset. DualShock 3 rumble works too.
-
-Open **Options → HD SETTINGS** from the main menu, or pause a match and press **SELECT**, to change the picture, rules and controls, then jump straight back into your match. [All controls and settings](CONTROLS.md).
+**Trouble starting?** Hold **L + R** at launch for Safe Start, or try the [troubleshooting guide](KNOWN-ISSUES.md#if-something-goes-wrong).
 
 ## Download Contents
 
 | File | What it is |
 |---|---|
 | `Melee-HD-Vita.vpk` | The game app. Install it with VitaShell or CBOC Vita Installer. |
-| `Melee-HD-Vita-install.zip` | The VPK plus these guides, checksums ([how to check](docs/CHECK-DOWNLOAD.md)) and the full source. |
+| `Melee-HD-Vita-install.zip` | The VPK, guides, [checksums](docs/CHECK-DOWNLOAD.md) and full source as they were at release. |
 
 ## For Developers
 
