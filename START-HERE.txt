@@ -1,4 +1,4 @@
-Super Smash Bros. Melee HD for PS Vita & PS TV - Version 1.2
+Super Smash Bros. Melee HD for PS Vita & PS TV - Version 1.3
 =============================================================
 
 Thanks for downloading Melee HD! This is Melee's own game code running
@@ -72,8 +72,8 @@ mods into ux0:data/melee-hd/mods/ (or uma0:data/melee-hd/mods/), and
 Dolphin .dds/.png HD texture packs into ux0:data/melee-hd/textures/.
 See MODS.md for details and online rules.
 
-  Online play works between 1.0, 1.1 and 1.2; older test builds can't
-  match with them.
+  Online play works between 1.0, 1.1, 1.2 and 1.3; older test builds
+  can't match with them.
 
   Full install guide:  INSTALL.md
   Controls:            CONTROLS.md

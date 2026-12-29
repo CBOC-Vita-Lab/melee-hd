@@ -52,7 +52,7 @@ typedef struct MlGxmConfig {
     int disable_sort;                 // 1 = disable opaque draw sorting & HSR AT reorder
     int disable_merge;                // 1 = disable merging of consecutive compatible draws
     int disable_precompute;           // 1 = disable sceGxmDrawPrecomputed for static buffers
-    int (*present_filter)(void);      // display queue thread: non-zero = boot UI owns display, drop frame
+    int (*present_filter)(void);      // display queue thread (4 KiB stack: read a flag, nothing else; no files, no logs): non-zero = boot UI owns display, drop frame
     void (*display_taken_cb)(void* framebuffer_base); // display queue thread: right before sceDisplaySetFrameBuf (melee_pace_display_gate + lag governor)
     int (*pre_present_cb)(uint32_t tag, void* tag_ptr, MlGxmOverlayDesc* out_overlay); // render thread at CMD_COPY_DISP: returns ML_GXM_PRESENT_*
     void (*post_present_cb)(int direct_flip); // render thread right after display queue entry is added

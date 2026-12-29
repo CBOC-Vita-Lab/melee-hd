@@ -12,6 +12,8 @@ Melee HD runs natively on PS Vita and PS TV. Take a shot at your Target Test rec
 
 You'll need your own **GameCube USA 1.02 disc** (`GALE01`). No game data is included. [Get started](#install)
 
+**New in 1.3:** fixes the 1.2 crash a few seconds after start-up, and DualShock controllers that wouldn't stop rumbling. If you have 1.2, please update. [What's new](CHANGELOG.md)
+
 **New in 1.2:** custom Direct-`sceGxm` rendering engine (native `960×544` `2×` MSAA, 0 ms direct display pass), full controls & Smash mechanics overhaul, faster online multiplayer response times, drop-in mods & direct `.dds` HD texture packs, and adaptive 60 FPS on stock clocks. [What's new](CHANGELOG.md)
 
 ## Highlights
@@ -66,7 +68,7 @@ Open **Options → HD Settings** from the main menu. You can also pause an offli
 
 **Nearby (experimental)** · No router handy? This mode is designed to connect two handheld Vitas directly.
 
-Network play is **one player per console**. Versions 1.0, 1.1 and 1.2 are 100% compatible and play together. Melee HD uses delay-based netplay (starting at 1 frame on LAN / 2 frames online, down to 1 frame under 22 ms RTT, or manual `1–6` frames), not rollback. A slow connection can briefly pause the action for everyone. Putting the Vita to sleep disconnects you.
+Network play is **one player per console**. Versions 1.0, 1.1, 1.2 and 1.3 are compatible and play together. Melee HD uses delay-based netplay (starting at 1 frame on LAN / 2 frames online, down to 1 frame under 22 ms RTT, or manual `1–6` frames), not rollback. A slow connection can briefly pause the action for everyone. Putting the Vita to sleep disconnects you.
 
 > **A note on network play:** We tested network play with one real Vita and a second console simulated on a computer. We haven't verified a match between two physical Vitas yet. We'd especially like to hear how Nearby and three- or four-player rooms work for you. [Share your experience](https://github.com/CBOC-Vita-Lab/melee-hd/issues) · [Network limitations](KNOWN-ISSUES.md#online-and-local-play) · [Privacy](docs/PRIVACY.md)
 

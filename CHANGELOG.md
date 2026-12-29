@@ -1,5 +1,18 @@
 # What's New
 
+## Version 1.3 — December 29, 2026
+
+The crash fix. If 1.2 closed on you a few seconds after it started, this is the update to get. Just install it over the old one.
+
+- **Fixed the crash shortly after start-up.** On some starts, 1.2 closed itself a few seconds after the loading screen, often around the intro or the first menus. The part of the game that puts pictures on the screen was given a job too big for it.
+- **Fixed controllers that wouldn't stop rumbling.** A DualShock 3 or 4 on a PS TV, or paired to a handheld with a plug-in, could buzz from the moment the game started and go quiet when it should have rumbled. Rumble now follows the game.
+
+Your saves, settings and button layouts stay as they are. 1.3 plays online, Same Wi-Fi and Nearby with 1.0, 1.1 and 1.2.
+
+The first start after a 1.2 crash may show a **Safe Start** notice. That's normal, and the start after it goes back to your usual settings.
+
+Technical details: [docs/TECHNICAL.md](docs/TECHNICAL.md#version-13-changes)
+
 ## Version 1.2 — December 29, 2026
 
 Plays online, Same Wi-Fi and Nearby with 1.0 and 1.1. Your saves, settings and button layouts migrate automatically.

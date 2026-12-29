@@ -170,6 +170,13 @@ extern "C" const void* ml_gxm_last_shown(int* w, int* h, int* stridePx) {
 }
 namespace {
 DispCb MakeCb(void* addr) { return DispCb{addr}; }
+int g_setFbError = 0;            // sceDisplaySetFrameBuf's last error: set by the display queue's thread, logged by the render thread
+void ReportSetFbError() {        // render thread
+    static bool logged = false;
+    const int e = __atomic_load_n(&g_setFbError, __ATOMIC_RELAXED);
+    if (e < 0 && !logged) { logged = true; Log("[gxm] sceDisplaySetFrameBuf failed 0x%08x", static_cast<unsigned>(e)); }
+}
+// The display queue's thread: the system's, with a 4 KiB stack. No files, no logs, no printf here or in anything it calls (tests/test_display_thread.py).
 void DisplayCb(const void* data) {
     const DispCb* cb = static_cast<const DispCb*>(data);
     PerfPoll();                                                  // the display entry runs when the picture's scenes are done: a free look at the GPU's progress
@@ -197,10 +204,7 @@ void DisplayCb(const void* data) {
     fb.width = G.dispW;
     fb.height = G.dispH;
     const int dr = sceDisplaySetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME);
-    if (dr < 0) {
-        static bool logged = false;
-        if (!logged) { logged = true; Log("[gxm] sceDisplaySetFrameBuf failed 0x%08x", static_cast<unsigned>(dr)); }
-    }
+    if (dr < 0) __atomic_store_n(&g_setFbError, dr, __ATOMIC_RELAXED);
     if (G.cfg.vsync_interval > 0) sceDisplayWaitVblankStartMulti(G.cfg.vsync_interval);
 }
 void* HostAlloc(void*, unsigned int size) { return std::malloc(size); }
@@ -1238,6 +1242,7 @@ void DisplayEndAndQueue() {
     DispCb cb = MakeCb(D.mem[D.back].ptr);
     const int hr = sceGxmPadHeartbeat(&D.cs[D.back], D.sync[D.back]);
     if (hr < 0) Log("[gxm] sceGxmPadHeartbeat(display) failed 0x%08x", static_cast<unsigned>(hr));
+    ReportSetFbError();
     const int qr = sceGxmDisplayQueueAddEntry(D.frontSync, D.sync[D.back], &cb);
     if (qr < 0) {
         Log("[gxm] sceGxmDisplayQueueAddEntry(display) failed 0x%08x", static_cast<unsigned>(qr));

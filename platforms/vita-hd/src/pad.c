@@ -630,7 +630,7 @@ static void drive_port_rumble(int gc_port, int target_ctrl_port, uint8_t target_
 {
     SceCtrlActuator act;
     bool const can_rumble = target_ctrl_port >= 0 && ctrl_type_can_rumble(target_type);
-    bool const want = s_motor_cmd[gc_port] == 2u && strength != 0u && can_rumble;
+    bool const want = s_motor_cmd[gc_port] == PAD_MOTOR_RUMBLE && strength != 0u && can_rumble;   /* (2 is "stop hard", what the game sends while idle) */
     memset(&act, 0, sizeof(act));
     if (want) {
         u8 small_motor, large_motor;
