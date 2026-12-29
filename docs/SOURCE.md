@@ -1,6 +1,36 @@
 # Source Record
 
-Versions are plain numbers: the game's `APP_VER` is `01.10` for 1.1, `cboc-release.json` says `"version": "1.1"`, and the release is tagged `v1.1`. Every release is one VPK, `Melee-HD-Vita.vpk` (title ID `MLHD00001`), and one install ZIP, `Melee-HD-Vita-install.zip` (the VPK, the guides, `SHA256SUMS` and the full source from `git archive`).
+Versions are plain numbers: the game's `APP_VER` is `01.30` for 1.3, `cboc-release.json` says `"version": "1.3"`, and the release is tagged `v1.3`. Every release is one VPK, `Melee-HD-Vita.vpk` (title ID `MLHD00001`), and one install ZIP, `Melee-HD-Vita-install.zip` (the VPK, the guides, `SHA256SUMS` and the full source from `git archive`).
+
+## Version 1.3 (`melee-v1.3`)
+
+| Item | Value |
+| --- | --- |
+| Package | `Melee-HD-Vita.vpk` |
+| Title ID | `MLHD00001` |
+| `APP_VER` | `01.30` |
+| Source commit | the one tagged `v1.3` |
+| Executable SHA-256 (`eboot.bin`) | 00b5d7873660a19f9b1d34a23771cf7f7dcbdbd04c1c09a288dc249a60a6bc50 |
+| VPK SHA-256 | cfe867c9713b68faa0253dc65c9487781d19046162db2ba2d80a99b4491d7ed8 |
+| Shader pack | `app0:shaderpack/melee-hd.gxp`: 3,659 programs, generation 3, text word `d35f6a56cdb05b0a`, SHA-256 301e7635102ad313abccceaa3b3e1ca1cdc2d0d8c8f44643bd38611a4d635096 (the 1.2 pack, unchanged) |
+| Player build | `TC_PLAYER=1` (`MELEE_VITA_RELEASE=1`), `HD_BACKEND=gxm`, GCC + Clang ThinLTO with the PGO profiles taken from 1.2, scripts in `platforms/vita-hd/build-hd/` |
+| Toolchain | VitaSDK GCC 15.2.0, Clang 18.1.3 |
+
+An update to 1.0, 1.1 and 1.2: `appUpdateFrom` holds their executables.
+
+Hardware verification: on a PS Vita (PSVshell 500 MHz profile, CapUnlocker) on 29 December 2026: the release build started 6 times (40 seconds each) with no crash. On this console the launch guard is switched off early at every start, so the crash was tested with copies of 1.2 and 1.3 in which only that switch-off was blanked out (2 bytes): 1.2 crashed on 3 of 3 starts, 1.3 passed the same point on 10 of 10. The rumble fix was checked by running the finished program with simulated DualShock 3 and 4 input, not with a real controller. Speed and online play were not measured again; apart from the changes listed in TECHNICAL.md the renderer and the game code are those of 1.2, and the network build id is the same
+
+## Version 1.2 (`melee-v1.2`)
+
+| Item | Value |
+| --- | --- |
+| Package | `Melee-HD-Vita.vpk` |
+| `APP_VER` | `01.20` |
+| Source commit | the one tagged `v1.2` |
+| Executable SHA-256 (`eboot.bin`) | ebf5df062c51b2ce2c2757e3386f0872f40e5ce7a8589c5c43b5cee49e06f14b |
+| VPK SHA-256 | e7899c0c862984f8a3c523d83c10db456233eeaeb839533fd5c6592acdb48a46 |
+
+Could close a few seconds after start-up; replaced by 1.3 the same day (see [TECHNICAL.md](TECHNICAL.md#version-13-changes)).
 
 ## Version 1.1 (`melee-v1.1`)
 

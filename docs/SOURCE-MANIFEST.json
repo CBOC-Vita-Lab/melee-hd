@@ -1,5 +1,5 @@
 {
- "date": "--root",
+ "date": "2026-12-29",
  "scope": "Source folders (src/, platforms/, vgx/, sdk-gx/, sdk/, extern/, host/); the packaged runtime is recorded in docs/RELEASE.json",
  "files": [
   {
@@ -2112,7 +2112,7 @@
   },
   {
    "path": "platforms/vita-hd/gxm/gxm_backend.h",
-   "sha256": "8fb260c5c3eb326cc2a76ad9b9532235fb350b041e383d2b08b18e48964f11b8"
+   "sha256": "6ace3d820c53d6a0aa14d6b3345aa01018ae6f172ffc63bd076256ab9468ca08"
   },
   {
    "path": "platforms/vita-hd/gxm/gxm_copy.h",
@@ -2120,7 +2120,7 @@
   },
   {
    "path": "platforms/vita-hd/gxm/gxm_core.cpp",
-   "sha256": "b2cf6e7d8adb77c81ece1f987e2281c5776e8da7d93b597b8caee3ee94615b0d"
+   "sha256": "5a0c13e7963b5713528a5a5f1f154468516724123644d7f28ddd28f88ee42a95"
   },
   {
    "path": "platforms/vita-hd/gxm/gxm_draw.cpp",
@@ -3036,7 +3036,7 @@
   },
   {
    "path": "platforms/vita-hd/src/pad.c",
-   "sha256": "39979ba8591d9ac1770f2d04413bbb10d33aa9dfb114641092e91741a0ebcceb"
+   "sha256": "ffd4895986154fad4dd4182d7595f39a107e201722fc903c10c8b56934a3226d"
   },
   {
    "path": "platforms/vita-hd/src/pad_latch.h",
@@ -3180,7 +3180,7 @@
   },
   {
    "path": "platforms/vita-hd/src/vgx_host_gxm_hd.cpp",
-   "sha256": "eeab5feff00e4a9b99842411394a778243ed90be5c1d26f4abf72bffe7e7dde8"
+   "sha256": "3214d41aa023af4453d69c592e877e34bc86c495c53dc2fe111055182496e973"
   },
   {
    "path": "platforms/vita-hd/src/vgx_host_vita_hd.cpp",
@@ -3391,8 +3391,12 @@
    "sha256": "b5743bb1fd64eb6373ab45f13b6dd23dcb3f27057e2477544b9ed5e411a19875"
   },
   {
+   "path": "platforms/vita-hd/tests/rumble_cmd_test.c",
+   "sha256": "8c21cee3c55fef57dcc5a2c4f442a937c15fa4b143b1fc86b091e27d1126e7b4"
+  },
+  {
    "path": "platforms/vita-hd/tests/run_tests.sh",
-   "sha256": "a153c03b2b9ee2b4b85056dfffc9de4600bd5f3df49244780524359a8f854827"
+   "sha256": "40508b32124ab0f1d12e1751a729dd40a66142f59534f1433668817ca40d33da"
   },
   {
    "path": "platforms/vita-hd/tests/safe_replace_test.c",
@@ -3533,6 +3537,10 @@
   {
    "path": "platforms/vita-hd/tests/syntax_check.sh",
    "sha256": "2563b09bb1966612bb298a173fda6da90b048ff90035e5fb3bb7612443daf1d3"
+  },
+  {
+   "path": "platforms/vita-hd/tests/test_display_thread.py",
+   "sha256": "47035c1eb92ba5dbeedd80c7fbc3eb0f24e2fa23f79b1cff1928514da2edefd0"
   },
   {
    "path": "platforms/vita-hd/tests/test_gxm_pack.py",
@@ -4816,7 +4824,7 @@
   },
   {
    "path": "src/melee/cm/camera.c",
-   "sha256": "f5f15965368d0645d1a8b8b518e7cf3d2a0430f8492f7c9f077c262359a8fe2c"
+   "sha256": "0fef1000784087f7773211bb9fc1d3248aac0ce22c4a874b74ac1f353d1e1124"
   },
   {
    "path": "src/melee/cm/camera.h",

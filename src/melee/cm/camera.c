@@ -4439,6 +4439,15 @@ bool Camera_800307D0(f32* left, f32* center, f32* right)
     f32 edge_x2;
     f32 edge_z2;
 
+#ifdef TARGET_PC
+    /* No match camera (menus, cutscenes, the moment after a match): a positional sound asks all the same. "No edges known", as below. */
+    if (game_camera.gobj == NULL || GET_COBJ(game_camera.gobj) == NULL) {
+        *left = -8.5070587e37f;
+        *right = 8.5070587e37f;
+        *center = 0.0f;
+        return false;
+    }
+#endif
     cobj = GET_COBJ(game_camera.gobj);
     half_fov =
         0.5 * (MTXDegToRad(HSD_CObjGetFov(cobj)) * HSD_CObjGetAspect(cobj));

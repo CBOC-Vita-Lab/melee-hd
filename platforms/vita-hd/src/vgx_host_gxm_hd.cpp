@@ -786,7 +786,9 @@ bool StartGxm() {
     // Note: Do NOT wire playprogress::Show() to shader_compiled_hook during normal gameplay — async compiles
     // run on ml_gxm_shc with stand-ins and must never flash a 900 ms fullscreen fade-in/out mid-match.
     cfg.log = &GxmLogSink;
-    cfg.present_filter = &melee_bootui_present_filter;
+    // The display queue's callback runs on a system thread with a 4 KiB stack: only a flag may be read there. PrePresentCb (render thread) calls
+    // melee_bootui_present_filter for every picture: it counts them for the launch guard, and the 300th deletes a file (about 5.4 KiB of stack in newlib).
+    cfg.present_filter = &melee_bootui_owned;
     cfg.display_taken_cb = &LagDisplayTaken;
     cfg.pre_present_cb = &PrePresentCb;
     cfg.post_present_cb = &PostPresentCb;

@@ -2,6 +2,10 @@
 
 Melee HD plays great, but a few things are still being worked on. If you hit something that isn't here, please [open an issue](https://github.com/CBOC-Vita-Lab/melee-hd/issues) with `ux0:data/melee-hd/melee-hd.log` (and `melee-hd.log.prev` if you've restarted since), any `ux0:data/psp2core-*.psp2dmp` crash dump, your console (Vita 1000, 2000 or PS TV) and whether you use PSVshell and CapUnlocker. Check the log for anything personal first, and never attach game files.
 
+## Fixed In 1.3
+
+- **1.2 could close a few seconds after it started.** Install 1.3 over it. If 1.3 still closes on you, please send us the crash file (see above): it tells us exactly where it stopped.
+
 ## Performance
 
 - **The busiest scenes can dip.** Four players with many items on screen is the heaviest case. The game skips showing a picture now and then rather than slowing down.
@@ -22,11 +26,12 @@ Melee HD plays great, but a few things are still being worked on. If you hit som
 
 ## Online And Local Play
 
+- **The on-screen keyboard doesn't open in the online screens (1.2 and 1.3).** Where you'd type a name or a connect code, the game fills in "KIRA" instead. Room codes and IP addresses in Same Wi-Fi have their own keypad and work as usual.
 - **Netplay is delay-based, not rollback.** Both consoles wait for each other's inputs a few frames ahead (Auto, or 1–6 frames). A bad connection shows as a short pause, not a jump. In networked matches both consoles stay in step, so a slow moment is a brief slowdown rather than skipped pictures. Play in your region, close to the router, or wired on PS TV.
 - **Sleep or losing Wi-Fi ends a networked match.** If the Vita sleeps, suspends to the LiveArea or drops its connection during an Online, Same Wi-Fi or Nearby match, the match ends with "Connection lost". There's no reconnect yet. In three- and four-player matches the others carry on when one player leaves, the host too: the next player then picks the stages.
 - **Ranked:** quitting a ranked set on purpose counts as a loss. A dropped connection doesn't count against you, but players who disconnect often are flagged. If the two consoles ever disagree about what happened (a desync), the match shows **DESYNC**, a problem report is sent for you, and neither player is charged.
 - **Saves wait until you're out of an online match.** While a networked session is running, the game holds back Memory Card writes and saves them when it ends.
-- **Test builds from before 1.0 can't join.** Versions 1.0, 1.1 and 1.2 play together online, over Same Wi-Fi and Nearby.
+- **Test builds from before 1.0 can't join.** Versions 1.0, 1.1, 1.2 and 1.3 play together online, over Same Wi-Fi and Nearby.
 - **An open Same Wi-Fi or Nearby room lets anybody nearby in.** Choose **HOST ROOM WITH A CODE** to keep others out, or pick a player in the room list to remove them before the match. Four digits stop uninvited guests, not an expert on the same network, so play on networks you trust.
 - **Your opponent can see your IP address** in a direct match. Turn on **Relay Only** in Online → Settings to route through the relay instead (the free relay has a daily limit). See [Privacy](docs/PRIVACY.md).
 - **Two-console testing is still growing.** Network play in this version was checked with one real Vita playing against a second console simulated on a computer, not yet between two real Vitas. Same Wi-Fi with 3–4 consoles, Nearby, three- and four-player online rooms and the relay have had little or no real-hardware testing. Nearby is handheld only and marked experimental. Reports are very welcome.
@@ -41,7 +46,7 @@ Melee HD plays great, but a few things are still being worked on. If you hit som
 - **"Save data cannot be read right now"** means the memory card didn't hand over a file. Nothing has been changed. If you use an SD2Vita, check that the card is seated, then choose **Try again**.
 - **"An older copy will be used"** means a save or settings file is damaged or missing, and the copy from the save before it is there. Your latest change may be gone. Choose **Exit** if you want to copy your files off first.
 - **Saves aren't in Content Manager or PSN backups.** Copy `ux0:data/melee-hd/save/` yourself. If the save index is ever damaged, the game rebuilds it from your save files; if it can't, it tells you and stays read-only rather than wiping anything. Low free space and disc read errors (check your card, or copy the ISO again) also get their own screens.
-- **A first start after an update can take a few minutes.** Upgrading to 1.2 builds the Direct-`sceGxm` (`MLHG`) shader cache once, with a progress bar. A start that gets nowhere shows a "not getting anywhere" screen with **Keep waiting** and **Exit**.
+- **A first start after an update can take a few minutes.** Upgrading from 1.0 or 1.1 builds the Direct-`sceGxm` (`MLHG`) shader cache once, with a progress bar. A start that gets nowhere shows a "not getting anywhere" screen with **Keep waiting** and **Exit**.
 - **Safe Start notice after a crash or an L + R hold.** A Safe Start notice appears after a crash, a force-closed start or an L + R hold, and the next start is normal (see below).
 - **LiveArea art** is written to `ur0:appmeta/MLHD00001/` after your first visit to the title screen and shows after the LiveArea refreshes or the Vita reboots.
 

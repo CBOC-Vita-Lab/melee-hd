@@ -1,14 +1,14 @@
 {
   "schemaVersion": 2,
-  "releaseId": "melee-v1.2",
-  "version": "1.2",
+  "releaseId": "melee-v1.3",
+  "version": "1.3",
   "date": "2026-12-29",
   "titleId": "MLHD00001",
-  "appVer": "01.20",
+  "appVer": "01.30",
   "package": {
     "path": "Melee-HD-Vita.vpk",
-    "sha256": "e7899c0c862984f8a3c523d83c10db456233eeaeb839533fd5c6592acdb48a46",
-    "runtimeSha256": "ebf5df062c51b2ce2c2757e3386f0872f40e5ce7a8589c5c43b5cee49e06f14b"
+    "sha256": "cfe867c9713b68faa0253dc65c9487781d19046162db2ba2d80a99b4491d7ed8",
+    "runtimeSha256": "00b5d7873660a19f9b1d34a23771cf7f7dcbdbd04c1c09a288dc249a60a6bc50"
   },
   "shaderPack": {
     "path": "app0:shaderpack/melee-hd.gxp",
@@ -19,14 +19,14 @@
     "sha256": "301e7635102ad313abccceaa3b3e1ca1cdc2d0d8c8f44643bd38611a4d635096"
   },
   "source": {
-    "revision": "v1.2",
-    "commit": "v1.2",
+    "revision": "v1.3",
+    "commit": "v1.3",
     "manifest": "docs/SOURCE-MANIFEST.json"
   },
   "buildOptions": {
     "driver": "platforms/vita-hd/build-hd (Ninja + container link), HD_BACKEND=gxm, TC_PLAYER=1 (MELEE_VITA_RELEASE)",
-    "gameCompiler": "VitaSDK GCC 15.2.0, -O2/-O3 groups with fresh v1.2 on-Vita GCC PGO profile (1103 .gcda files)",
-    "rendererCompiler": "Clang 18.1.3 ThinLTO (vgx + direct-GXM + gx glue) with fresh v1.2 on-Vita Clang IR PGO profile (2936 functions) + hot_order.ld (1790/1790 matched, 0 inversions)",
+    "gameCompiler": "VitaSDK GCC 15.2.0, -O2/-O3 groups with the v1.2 on-Vita GCC PGO profile (1103 .gcda files)",
+    "rendererCompiler": "Clang 18.1.3 ThinLTO (vgx + direct-GXM + gx glue) with the v1.2 on-Vita Clang IR PGO profile (2936 functions) + hot_order.ld (1790/1790 matched, 0 inversions)",
     "graphicsBackend": "Custom Direct-sceGxm engine (platforms/vita-hd/gxm + gxm_extras; 0 vitaGL symbols)"
   },
   "toolchain": {
@@ -38,8 +38,8 @@
     "destination": "ux0:data/melee-hd/GALE01.iso or ux0:data/melee-hd/game"
   },
   "verification": {
-    "hostTests": "all host and Linux CI tests passed (run_tests.sh including launch_guard lr-bypass & hdset_pstv_restore_test, run_pair_tests.sh ASan+UBSan including hdsvc_acct_test & 7-case hdset_delay_test, Codex standalone check-cold & check-hdsettings reproducers, hdtex_names & 6-case uma0 fallback ASan+UBSan, test_gxm_pack.py 13/13, test_release*.py 16/16, melee-online-server 364/364)",
-    "physicalVita": "on a PS Vita on 29 December 2026: verified full native 960x544 2x MSAA Direct-sceGxm rendering across Battlefield, Final Destination, Pokemon Stadium, Kongo Jungle, and Fountain of Dreams (4P + Items Very High, 0.0 ms direct display, U8_R shadow passes, MP4 HSR/discard elimination) on both overclocked 4-core (493-498 MHz ARM / 222 MHz GPU: 59.7-60.0 fps) and genuine un-overclocked stock 444 MHz / 3-core hardware (442 MHz measured ARM / 222 MHz GPU, GXV_CORE3=0 GXV_KUBRIDGE=0, Auto FPS: BF 59.8-59.9, FD 59.7-60.0, PS 59.9-60.0, Kongo 59.6-60.1, FoD 58.0-60.0 fps, 0 step-downs to 30 fps), live mods/ junk-filter + stage classification + MELEE_MODS=0 bypass, fresh dual-compiler PGO capture, full 3,659-shader true-FP16 melee-hd.gxp precompilation (ABI 47140797, 3650/3650 text coverage), zero-cache cold boot from app0:shaderpack/melee-hd.gxp (0 runtime shader compiles, 0 crashes), and existing user saves verified byte-for-byte unchanged",
+    "hostTests": "platforms/vita-hd/tests/run_tests.sh, including the new test_display_thread.py (fails on the 1.2 source) and rumble_cmd_test, and tests/test_release*.py; the shipped 1.2 and 1.3 programs were also run in an ARM emulator with a 4 KiB display-thread stack: 1.2 overflows it at the 300th picture, 1.3 uses at most 1,496 bytes",
+    "physicalVita": "on a PS Vita (PSVshell 500 MHz profile, CapUnlocker) on 29 December 2026: the release build started 6 times (40 seconds each) with no crash. On this console the launch guard is switched off early at every start, so the crash was tested with copies of 1.2 and 1.3 in which only that switch-off was blanked out (2 bytes): 1.2 crashed on 3 of 3 starts, 1.3 passed the same point on 10 of 10. The rumble fix was checked by running the finished program with simulated DualShock 3 and 4 input, not with a real controller. Speed and online play were not measured again; apart from the changes listed in TECHNICAL.md the renderer and the game code are those of 1.2, and the network build id is the same",
     "desktopInstaller": false
   },
   "publicReleaseAccepted": true
