@@ -5,6 +5,7 @@
 #include <placeholder.h>
 
 #include "forward.h"
+#include "ftCo_0A01.h"
 #include "ftCo_AirCatch.h"
 #include "ftCo_Attack100.h"
 #include "ftCo_AttackAir.h"
@@ -28,6 +29,20 @@
 #include <melee/ft/kinds/ftPeach/ftpeachfloat.h>
 #include <melee/ft/types.h>
 #include <sysdolphin/baselib/jobj.h>
+#ifdef TARGET_PC
+#include <pc/hdset.h>
+
+static inline bool ft_aerial_tap_jump_allowed(Fighter* fp)
+{
+    return ftCo_IsCpuControlled(fp) || pc_hdset_get_tap_jump() != 0;
+}
+#else
+static inline bool ft_aerial_tap_jump_allowed(Fighter* fp)
+{
+    (void) fp;
+    return true;
+}
+#endif
 
 /* 0CC3C4 */ static void ftYs_JumpAerial_Anim_Cb(Fighter_GObj* gobj);
 /* 0CC654 */ static void ftNs_JumpAerial_Phys_Cb(Fighter_GObj* gobj);
@@ -46,7 +61,8 @@ void ft_800CB6EC(Fighter* fp, s32 arg1)
 bool ft_did_jump(Fighter* fp, bool arg1)
 {
     if (fp->x1968_jumpsUsed < fp->co_attrs.max_jumps &&
-        ((fp->input.lstick[0].y >= p_ftCommonData->tap_jump_threshold &&
+        ((ft_aerial_tap_jump_allowed(fp) &&
+          fp->input.lstick[0].y >= p_ftCommonData->tap_jump_threshold &&
           fp->active_timer.lstick.y < p_ftCommonData->tap_jump_window) ||
          fp->input.pressed_buttons & HSD_PAD_XY) &&
         !(arg1 && (fp->x68A < p_ftCommonData->x1C)))
@@ -65,6 +81,14 @@ bool ftCo_800CB870(Fighter_GObj* gobj)
         return false;
     }
     if (fp->can_multijump) {
+#ifdef TARGET_PC
+        if (!ft_aerial_tap_jump_allowed(fp) && fp->motion_id != 0x9B &&
+            fp->x1968_jumpsUsed != 1 &&
+            !(fp->input.held_buttons[0] & HSD_PAD_XY))
+        {
+            return false;
+        }
+#endif
         return ftCo_800D730C(gobj, false);
     }
     return ftCo_JumpAerial_CheckInput(gobj, false);
@@ -78,6 +102,14 @@ bool ftCo_800CB8E0(Fighter_GObj* gobj)
         return false;
     }
     if (fp->can_multijump) {
+#ifdef TARGET_PC
+        if (!ft_aerial_tap_jump_allowed(fp) && fp->motion_id != 0x9B &&
+            fp->x1968_jumpsUsed != 1 &&
+            !(fp->input.held_buttons[0] & HSD_PAD_XY))
+        {
+            return false;
+        }
+#endif
         return ftCo_800D730C(gobj, true);
     }
     return ftCo_JumpAerial_CheckInput(gobj, true);

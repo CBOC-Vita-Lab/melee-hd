@@ -170,4 +170,8 @@ bool Camera_IsPauseOrFree(void);
 extern CmSubject* cm_804D6468;
 extern CameraDebugMode cm_80453004;
 
+#ifdef TARGET_PC
+void Camera_ClearGObj(void);
+#endif
+
 #endif

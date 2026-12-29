@@ -844,6 +844,17 @@ extern bool hdsvc_update_required(void) __attribute__((weak));
 extern bool hdsvc_room_meta_get(int idx, char* state_out, size_t state_cap, char* ruleset_out, size_t ruleset_cap,
                                 char* host_code_out, size_t host_cap, int* rotation_out, bool* items_out, bool* full_out) __attribute__((weak));
 extern bool hdsvc_recent_meta_get(int idx, int64_t* last_ms_out, int* games_out, int* age_min_out, bool* is_friend_out) __attribute__((weak));
+extern int melee_disc_mod_class(void) __attribute__((weak));
+
+#define MELEE_MOD_STAGE_ 2
+
+static const char* const k_gameplay_mod_notice =
+    "Gameplay/stage mods active: remove them from mods/ for Ranked & Quick Join";
+
+static bool gameplayModsActive(void)
+{
+    return melee_disc_mod_class != NULL && melee_disc_mod_class() >= MELEE_MOD_STAGE_;
+}
 
 static bool onlineIsPstv(void)
 {
@@ -1473,6 +1484,11 @@ static void quickEnter(void) { oc_status_request(); }
 
 static void startSearch(int mode, bool ranked)
 {
+    if (gameplayModsActive()) {
+        sfxError();
+        notice(k_gameplay_mod_notice);
+        return;
+    }
     search_kind = mode;
     search_ranked_flow = ranked;
     search_phase = 0;
@@ -1499,10 +1515,20 @@ static void quickFrame(u32 in)
         snprintf(it[1].info, sizeof it[1].info, "%d SEARCHING", st->searching_ffa);
         snprintf(it[2].info, sizeof it[2].info, "%d ROOMS", st->rooms_open);
     }
+    if (gameplayModsActive()) {
+        for (i = 0; i < 3; i++) {
+            snprintf(it[i].info, sizeof it[i].info, "MODS ACTIVE");
+            it[i].info_col = (GXColor) C_YELLOW;
+        }
+    }
     if (wait_for == W_QUICKROOM) goto draw;
     if (in & MenuInput_Confirm) {
-        if (quick_sel == 2) { oc_room_quick(-1); startWait(W_QUICKROOM, "FINDING A ROOM"); }
-        else startSearch(quick_sel == 0 ? OC_Q_UNRANKED : OC_Q_FFA, false);
+        if (quick_sel == 2) {
+            if (gameplayModsActive()) { sfxError(); notice(k_gameplay_mod_notice); }
+            else { oc_room_quick(-1); startWait(W_QUICKROOM, "FINDING A ROOM"); }
+        } else {
+            startSearch(quick_sel == 0 ? OC_Q_UNRANKED : OC_Q_FFA, false);
+        }
     } else if (in & MenuInput_Back) back();
     menuNav(&quick_sel, 3, in);
 draw:
@@ -1548,7 +1574,12 @@ static void searchFrame(u32 in)
                 /* both sides launch from "matched" (the room is made with both in it); the hub hands over to the connection screen after this frame */
                 if (!gmOnline_HubLaunch(search_kind == OC_Q_FFA ? HUB_LAUNCH_FFA : HUB_LAUNCH_UNRANKED, NULL)) {
                     oc_queue_cancel();
-                    dlgMessage("THE MATCH COULDN'T START.", "TRY AGAIN IN A MOMENT.");
+                    if (gameplayModsActive()) {
+                        notice(k_gameplay_mod_notice);
+                        dlgMessage("GAMEPLAY / STAGE MODS ACTIVE.", "REMOVE THEM FROM MODS/ FOR RANKED & QUICK JOIN.");
+                    } else {
+                        dlgMessage("THE MATCH COULDN'T START.", "TRY AGAIN IN A MOMENT.");
+                    }
                     goHub();
                 } else {
                     oc_queue_cancel();
@@ -1569,12 +1600,18 @@ static void searchFrame(u32 in)
         if (l2[0]) ui_text(A_CENTER, 320, 234, 0.40f, C_WHITE, "%s", l2);
         ui_text(A_CENTER, 320, 286, 0.42f, C_GOLD, "PRESS %s TO RETRY", vitaBtnName("A"));
         chromeFooter(NULL, pr_retry, 2);
-        if (in & MenuInput_Confirm) { oc_queue_start(search_kind); sfxForward(); }
+        if (in & MenuInput_Confirm) {
+            if (gameplayModsActive()) { sfxError(); notice(k_gameplay_mod_notice); }
+            else { oc_queue_start(search_kind); sfxForward(); }
+        }
     } else if (q->state == OC_IDLE) {
         ui_text(A_CENTER, 320, 178, 0.62f, C_ORANGE, "SEARCH ENDED");
         ui_text(A_CENTER, 320, 232, 0.42f, C_WHITE, "SEARCH ENDED - PRESS %s TO SEARCH AGAIN", vitaBtnName("A"));
         chromeFooter(NULL, pr_again, 2);
-        if (in & MenuInput_Confirm) { oc_queue_start(search_kind); sfxForward(); }
+        if (in & MenuInput_Confirm) {
+            if (gameplayModsActive()) { sfxError(); notice(k_gameplay_mod_notice); }
+            else { oc_queue_start(search_kind); sfxForward(); }
+        }
     } else {
         const OcStatus* st = oc_status();
         ui_text(A_CENTER, 320, 124, 0.5f, C_ORANGE, "SEARCHING");
@@ -2671,9 +2708,12 @@ static void rankedFrame(u32 in)
     /* the big button */
     {
         bool cool = p->state == OC_READY && p->cooldown_sec > 0;
-        rowBar(SCR_L + 60, 350, 440, 48, !cool);
-        ui_text(A_CENTER, 320, 365, 0.72f, cool ? (GXColor) C_DIM : (GXColor) C_DARK, "%s", p->state == OC_ERROR ? "RETRY" : cool ? "COOLING DOWN" : "FIND A RANKED SET");
+        bool mod_blk = p->state != OC_ERROR && !cool && gameplayModsActive();
+        rowBar(SCR_L + 60, 350, 440, 48, !cool && !mod_blk);
+        ui_text(A_CENTER, 320, 365, 0.72f, (cool || mod_blk) ? (GXColor) C_DIM : (GXColor) C_DARK, "%s",
+                p->state == OC_ERROR ? "RETRY" : cool ? "COOLING DOWN" : mod_blk ? "MODS ACTIVE" : "FIND A RANKED SET");
         if (cool) ui_text(A_CENTER, 320, 404, 0.4f, C_RED, "TRY AGAIN IN %d:%02d", p->cooldown_sec / 60, p->cooldown_sec % 60);
+        else if (mod_blk) ui_text(A_CENTER, 320, 404, 0.36f, C_YELLOW, "REMOVE GAMEPLAY / STAGE MODS FROM MODS/ FOR RANKED");
     }
     chromeFooter(NULL, p->state == OC_ERROR ? pr_err : pr, 2);
 }
@@ -2805,7 +2845,13 @@ static void strikeFrame(u32 in)
             if (!gmOnline_HubLaunch(HUB_LAUNCH_RANKED, NULL)) {
                 ranked_launched_game = 0;
                 ranked_launched_match[0] = 0;
-                dlgMessage("THE SET COULDN'T START.", "TRY AGAIN IN A MOMENT.");
+                if (gameplayModsActive()) {
+                    goHub();
+                    notice(k_gameplay_mod_notice);
+                    dlgMessage("GAMEPLAY / STAGE MODS ACTIVE.", "REMOVE THEM FROM MODS/ FOR RANKED & QUICK JOIN.");
+                } else {
+                    dlgMessage("THE SET COULDN'T START.", "TRY AGAIN IN A MOMENT.");
+                }
             }
         }
         return;
@@ -3181,13 +3227,13 @@ static void settingsFrame(u32 in)
         "Check Wi-Fi, clock, the service and the relay.",
         "Remove your name, code, rank and friends from the service.",
     };
-    static const int delays[] = { 0, 1, 2, 3, 4, 6 };
+    static const int delays[] = { 0, 1, 2, 3, 4, 5, 6 };
     const OcAccount* ac = oc_account();
     Prompt pr[] = { { "A", "SELECT" }, { "<>", "CHANGE" }, { "B", "BACK" } };
     int i, dir = (in & MenuInput_Right) ? 1 : (in & MenuInput_Left) ? -1 : 0, di = 0, ri = 1;
     char v[7][24];
 
-    for (i = 0; i < 6; i++) if (delays[i] == ac->input_delay) di = i;
+    for (i = 0; i < 7; i++) if (delays[i] == ac->input_delay) di = i;
     for (i = 0; i < 6; i++) if (region_list[i] == ac->region) ri = i;
     if (set_sel >= 7) set_sel = 6;
     menuNav(&set_sel, 7, in);
@@ -3198,7 +3244,7 @@ static void settingsFrame(u32 in)
         sfxMove();
     }
     if (dir && set_sel == 2) { oc_set_relay_only(!ac->relay_only); sfxMove(); }
-    if (dir && set_sel == 3) { oc_set_input_delay(delays[(di + 6 + dir) % 6]); sfxMove(); }
+    if (dir && set_sel == 3) { oc_set_input_delay(delays[(di + 7 + dir) % 7]); sfxMove(); }
     if (dir && set_sel == 4) { oc_set_ping_hud(!ac->ping_hud); sfxMove(); }
     if (in & MenuInput_Confirm) {
         if (set_sel == 0) {

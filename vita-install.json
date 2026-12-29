@@ -2,7 +2,7 @@
   "name": "Super Smash Bros. Melee HD",
   "titleId": "MLHD00001",
   "vpk": "Melee-HD-Vita.vpk",
-  "vpkSha256": "59ac17b497fa0559107f0089346d832e3ac415cf4d0b95a58dfa70f2be6ae04b",
+  "vpkSha256": "e7899c0c862984f8a3c523d83c10db456233eeaeb839533fd5c6592acdb48a46",
   "copy": [],
   "needs": [
     {
@@ -26,6 +26,7 @@
     "ux0:data/melee-hd/control-settings.bin",
     "ux0:data/melee-hd/config.txt",
     "ux0:data/melee-hd/textures",
+    "ux0:data/melee-hd/mods",
     "ux0:data/melee-hd/overlay",
     "ux0:data/melee-hd/art"
   ]

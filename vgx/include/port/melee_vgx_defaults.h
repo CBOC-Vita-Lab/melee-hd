@@ -47,8 +47,8 @@ static inline void melee_vgx_defaults(void)
     static const char* const kVitaGl[] = { "GXV_UNI_SMALL", "GXV_UNI_SHADOW", "GXV_TEX_SWIZZLE" };
     static const char* const kShader[] = {
         "GXV_FS_ADEAD", "GXV_FS_NOCOLOR", "GXV_FS_REGS", "GXV_FS_TEXREUSE", "GXV_FS_MIXFOLD", "GXV_FS_PROJ", "GXV_VSOUT", "GXV_LTMERGE", "GXV_VS_LTSKIP",
-        "GXV_FS_ATEARLY", "GXV_FS_HALF", "GXV_FS_HALF_FOG", "GXV_FS_FINCLAMP", "GXV_MASKFULL",
-        "GXV_NODISCARD", "GXV_DISCARD_BLEND", "GXV_TEXVEC2", "GXV_PALROWS", "GXV_IND_VS", "GXV_FS_TRIM", "GXV_VS_TRIM",
+        "GXV_FS_ATEARLY", "GXV_FS_HALF", "GXV_FS_HALF_FOG", "GXV_FS_FINCLAMP", "GXV_MASKFULL", "GXV_MASKFULL_RGB8",
+        "GXV_NODISCARD", "GXV_DISCARD_BLEND", "GXV_PIX_ATPASS", "GXV_AT_TINY", "GXV_TEXVEC2", "GXV_PALROWS", "GXV_IND_VS", "GXV_FS_TRIM", "GXV_VS_TRIM",
     };
     static const char* const kPresent[] = {
         "GXV_EDGE_AA_HUDCUT", "GXV_SLOW24_VRAMFREE",   /* (GXV_LA88_MIPS=1 is gx_glue.cpp's; GXV_Q30_MSAA_STENCIL and GXV_CMPRA stay console A/Bs: CMPRA re-encodes the cut-out textures, 30 pixels up to 27 levels off in Stadium) */
@@ -87,6 +87,7 @@ static inline void melee_vgx_defaults(void)
         setenv("GXV_FS_HALF_MINOR", "1", 0);
         setenv("GXV_TEX16", "2", 0);
         setenv("GXV_VITA_USSE_CDRAM", "1", 0);
+        setenv("GXV_PIX_BLENDOFF", "2", 0);
     }
     if (mask & 8) {
         for (i = 0; i < sizeof kVitaGl / sizeof kVitaGl[0]; ++i) setenv(kVitaGl[i], "1", 0);

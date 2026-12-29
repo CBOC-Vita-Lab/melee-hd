@@ -28,6 +28,7 @@ SceCommonDialogStatus sceImeDialogGetStatus(void) __attribute__((weak));
 int sceImeDialogGetResult(SceImeDialogResult*) __attribute__((weak));
 int sceImeDialogAbort(void) __attribute__((weak));
 int sceImeDialogTerm(void) __attribute__((weak));
+void melee_vita_pad_rearm_sampling(void) __attribute__((weak));
 }
 
 namespace {
@@ -271,6 +272,7 @@ int hd_ime_swap_mode(void) {
         const bool entered = rrc >= 0 && r.button == SCE_IME_DIALOG_BUTTON_ENTER;
         if (entered) { g_buffer[g_maxChars] = 0; ToUtf8(g_buffer, g_result, sizeof g_result); }
         sceImeDialogTerm();
+        if (melee_vita_pad_rearm_sampling) melee_vita_pad_rearm_sampling();
         g_abort.store(false, std::memory_order_release);
         g_visible.store(false, std::memory_order_release);
         g_state.store(entered ? kAccepted : kCancelled, std::memory_order_release);
@@ -278,6 +280,7 @@ int hd_ime_swap_mode(void) {
     }
     // Status NONE or negative error: tear down if needed so dialog doesn't leak BUSY and input never locks permanently.
     if (st != SCE_COMMON_DIALOG_STATUS_NONE) sceImeDialogTerm();
+    if (melee_vita_pad_rearm_sampling) melee_vita_pad_rearm_sampling();
     g_abort.store(false, std::memory_order_release);
     g_visible.store(false, std::memory_order_release);   // gone without a result
     g_state.store(kFailed, std::memory_order_release);

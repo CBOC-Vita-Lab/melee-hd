@@ -54,6 +54,27 @@ static int run_case(const char* c)
     } else if (!strcmp(c, "lr")) {
         melee_options_load();
         CHECK(melee_launch_guard_begin(1) == MELEE_LAUNCH_SAFE, "L+R held: Safe Start");
+    } else if (!strcmp(c, "lr-bypass")) {
+        static const char k_cfg[] = "MELEE_MODS=1\nGXV_HDTEX=1\n";
+        char buf[64];
+        size_t nread = 0;
+        FILE* f;
+        put(MELEE_HD_ROOT "/config.txt", k_cfg);
+        melee_options_load();
+        CHECK(melee_launch_guard_begin(1) == MELEE_LAUNCH_SAFE, "L+R held with explicit config.txt: Safe Start");
+        CHECK(melee_cfg_int("MELEE_MODS", 1) == 0, "L+R bypasses explicit MELEE_MODS=1 in memory");
+        CHECK(melee_cfg_int("GXV_HDTEX", 1) == 0, "L+R bypasses explicit GXV_HDTEX=1 in memory");
+        CHECK(getenv("GXV_HDTEX") != NULL && !strcmp(getenv("GXV_HDTEX"), "0"), "L+R sets GXV_HDTEX=0 in env");
+        CHECK(getenv("MELEE_MODS") != NULL && !strcmp(getenv("MELEE_MODS"), "0"), "L+R sets MELEE_MODS=0 in env");
+        CHECK(melee_launch_guard_detail()[0] != '\0', "L+R detail line populated");
+        f = fopen(MELEE_HD_ROOT "/config.txt", "rb");
+        CHECK(f != NULL, "config.txt still exists on disk");
+        if (f != NULL) {
+            nread = fread(buf, 1, sizeof buf - 1, f);
+            buf[nread] = '\0';
+            fclose(f);
+        }
+        CHECK(nread == sizeof(k_cfg) - 1 && memcmp(buf, k_cfg, sizeof(k_cfg) - 1) == 0, "config.txt on disk is byte-for-byte unchanged");
     } else if (!strcmp(c, "off")) {
         put(MELEE_HD_ROOT "/launch_guard.txt", "2\n");
         put(MELEE_HD_ROOT "/config.txt", "MELEE_SAFE_START=0\n");
@@ -100,12 +121,12 @@ static int run_case(const char* c)
 
 int main(int argc, char** argv)
 {
-    static const char* const cases[] = { "table", "fresh", "after-crash", "gave-up", "lr", "off", "disarm", "hold", "disarm-off" };
+    static const char* const cases[] = { "table", "fresh", "after-crash", "gave-up", "lr", "lr-bypass", "off", "disarm", "hold", "disarm-off" };
     char cmd[512];
     int ok = 1;
     if (argc >= 2) return run_case(argv[1]);
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
-        snprintf(cmd, sizeof cmd, "rm -rf '%s' && mkdir -p '%s' && env -u GXV_KUBRIDGE '%s' %s", MELEE_HD_ROOT, MELEE_HD_ROOT, argv[0], cases[i]);
+        snprintf(cmd, sizeof cmd, "rm -rf '%s' && mkdir -p '%s' && env -u GXV_KUBRIDGE -u GXV_HDTEX -u MELEE_MODS '%s' %s", MELEE_HD_ROOT, MELEE_HD_ROOT, argv[0], cases[i]);
         if (system(cmd) != 0) { fprintf(stderr, "launch guard case %s failed\n", cases[i]); ok = 0; }
     }
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", MELEE_HD_ROOT);

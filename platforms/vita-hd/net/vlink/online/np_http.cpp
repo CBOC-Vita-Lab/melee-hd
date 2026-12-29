@@ -1,6 +1,7 @@
 // Request table of the signaling's HTTP client: routes https:// to np_https and http:// to the plain desktop client (np_http_plain.cpp).
 #include "np_http.h"
 #include "../np_log.h"
+#include "../vlink_rx_ring.h"
 
 #if defined(__has_include)
 #if __has_include("../np_https.h")
@@ -35,12 +36,61 @@ const int kSlots = 12;
 Slot g_slots[kSlots];
 int g_next = 1;
 unsigned g_fireDropped = 0;   // s1117b: fire-and-forget requests that could not start (each also logged)
-// The game thread is the only caller (a frame's worth of network work); no locks.
+// Shared between Core 0 (hdsvc.cpp) and the OnlineNet I/O worker thread (HttpSignal): guard g_slots cleanly.
+VLinkIo::Mutex g_httpMu;
 
-Slot* Find(int handle) {
+Slot* FindLocked(int handle) {
     for (int i = 0; i < kSlots; ++i)
         if (g_slots[i].handle == handle) return &g_slots[i];
     return 0;
+}
+
+int HttpStartLocked(const char* method, const std::string& url, const std::string& body, const std::vector<std::string>& headers, uint32_t timeoutMs,
+                    uint32_t ioTimeoutMs, std::string* err, bool fired) {
+    Slot* s = 0;
+    for (int i = 0; i < kSlots && !s; ++i)
+        if (!g_slots[i].handle) s = &g_slots[i];
+    if (!s) { *err = "Too many requests at once."; return 0; }
+    const bool tls = url.compare(0, 8, "https://") == 0;
+    if (tls) {
+#if defined(NP_HAVE_NPHTTPS)
+        std::vector<const char*> hv;
+        for (size_t i = 0; i < headers.size(); ++i) hv.push_back(headers[i].c_str());
+        hv.push_back(0);
+        NpHttpsRequest rq;
+        memset(&rq, 0, sizeof rq);
+        rq.url = url.c_str();
+        rq.method = method;
+        rq.body = body.empty() ? 0 : body.data();
+        rq.body_len = body.size();
+        rq.headers = &hv[0];
+        rq.total_timeout_ms = timeoutMs;
+        rq.io_timeout_ms = ioTimeoutMs;   // 0: np_https' 10 s; a held poll: its hold + a margin
+        rq.max_response = 32 * 1024;
+        rq.keep_alive = 1;
+        NpHttpsError e = NP_HTTPS_OK;
+        const uint32_t h = np_https_start(&rq, &e);
+        if (!h) { *err = np_https_error_text(e); return 0; }
+        s->tls = true;
+        s->tlsHandle = h;
+#else
+        *err = "Secure connections are not available in this build.";
+        return 0;
+#endif
+    } else {
+#if !defined(NP_TARGET_VITA) || !defined(MELEE_VITA_RELEASE)
+        s->plain = PlainStart(method, url, body, headers, timeoutMs, ioTimeoutMs, err);
+        if (!s->plain) return 0;
+        s->tls = false;
+#else
+        *err = "Only secure (https) addresses are allowed.";
+        return 0;
+#endif
+    }
+    s->fired = fired;
+    s->handle = g_next++;
+    if (g_next > 0x3fffffff) g_next = 1;
+    return s->handle;
 }
 
 int PollSlot(Slot* s, HttpResponse* out) {
@@ -92,60 +142,20 @@ int HttpStart(const char* method, const std::string& url, const std::string& bod
 
 int HttpStart(const char* method, const std::string& url, const std::string& body, const std::vector<std::string>& headers, uint32_t timeoutMs,
               uint32_t ioTimeoutMs, std::string* err) {
-    Slot* s = 0;
-    for (int i = 0; i < kSlots && !s; ++i)
-        if (!g_slots[i].handle) s = &g_slots[i];
-    if (!s) { *err = "Too many requests at once."; return 0; }
-    const bool tls = url.compare(0, 8, "https://") == 0;
-    if (tls) {
-#if defined(NP_HAVE_NPHTTPS)
-        std::vector<const char*> hv;
-        for (size_t i = 0; i < headers.size(); ++i) hv.push_back(headers[i].c_str());
-        hv.push_back(0);
-        NpHttpsRequest rq;
-        memset(&rq, 0, sizeof rq);
-        rq.url = url.c_str();
-        rq.method = method;
-        rq.body = body.empty() ? 0 : body.data();
-        rq.body_len = body.size();
-        rq.headers = &hv[0];
-        rq.total_timeout_ms = timeoutMs;
-        rq.io_timeout_ms = ioTimeoutMs;   // 0: np_https' 10 s; a held poll: its hold + a margin
-        rq.max_response = 32 * 1024;
-        rq.keep_alive = 1;
-        NpHttpsError e = NP_HTTPS_OK;
-        const uint32_t h = np_https_start(&rq, &e);
-        if (!h) { *err = np_https_error_text(e); return 0; }
-        s->tls = true;
-        s->tlsHandle = h;
-#else
-        *err = "Secure connections are not available in this build.";
-        return 0;
-#endif
-    } else {
-#if !defined(NP_TARGET_VITA) || !defined(MELEE_VITA_RELEASE)
-        s->plain = PlainStart(method, url, body, headers, timeoutMs, ioTimeoutMs, err);
-        if (!s->plain) return 0;
-        s->tls = false;
-#else
-        *err = "Only secure (https) addresses are allowed.";
-        return 0;
-#endif
-    }
-    s->fired = false;
-    s->handle = g_next++;
-    if (g_next > 0x3fffffff) g_next = 1;
-    return s->handle;
+    VLinkIo::LockGuard lk(g_httpMu);
+    return HttpStartLocked(method, url, body, headers, timeoutMs, ioTimeoutMs, err, false);
 }
 
 int HttpPoll(int handle, HttpResponse* out) {
-    Slot* s = Find(handle);
+    VLinkIo::LockGuard lk(g_httpMu);
+    Slot* s = FindLocked(handle);
     if (!s) return -1;
     return PollSlot(s, out);
 }
 
 void HttpCancel(int handle) {
-    Slot* s = Find(handle);
+    VLinkIo::LockGuard lk(g_httpMu);
+    Slot* s = FindLocked(handle);
     if (!s) return;
 #if defined(NP_HAVE_NPHTTPS)
     if (s->tls) np_https_release(s->tlsHandle);
@@ -162,7 +172,8 @@ void HttpTestSetOthersWaiting(bool (*fn)(void)) { g_othersWaitingTest = fn; }
 #endif
 
 bool HttpOthersWaiting(int handle) {
-    Slot* s = Find(handle);
+    VLinkIo::LockGuard lk(g_httpMu);
+    Slot* s = FindLocked(handle);
     if (!s) return false;
 #if !defined(NP_TARGET_VITA) || !defined(MELEE_VITA_RELEASE)
     if (g_othersWaitingTest) return g_othersWaitingTest();
@@ -173,20 +184,24 @@ bool HttpOthersWaiting(int handle) {
     return false;
 }
 
-unsigned HttpFireDropped() { return g_fireDropped; }
+unsigned HttpFireDropped() {
+    VLinkIo::LockGuard lk(g_httpMu);
+    return g_fireDropped;
+}
 
 void HttpFire(const char* method, const std::string& url, const std::string& body, const std::vector<std::string>& headers, uint32_t timeoutMs) {
     std::string err;
-    const int h = HttpStart(method, url, body, headers, timeoutMs, &err);
+    VLinkIo::LockGuard lk(g_httpMu);
+    const int h = HttpStartLocked(method, url, body, headers, timeoutMs, 0, &err, true);
     if (!h) {   // s1117b (Strikers 1117b): a fire-and-forget request (room leave, relay usage) that cannot start is dropped, but never silently
         ++g_fireDropped;
         NpLogf("np-net", "fire-and-forget %s dropped (not started: %s)\n", method ? method : "?", err.c_str());
         return;
     }
-    Find(h)->fired = true;
 }
 
 void HttpPump() {
+    VLinkIo::LockGuard lk(g_httpMu);
     for (int i = 0; i < kSlots; ++i) {
         Slot& s = g_slots[i];
         if (s.handle && s.fired) {

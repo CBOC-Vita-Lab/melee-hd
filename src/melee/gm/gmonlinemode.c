@@ -97,6 +97,7 @@ extern void hdsvc_start_consume(void) __attribute__((weak));
 extern void hdsvc_game_begin(void) __attribute__((weak));
 extern void hdsvc_set_match_active(bool on) __attribute__((weak));
 extern void hdnet_hub_end_game(void) __attribute__((weak));
+extern u32 melee_disc_gameplay_mod_hash(void) __attribute__((weak));
 #define HDNET_LINK_WIFI_ 1
 #define HDNET_LINK_ADHOC_ 2
 #define HDNET_HUB_FAILED_ 3
@@ -603,6 +604,37 @@ void onExitSss(GameModeState* state)
 void onEnterVs(GameModeState* state)
 {
 #ifdef TARGET_PC
+    /* Exclude any human slot that dropped during Stage Select (3-4P rooms) so they are
+     * never spawned idle into the match. Only prune when the surviving roster remains
+     * legal (>= 2 active fighters, and >= 2 distinct teams in Team Battle). */
+    if (hdnet_game_slot_present != NULL && !rankedMode()) {
+        int active_fighters = 0;
+        u8 team_mask = 0;
+        int distinct_teams = 0;
+        for (int i = 0; i < 4; ++i) {
+            u8 kind = online_vs.start.players[i].slot_type;
+            if (kind == Gm_PKind_Human && !hdnet_game_slot_present(i)) {
+                kind = Gm_PKind_NA;
+            }
+            if (kind != Gm_PKind_NA) {
+                active_fighters++;
+                u8 t = online_vs.start.players[i].team;
+                if (t < 8 && (team_mask & (1u << t)) == 0) {
+                    team_mask |= (u8) (1u << t);
+                    distinct_teams++;
+                }
+            }
+        }
+        if (active_fighters >= 2 &&
+            (!online_vs.start.rules.is_teams || distinct_teams >= 2)) {
+            for (int i = 0; i < 4; ++i) {
+                if (online_vs.start.players[i].slot_type == Gm_PKind_Human &&
+                    !hdnet_game_slot_present(i)) {
+                    online_vs.start.players[i].slot_type = Gm_PKind_NA;
+                }
+            }
+        }
+    }
     pc_log_line("online: enter VS at frame %d", pc_net_frame());
 #endif
 #ifdef TARGET_PC
@@ -1052,6 +1084,13 @@ bool gmOnline_HubLaunch(int what, const char* arg)
     case HUB_LAUNCH_ROOM:
     case HUB_LAUNCH_CALL: {
         int rc;
+        if ((what == HUB_LAUNCH_RANKED || what == HUB_LAUNCH_UNRANKED || what == HUB_LAUNCH_FFA) &&
+            melee_disc_gameplay_mod_hash != NULL && melee_disc_gameplay_mod_hash() != 0u)
+        {
+            pc_log_line("online: launch %d blocked (gameplay/stage mods active: remove them from mods/ for Ranked & Quick Join; hash=0x%08x)",
+                        what, (unsigned) melee_disc_gameplay_mod_hash());
+            return false;
+        }
         if (!hdnet_hub_launch) return false;
         if (what == HUB_LAUNCH_CALL) return hdnet_hub_launch(what, arg) == 0;
         rc = hdnet_hub_launch(what, arg);
@@ -1149,7 +1188,7 @@ void gm_Scene_OnlineLobby_OnExit(UNUSED void* unused)
 #ifdef TARGET_PC
 static const char* const peer_word[] = { "", "Peer left",
                                          "Connection timed out", "Desync",
-                                         "Incompatible version",
+                                         "Version or mod mismatch",
                                          "Could not resume" };
 
 static void lobbyCopyName(char* dst, const char* src)

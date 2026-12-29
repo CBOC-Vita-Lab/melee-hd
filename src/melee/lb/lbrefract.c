@@ -33,6 +33,8 @@
 #include "pc/widescreen.h"
 #include <melee/ft/inlines.h>
 #include <melee/ft/types.h>
+#include <melee/gr/forward.h>
+#include <melee/gr/ground.h>
 #include <sysdolphin/baselib/gobj.h>
 #include <sysdolphin/baselib/hsdguard.h>
 #endif
@@ -361,21 +363,30 @@ HSD_TObjDesc tobjdesc1 = {
     0,
 };
 
-/* Melee HD: the refraction source is the whole 640x480 EFB copied 1:1 (the GameCube copies it with a 2:1 box filter into 320x240).  The lookup coordinates are
- * normalised, so the effect samples the same picture, now at twice the resolution.  MELEE_REFRACT_FULL=0 (config.txt) restores the GameCube's size
- * (read once, when the match's refraction buffer is made; the copy follows the same value). */
-static int s_refractFull = -1;
-static int lbRefract_Full(void)
+/* Melee HD: default (mode 2) uses a fixed 320x240 refraction copy target (480x272 on Vita: 4x fewer pixels and 4x less
+ * CDRAM than 640x480 / 960x544, zero FBO reallocation) fed by a tight 320x240 1:1 EFB sub-rectangle centered on the
+ * cloaked fighter(s)' projected bounding box (preserving full native HD sharpness on the fighter) with automatic
+ * fallback to a full-screen 640x480 2:1 (mip=1) copy into the same 320x240 target when multiple cloaked fighters
+ * span wider than a single window or clip the near plane.
+ * MELEE_REFRACT_FULL=0 forces legacy GameCube 320x240 full-screen mip=1; MELEE_REFRACT_FULL=1 forces legacy 640x480. */
+static int s_refractMode = -1;
+static GXBool s_copy_mip = 1;
+static int lbRefract_Mode(void)
 {
-    if (s_refractFull < 0) {
+    if (s_refractMode < 0) {
         const char* e = getenv("MELEE_REFRACT_FULL");
-        s_refractFull = (e != NULL && e[0] == '0') ? 0 : 1;
+        if (e != NULL && e[0] == '1') {
+            s_refractMode = 1;
+        } else if (e != NULL && e[0] == '0') {
+            s_refractMode = 0;
+        } else {
+            s_refractMode = 2;
+        }
     }
-    return s_refractFull;
+    return s_refractMode;
 }
-#define MELEE_HD_REFRACT_W (lbRefract_Full() ? 640 : 320)
-#define MELEE_HD_REFRACT_H (lbRefract_Full() ? 480 : 240)
-#define MELEE_HD_REFRACT_MIP (lbRefract_Full() ? 0 : 1)
+#define MELEE_HD_REFRACT_W (lbRefract_Mode() == 1 ? 640 : 320)
+#define MELEE_HD_REFRACT_H (lbRefract_Mode() == 1 ? 480 : 240)
 
 void lbRefract_800222A4(void)
 {
@@ -427,8 +438,8 @@ void lbRefract_800222A4(void)
     }
 }
 
-/// @brief Copy framebuffer to refraction source texture.
-void lbRefract_8002247C(HSD_CObj* cobj)
+static void lbRefract_BuildLightMtx(HSD_CObj* cobj, Mtx out, f32 scaleS,
+                                    f32 scaleT, f32 transS, f32 transT)
 {
 #ifdef TARGET_PC
     /* The frame this matrix will sample was submitted with its horizontal
@@ -440,22 +451,16 @@ void lbRefract_8002247C(HSD_CObj* cobj)
     f32 left, right;
 #endif
 
-    if (lbl_804336D0.refractionUserCount == 0) {
-        return;
-    }
-
     switch (HSD_CObjGetProjectionType(cobj)) {
     case PROJ_PERSPECTIVE:
 #ifdef TARGET_PC
-        MTXLightPerspective(lbl_804336D0.texture_mtx,
-                            cobj->projection_param.perspective.fov,
+        MTXLightPerspective(out, cobj->projection_param.perspective.fov,
                             cobj->projection_param.perspective.aspect * s,
-                            0.5F, -0.5F, 0.5F, 0.5F);
+                            scaleS, scaleT, transS, transT);
 #else
-        MTXLightPerspective(lbl_804336D0.texture_mtx,
-                            cobj->projection_param.perspective.fov,
-                            cobj->projection_param.perspective.aspect, 0.5F,
-                            -0.5F, 0.5F, 0.5F);
+        MTXLightPerspective(out, cobj->projection_param.perspective.fov,
+                            cobj->projection_param.perspective.aspect, scaleS,
+                            scaleT, transS, transT);
 #endif
         break;
     case PROJ_FRUSTUM:
@@ -463,17 +468,15 @@ void lbRefract_8002247C(HSD_CObj* cobj)
         left = cobj->projection_param.frustum.left;
         right = cobj->projection_param.frustum.right;
         pc_widescreen_widen(s, 0.5f * (left + right), &left, &right);
-        MTXLightFrustum(lbl_804336D0.texture_mtx,
-                        cobj->projection_param.frustum.top,
+        MTXLightFrustum(out, cobj->projection_param.frustum.top,
                         cobj->projection_param.frustum.bottom, left, right,
-                        cobj->near, 0.5F, -0.5F, 0.5F, 0.5F);
+                        cobj->near, scaleS, scaleT, transS, transT);
 #else
-        MTXLightFrustum(lbl_804336D0.texture_mtx,
-                        cobj->projection_param.frustum.top,
+        MTXLightFrustum(out, cobj->projection_param.frustum.top,
                         cobj->projection_param.frustum.bottom,
                         cobj->projection_param.frustum.left,
-                        cobj->projection_param.frustum.right, cobj->near, 0.5F,
-                        -0.5F, 0.5F, 0.5F);
+                        cobj->projection_param.frustum.right, cobj->near,
+                        scaleS, scaleT, transS, transT);
 #endif
         break;
     case PROJ_ORTHO:
@@ -482,19 +485,29 @@ void lbRefract_8002247C(HSD_CObj* cobj)
         left = cobj->projection_param.ortho.left;
         right = cobj->projection_param.ortho.right;
         pc_widescreen_widen(s, 0.5f * (left + right), &left, &right);
-        MTXLightOrtho(lbl_804336D0.texture_mtx,
-                      cobj->projection_param.ortho.top,
-                      cobj->projection_param.ortho.bottom, left, right, 0.5F,
-                      -0.5F, 0.5F, 0.5F);
+        MTXLightOrtho(out, cobj->projection_param.ortho.top,
+                      cobj->projection_param.ortho.bottom, left, right, scaleS,
+                      scaleT, transS, transT);
 #else
-        MTXLightOrtho(
-            lbl_804336D0.texture_mtx, cobj->projection_param.ortho.top,
-            cobj->projection_param.ortho.bottom,
-            cobj->projection_param.ortho.left,
-            cobj->projection_param.ortho.right, 0.5F, -0.5F, 0.5F, 0.5F);
+        MTXLightOrtho(out, cobj->projection_param.ortho.top,
+                      cobj->projection_param.ortho.bottom,
+                      cobj->projection_param.ortho.left,
+                      cobj->projection_param.ortho.right, scaleS, scaleT,
+                      transS, transT);
 #endif
         break;
     }
+}
+
+/// @brief Copy framebuffer to refraction source texture.
+void lbRefract_8002247C(HSD_CObj* cobj)
+{
+    if (lbl_804336D0.refractionUserCount == 0) {
+        return;
+    }
+
+    lbRefract_BuildLightMtx(cobj, lbl_804336D0.texture_mtx, 0.5F, -0.5F, 0.5F,
+                            0.5F);
 }
 
 /* Zero-EFB-split refraction ghost (MELEE_REFRACT_GHOST):
@@ -547,11 +560,161 @@ static bool lbRefract_CopyWanted(void)
 #endif
 }
 
+#ifdef TARGET_PC
+/* Project all cloaked fighters' world-space bounding boxes into 640x480 EFB
+ * coordinates. If the union (+ 48 px refraction margin) fits within a 320x240
+ * window, copy that 1:1 sub-rectangle into the fixed 320x240 target (mip=0)
+ * for native HD sharpness at 1/4 the fill/VRAM cost; otherwise (or on Fountain
+ * of Dreams, where mirrored floor reflections sample below the fighter) copy
+ * the full 640x480 EFB with mip=1 into the same 320x240 target. Rendering-only. */
+static void lbRefract_ComputeCopyRect(HSD_CObj* cobj, u16* out_x, u16* out_y,
+                                      u16* out_w, u16* out_h, GXBool* out_mip)
+{
+    int mode = lbRefract_Mode();
+    *out_x = 0;
+    *out_y = 0;
+    *out_w = 0x280;
+    *out_h = 0x1E0;
+    *out_mip = (mode == 1) ? 0 : 1;
+
+    if (mode != 2 || cobj == NULL || stage_info.grkind == Gr_Kind_Izumi) {
+        return;
+    }
+
+    {
+        Mtx full_mtx;
+        MtxPtr view = HSD_CObjGetViewingMtxPtrDirect(cobj);
+        u32 proj_type = HSD_CObjGetProjectionType(cobj);
+        f32 min_x = 640.0F, max_x = 0.0F;
+        f32 min_y = 480.0F, max_y = 0.0F;
+        int found = 0;
+        HSD_GObj* gobj;
+
+        lbRefract_BuildLightMtx(cobj, full_mtx, 0.5F, -0.5F, 0.5F, 0.5F);
+
+        for (gobj = HSD_GObjPLinkHead[HSD_GOBJ_PLINK_FIGHTER]; gobj != NULL;
+             gobj = gobj->next)
+        {
+            Fighter* fp = GET_FIGHTER(gobj);
+            f32 sc, wx[2], wy[2], wz[2];
+            int ix, iy, iz;
+            if (!fp->x2226_b5 || fp->invisible || fp->x221E_b5) {
+                continue;
+            }
+            found = 1;
+            sc = fmaxf(1.0F, fmaxf(fp->x34_scale.x, fp->x34_scale.y));
+            wx[0] = fp->cur_pos.x - 28.0F * sc;
+            wx[1] = fp->cur_pos.x + 28.0F * sc;
+            wy[0] = fp->cur_pos.y - 24.0F * sc;
+            wy[1] = fp->cur_pos.y + 38.0F * sc;
+            wz[0] = fp->cur_pos.z - 18.0F * sc;
+            wz[1] = fp->cur_pos.z + 18.0F * sc;
+
+            for (ix = 0; ix < 2; ix++) {
+                for (iy = 0; iy < 2; iy++) {
+                    for (iz = 0; iz < 2; iz++) {
+                        Vec3 wp = { wx[ix], wy[iy], wz[iz] };
+                        Vec3 vp;
+                        f32 s, t, q, px, py;
+                        PSMTXMultVec(view, &wp, &vp);
+                        if (proj_type != PROJ_ORTHO && -vp.z <= cobj->near) {
+                            return;
+                        }
+                        s = full_mtx[0][0] * vp.x + full_mtx[0][1] * vp.y +
+                            full_mtx[0][2] * vp.z + full_mtx[0][3];
+                        t = full_mtx[1][0] * vp.x + full_mtx[1][1] * vp.y +
+                            full_mtx[1][2] * vp.z + full_mtx[1][3];
+                        q = full_mtx[2][0] * vp.x + full_mtx[2][1] * vp.y +
+                            full_mtx[2][2] * vp.z + full_mtx[2][3];
+                        if (q <= 1e-4F) {
+                            return;
+                        }
+                        px = (s / q) * 640.0F;
+                        py = (t / q) * 480.0F;
+                        if (px < min_x) min_x = px;
+                        if (px > max_x) max_x = px;
+                        if (py < min_y) min_y = py;
+                        if (py > max_y) max_y = py;
+                    }
+                }
+            }
+        }
+
+        if (!found) {
+            return;
+        }
+
+        min_x -= 48.0F;
+        max_x += 48.0F;
+        min_y -= 48.0F;
+        max_y += 48.0F;
+        if (min_x < 0.0F) min_x = 0.0F;
+        if (max_x > 640.0F) max_x = 640.0F;
+        if (min_y < 0.0F) min_y = 0.0F;
+        if (max_y > 480.0F) max_y = 480.0F;
+
+        if ((max_x - min_x) <= 316.0F && (max_y - min_y) <= 236.0F) {
+            int sx = (int) floorf(0.5F * (min_x + max_x) - 160.0F);
+            int sy = (int) floorf(0.5F * (min_y + max_y) - 120.0F);
+            if (sx < 0) sx = 0;
+            if (sx > 320) sx = 320;
+            sx &= ~1;
+            if ((f32) sx > min_x) {
+                sx = ((int) floorf(min_x)) & ~1;
+                if (sx < 0) sx = 0;
+            }
+            if ((f32) (sx + 320) < max_x) {
+                sx = ((int) ceilf(max_x) - 320 + 1) & ~1;
+                if (sx > 320) sx = 320;
+            }
+
+            if (sy < 0) sy = 0;
+            if (sy > 240) sy = 240;
+            sy &= ~1;
+            if ((f32) sy > min_y) {
+                sy = ((int) floorf(min_y)) & ~1;
+                if (sy < 0) sy = 0;
+            }
+            if ((f32) (sy + 240) < max_y) {
+                sy = ((int) ceilf(max_y) - 240 + 1) & ~1;
+                if (sy > 240) sy = 240;
+            }
+
+            *out_x = (u16) sx;
+            *out_y = (u16) sy;
+            *out_w = 320;
+            *out_h = 240;
+            *out_mip = 0;
+        }
+    }
+}
+#endif
+
 void lbRefract_80022560(void)
 {
     if (lbl_804336D0.refractionUserCount != 0 && lbRefract_CopyWanted() && !lbRefract_GhostEnabled()) {
+#ifdef TARGET_PC
+        u16 sx, sy, sw, sh;
+        GXBool mip;
+        HSD_CObj* cobj = HSD_CObjGetCurrent();
+        lbRefract_ComputeCopyRect(cobj, &sx, &sy, &sw, &sh, &mip);
+        s_copy_mip = mip;
+        if (cobj != NULL) {
+            f32 u0 = (f32) sx / 640.0F;
+            f32 du = (f32) sw / 640.0F;
+            f32 v0 = (f32) sy / 480.0F;
+            f32 dv = (f32) sh / 480.0F;
+            lbRefract_BuildLightMtx(cobj, lbl_804336D0.texture_mtx, 0.5F / du,
+                                    -0.5F / dv, (0.5F - u0) / du,
+                                    (0.5F - v0) / dv);
+        }
+        GXSetTexCopySrc(sx, sy, sw, sh);
+        GXSetTexCopyDst(MELEE_HD_REFRACT_W, MELEE_HD_REFRACT_H, 4, mip);
+#else
+        s_copy_mip = (lbRefract_Mode() == 1) ? 0 : 1;
         GXSetTexCopySrc(0, 0, 0x280, 0x1E0);
-        GXSetTexCopyDst(MELEE_HD_REFRACT_W, MELEE_HD_REFRACT_H, 4, MELEE_HD_REFRACT_MIP);
+        GXSetTexCopyDst(MELEE_HD_REFRACT_W, MELEE_HD_REFRACT_H, 4, s_copy_mip);
+#endif
         HSD_TObjCacheInvalidate();
         GXCopyTex(lbl_804336D0.image_ptr, 0);
         GXPixModeSync();
@@ -816,7 +979,7 @@ void lbRefract_80022998(HSD_MObj* mobj, u32 rendermode, s32 arg2)
     GXSetNumIndStages(1);
     GXSetIndTexOrder(GX_INDTEXSTAGE0, GX_TEXCOORD0, GX_TEXMAP0);
     GXSetIndTexCoordScale(GX_INDTEXSTAGE0, GX_ITS_1, GX_ITS_1);
-    GXSetIndTexMtx(GX_ITM_0, texture_offset, lbRefract_Full() ? 2 : 1);
+    GXSetIndTexMtx(GX_ITM_0, texture_offset, s_copy_mip == 0 ? 2 : 1);
 
     GXSetTevIndirect(GX_TEVSTAGE0, GX_INDTEXSTAGE0, write_z, GX_ITB_ST,
                      GX_ITM_0, GX_ITW_OFF, GX_ITW_OFF, (GXBool) 0, (GXBool) 0,

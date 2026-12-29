@@ -717,6 +717,7 @@ extern "C" int np_vita_radio_dialog_prepare(bool surface_ready) {
 }
 extern "C" void np_vita_ime_dialog_render(void) __attribute__((weak));   // platform/sdk/dwc/np_online_ime_vita.cpp (the name keyboard)
 extern "C" bool np_vita_ime_dialog_active(void) __attribute__((weak));
+extern "C" void melee_vita_pad_rearm_sampling(void) __attribute__((weak));
 extern "C" bool np_vita_radio_dialogs_ready() { return dialog_ready.load(std::memory_order_acquire); }
 extern "C" void np_vita_radio_dialog_render() {
     if (np_vita_ime_dialog_render) np_vita_ime_dialog_render();
@@ -761,6 +762,7 @@ extern "C" void np_vita_radio_dialog_render() {
         reply.rc = sceNetCheckDialogTerm();
         if (reply.rc >= 0 || static_cast<uint32_t>(reply.rc) == static_cast<uint32_t>(SCE_COMMON_DIALOG_ERROR_NOT_IN_USE))
             dialog_visible.store(false, std::memory_order_release);
+        if (melee_vita_pad_rearm_sampling) melee_vita_pad_rearm_sampling();
         break;
     }
     mail.state.store(MailState::Completed, std::memory_order_release);

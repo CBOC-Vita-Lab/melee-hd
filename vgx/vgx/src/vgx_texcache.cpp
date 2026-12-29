@@ -97,7 +97,7 @@ int La88MipsMode() {
 
 
 // ---- pix23 (GXV_PIX_ZERO / GXV_PIX_ATPASS): the channel ranges of uploaded textures (TexChannelRange, vgx_state.h)
-#if !defined(VGX_SLIM_MELEE) || !VGX_SLIM_MELEE
+#if VGX_PIX_PROOF
 bool PixTexRangesOn() {
     // (heavyopt25: also for GXV_PIX_CENSUS and GXV_PIX_BLENDOFF. Without ranges every textured draw's alpha is 0..1, so the c57 census runs, which set neither
     // ZERO nor ATPASS, showed "provably always pass 0" and "alpha exactly 1: 0" for every stage: no proof was possible, not "none exists".)
@@ -627,7 +627,7 @@ uint32_t NewGuestTexId() {
 // Everything the front end keeps by guest-texture id, reset for a texture that is freed (and the id given back). The other tables keyed by
 // id (the pass analyses' copy memories, g_constTex, the atlases) concern copy textures and atlas pages, whose ids are never reused.
 void ForgetGuestTexId(uint32_t id) {
-#if !defined(VGX_SLIM_MELEE) || !VGX_SLIM_MELEE
+#if VGX_PIX_PROOF
     if (id < g_texRange.size()) g_texRange[id] = TexRange{{0, 0, 0, 0}, {255, 255, 255, 255}, false};
 #endif
     SetCharaTexture(id, false);
@@ -1311,7 +1311,7 @@ static bool ResolveTextureObj(const TexObj& o, uint32_t avail,
         const backend::Caps& caps = backend::GetCaps();
         TexUpload up;
         up.texId = e.texId;
-#if !defined(VGX_SLIM_MELEE) || !VGX_SLIM_MELEE
+#if VGX_PIX_PROOF
         // (pix23: the sampled channels' ranges, TexChannelRange; set below for the formats whose bytes are known here)
         const bool wantRange = PixTexRangesOn();
         uint8_t rLo[4] = {0, 0, 0, 0}, rHi[4] = {255, 255, 255, 255};
@@ -1433,14 +1433,14 @@ static bool ResolveTextureObj(const TexObj& o, uint32_t avail,
                 up.format = TF_I8;
                 up.levels.emplace_back(static_cast<size_t>(o.width) * o.height);
                 decodedI8 = DecodeTextureI8(data, o.width, o.height, fmt, up.levels.back().data());
-#if !defined(VGX_SLIM_MELEE) || !VGX_SLIM_MELEE
+#if VGX_PIX_PROOF
                 if (wantRange) { RangeI8(up.levels.back(), rLo, rHi); rKnown = true; }
 #endif
             } else {
                 up.format = TF_LA88;
                 up.levels.emplace_back(static_cast<size_t>(o.width) * o.height * 2);
                 DecodeTextureLA88(data, o.width, o.height, fmt, up.levels.back().data());
-#if !defined(VGX_SLIM_MELEE) || !VGX_SLIM_MELEE
+#if VGX_PIX_PROOF
                 if (wantRange) { RangeLa88(up.levels.back(), rLo, rHi); rKnown = true; }
 #endif
             }
@@ -1517,7 +1517,7 @@ static bool ResolveTextureObj(const TexObj& o, uint32_t avail,
             // decided from the texels, whatever the GX format). 1 = textures without mipmaps; 2 = mipmapped too (565 and 4444 only when vitaGL
             // makes the levels; its generated levels then round to the same bits). The GPU expands 5 bits to c / 31, not to the 8-bit replica
             // over 255: under half a step of 255, so an output can differ by one level at most. Not for the authored I4 chain (its own upload).
-#if !defined(VGX_SLIM_MELEE) || !VGX_SLIM_MELEE
+#if VGX_PIX_PROOF
             if (wantRange) { RangeRgba8(up.levels, rLo, rHi); rKnown = true; }
 #endif
             if (up.format == TF_RGBA8 && !up.levels.empty() && up.levels[0].size() == static_cast<size_t>(o.width) * o.height * 4) {
@@ -1560,7 +1560,7 @@ static bool ResolveTextureObj(const TexObj& o, uint32_t avail,
                 if (f16) {
                     for (std::vector<uint8_t>& lv : up.levels) PackRgba16(lv, f16);
                     up.format = f16;
-#if !defined(VGX_SLIM_MELEE) || !VGX_SLIM_MELEE
+#if VGX_PIX_PROOF
                     // (pix23: the GPU expands 5- and 6-bit fields to within half a level of the bytes: one level either way, 0 and 255 stay)
                     for (int c = 0; c < 4; ++c) {
                         if (rLo[c] != 0 && rLo[c] != 255) --rLo[c];
@@ -1570,7 +1570,7 @@ static bool ResolveTextureObj(const TexObj& o, uint32_t avail,
                 }
             }
         }
-#if !defined(VGX_SLIM_MELEE) || !VGX_SLIM_MELEE
+#if VGX_PIX_PROOF
         if (wantRange && !hd && !dxt5 && dxt && up.format == TF_DXT1) { RangeDxt1(up.levels, rLo, rHi); rKnown = true; }
         if (wantRange) TexRangeSet(e.texId, rKnown && !hd, rLo, rHi);
 #endif
@@ -2472,7 +2472,7 @@ texcomp::Verdict TexCompApply(texcomp::Result& r, void*) {
     if (use & texcomp::kUse2D) return texcomp::kDrop2D;
     if (use & texcomp::kUseInd) return texcomp::kDropInd;
     if (!(use & texcomp::kUse3D)) return texcomp::kKeep;
-#if !defined(VGX_SLIM_MELEE) || !VGX_SLIM_MELEE
+#if VGX_PIX_PROOF
     if (PixTexRangesOn()) {
         uint8_t lo[4], hi[4];
         if (TexChannelRange(e.texId, lo, hi))
@@ -3010,7 +3010,7 @@ void CopyTexturesAge() {
         DropCopiesIf([now, maxIdle](const void* key, const CopyEntry& c) { return now > c.lastUsed && now - c.lastUsed >= maxIdle && CopyKeyIsGuest(key); });
 }
 
-#ifdef __VGX_VITA__
+#if defined(__VGX_VITA__) && !defined(MELEE_HD_BACKEND_GXM)
 // P10 (launch, Dec 18): whether retail libSceGxm refuses vitaGL's changed colour surfaces (GXV_COLOR_LOADSKIP's cheap load, GXV_VGL_LOADFROM). vitaGL
 // (VP26_SURFACE_RETRY) begins a refused scene again as it is and latches the feature off for the run, and it is built without LOG_ERRORS: its own
 // line never reaches the log. Every 64 pictures the counter is read; the first refusal and the state at the 10th check are logged (weak: absent = no line).

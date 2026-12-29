@@ -28,9 +28,10 @@ extern "C" void port_rate_picture(uint32_t frontUs, int frontKnown, uint32_t ren
 // fragment notification and `value` one higher, so the GPU writes `value` to `*address` when that scene's last pixel is
 // done. Weak: a vitaGL without it leaves the address null and there is no GPU clock.
 extern "C" {
-extern SceGxmNotification query_fence __attribute__((weak));
 void port_log(const char* fmt, ...) __attribute__((weak, format(printf, 1, 2)));
 void port_log_summary(const char* fmt, ...) __attribute__((weak, format(printf, 1, 2))); // (platform/src/os/os_alarm.cpp: the basic log)
+#ifndef MELEE_HD_BACKEND_GXM
+extern SceGxmNotification query_fence __attribute__((weak));
 // GPU timers of a vitaGL built with GPU_TIMERS (tools/vitagl/gpu_timers.py; the build's include/vitaGL.h does not declare
 // them, it is the deps' copy). Weak: they are there exactly when the library has them (its gxm.o then needs rt_gpu.o).
 struct VgxRtGpuFrame {
@@ -43,8 +44,11 @@ uint32_t vglRtRingDrops(void) __attribute__((weak));
 uint32_t vglRtLastGpuFrame(VgxRtGpuFrame* out) __attribute__((weak));
 uint32_t vglRtGpuFrameSize(void) __attribute__((weak)); // (a library that has it says how big its struct is: tools/vitagl/gpu_timers.py; vp30 and older do not)
 void vglRtGpuCounters(uint32_t* timed, uint32_t* untimed, uint32_t* late, uint32_t* pending) __attribute__((weak));
+#endif
 }
+#ifndef MELEE_HD_BACKEND_GXM
 constexpr uint32_t kVglRtGpuTimers = 0x8; // VGL_RT_GPU_TIMERS
+#endif
 #endif
 
 namespace vgx::autoq {
@@ -3368,7 +3372,7 @@ bool Controller::Evaluate(uint64_t now, bool mayChange) {
 
 // ------------------------------------------------------------------ GPU clock
 namespace clock {
-#ifdef __VGX_VITA__
+#if defined(__VGX_VITA__) && !defined(MELEE_HD_BACKEND_GXM)
 namespace {
 // One presented frame on its way through the GPU. The back end's thread writes an entry and publishes it with `head`;
 // the watcher time-stamps `done` when the GPU's notification has passed the frame's fence; the back end takes finished

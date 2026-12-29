@@ -1528,6 +1528,16 @@ inline bool NeonScaleOk(float scale) {
     const uint32_t b = f2u(scale);
     return b >= 0x30000000u && b <= 0x3F800000u && (b & 0x7FFFFFu) == 0;
 }
+// GXV_DECODE_AHEAD (default 8; 0 off): an indexed attribute's element is asked for this many vertices before it is read, and the vertex's place in the
+// arena with it: the console has no hardware prefetcher, and a skinned mesh's arrays (rewritten every picture) are never in the first cache. Hints only:
+// what is read and written is the same (the stream is not read past its last index, and pld never faults).
+inline uint32_t DecodeAhead() {
+    return static_cast<uint32_t>(VGX_KNOB([] { const long v = EnvInt("GXV_DECODE_AHEAD", 8); return static_cast<int>(v < 0 || v > 32 ? 8 : v); }()));
+}
+inline __attribute__((always_inline)) void DecodeHint(const uint8_t* s, uint8_t* o, uint32_t ss, uint32_t os, const uint8_t* adata, uint32_t astride, uint32_t ahead) {
+    __builtin_prefetch(adata + static_cast<uint32_t>(be16(s + ahead * ss)) * astride);
+    __builtin_prefetch(o + ahead * os);
+}
 template <int IDX, int TYPE, int N, bool PAD, bool LE, bool POS_DEFAULTS = false, bool NEON = true>
 __attribute__((noinline)) uint32_t DecodeAttr(const uint8_t* s, uint8_t* o, uint32_t count, uint32_t ss, uint32_t os, const uint8_t* adata,
                                               uint32_t astride, uint32_t maxOff, float scale) {
@@ -1652,9 +1662,14 @@ __attribute__((noinline)) uint32_t DecodeAttr(const uint8_t* s, uint8_t* o, uint
     if constexpr (NEON && IDX == 2 && !PAD && !POS_DEFAULTS && (N == 2 || N == 3) && (TYPE == C_S16 || TYPE == C_F32)) {
         // 16-bit indexed S16/F32 attributes (2 vertices per iteration; unaligned-safe via memcpy / byte-lane vst1_u8).
         if (count >= 2 && NeonDecodeMode() != 0 && (TYPE == C_F32 || NeonScaleOk(scale))) {
+            const uint32_t ahead = DecodeAhead();
             if constexpr (TYPE == C_S16) {
                 const float32x4_t vs = vdupq_n_f32(scale);
                 for (; count >= 2; count -= 2, s += 2 * ss, o += 2 * os) {
+                    if (ahead && count > ahead + 1u) {
+                        DecodeHint(s, o, ss, os, adata, astride, ahead);
+                        DecodeHint(s + ss, o + os, ss, os, adata, astride, ahead);
+                    }
                     const uint32_t off0 = static_cast<uint32_t>(be16(s)) * astride;
                     const uint32_t off1 = static_cast<uint32_t>(be16(s + ss)) * astride;
                     const bool b0 = off0 > maxOff, b1 = off1 > maxOff;
@@ -1683,6 +1698,10 @@ __attribute__((noinline)) uint32_t DecodeAttr(const uint8_t* s, uint8_t* o, uint
                 }
             } else {
                 for (; count >= 2; count -= 2, s += 2 * ss, o += 2 * os) {
+                    if (ahead && count > ahead + 1u) {
+                        DecodeHint(s, o, ss, os, adata, astride, ahead);
+                        DecodeHint(s + ss, o + os, ss, os, adata, astride, ahead);
+                    }
                     const uint32_t off0 = static_cast<uint32_t>(be16(s)) * astride;
                     const uint32_t off1 = static_cast<uint32_t>(be16(s + ss)) * astride;
                     const bool b0 = off0 > maxOff, b1 = off1 > maxOff;
@@ -1705,7 +1724,10 @@ __attribute__((noinline)) uint32_t DecodeAttr(const uint8_t* s, uint8_t* o, uint
     }
 #endif
     const uint32_t* const lut = (TYPE == C_S8 || TYPE == C_U8) ? ByteLut(TYPE == C_S8, scale) : nullptr;
+    const uint32_t ahead = IDX == 2 ? DecodeAhead() : 0; // (GXV_DECODE_AHEAD)
+    const uint32_t hinted = ahead && count > ahead ? count - ahead : 0;
     for (uint32_t v = 0; v < count; ++v, s += ss, o += os) {
+        if (IDX == 2 && v < hinted) DecodeHint(s, o, ss, os, adata, astride, ahead);
         const uint8_t* e = AttrElem<IDX>(s, adata, astride, maxOff, oob);
         const uint32_t w0 = AttrComp<TYPE, LE>(e, 0, scale, lut);
         std::memcpy(o, &w0, 4);
@@ -1723,7 +1745,10 @@ template <int IDX>
 __attribute__((noinline)) uint32_t DecodeRgba8(const uint8_t* s, uint8_t* o, uint32_t count, uint32_t ss, uint32_t os, const uint8_t* adata, uint32_t astride,
                                                uint32_t maxOff, float) {
     uint32_t oob = 0;
+    const uint32_t ahead = IDX == 2 ? DecodeAhead() : 0; // (GXV_DECODE_AHEAD)
+    const uint32_t hinted = ahead && count > ahead ? count - ahead : 0;
     for (uint32_t v = 0; v < count; ++v, s += ss, o += os) {
+        if (IDX == 2 && v < hinted) DecodeHint(s, o, ss, os, adata, astride, ahead);
         const uint8_t* e = AttrElem<IDX>(s, adata, astride, maxOff, oob);
         std::memcpy(o, e, 4);
     }
@@ -2057,12 +2082,23 @@ __attribute__((noinline)) bool DecodeMeleeIdx(const Plan& p, const uint8_t* src,
         uint8_t* o = out;
         uint32_t mx = 0;
         uint32_t rem = count;
+        const uint32_t ahead = DecodeAhead(); // (GXV_DECODE_AHEAD)
         for (; rem >= 4; rem -= 4, s += 4 * ss, o += 4 * os) {
             const uint8_t* s0 = s;
             const uint8_t* s1 = s + ss;
             const uint8_t* s2 = s + 2 * ss;
             const uint8_t* s3 = s + 3 * ss;
             auto rdIdx = [](const uint8_t* q) -> uint32_t { return IDX16 ? be16(q) : q[0]; };
+            if (ahead && rem > ahead + 3u) {
+                const uint8_t* sa = s + ahead * ss;
+                for (uint32_t k = 0; k < 4; ++k, sa += ss) {
+                    __builtin_prefetch(posData + rdIdx(sa + posSrcOff) * posStride);
+                    if constexpr (NRM_T >= 0) __builtin_prefetch(nrmData + rdIdx(sa + nrmSrcOff) * nrmStride);
+                    if constexpr (TEX0_T >= 0) __builtin_prefetch(tex0Data + rdIdx(sa + tex0SrcOff) * tex0Stride);
+                }
+                __builtin_prefetch(o + ahead * os);
+                __builtin_prefetch(o + (ahead + 2u) * os);
+            }
             const uint32_t po0 = rdIdx(s0 + posSrcOff) * posStride;
             const uint32_t po1 = rdIdx(s1 + posSrcOff) * posStride;
             const uint32_t po2 = rdIdx(s2 + posSrcOff) * posStride;
@@ -2282,8 +2318,17 @@ __attribute__((noinline)) bool DecodeMeleeIdx(const Plan& p, const uint8_t* src,
     const uint8_t* s = src;
     uint8_t* o = out;
     uint32_t mx = 0;
+    const uint32_t ahead = DecodeAhead(); // (GXV_DECODE_AHEAD)
+    const uint32_t hinted = ahead && count > ahead ? count - ahead : 0;
     for (uint32_t v = 0; v < count; ++v, s += ss, o += os) {
         auto rdIdx = [](const uint8_t* q) -> uint32_t { return IDX16 ? be16(q) : q[0]; };
+        if (v < hinted) {
+            const uint8_t* sa = s + ahead * ss;
+            __builtin_prefetch(posData + rdIdx(sa + posSrcOff) * posStride);
+            if constexpr (NRM_T >= 0) __builtin_prefetch(nrmData + rdIdx(sa + nrmSrcOff) * nrmStride);
+            if constexpr (TEX0_T >= 0) __builtin_prefetch(tex0Data + rdIdx(sa + tex0SrcOff) * tex0Stride);
+            __builtin_prefetch(o + ahead * os);
+        }
         const uint32_t po = rdIdx(s + posSrcOff) * posStride;
         if (po > posMax) return false;
         const uint32_t no = NRM_T >= 0 ? rdIdx(s + nrmSrcOff) * nrmStride : 0;
@@ -2582,7 +2627,9 @@ static void DecodeVerticesGeneral(const Plan& p, const uint8_t* src, uint32_t co
         const bool tmi = (L.mask & VL_TMI) != 0;
         if (needZ || needW || tmi) {
             uint8_t* o = out;
+            const uint32_t aheadBytes = DecodeAhead() * os;
             for (uint32_t v = 0; v < count; ++v, o += os) {
+                if (aheadBytes) __builtin_prefetch(o + aheadBytes);
                 if (needZ) std::memset(o + 8, 0, 4);
                 if (needW) std::memset(o + 12, 0, 4);
                 if (tmi) std::memset(o + L.offTmi, 0, 8);

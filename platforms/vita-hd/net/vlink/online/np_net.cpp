@@ -1,6 +1,7 @@
 // Common helpers of the online transport. See np_net.h.
 #include "np_net.h"
 
+#include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,9 +14,15 @@
 namespace NpNet {
 
 const char* AddrStr(const Addr& a) {
-    static char ring[8][28];
-    static unsigned next = 0;
-    char* out = ring[next++ & 7];
+#if defined(NP_TARGET_VITA)
+    static char ring[32][28];
+    static std::atomic<unsigned> next{0};
+    char* out = ring[next.fetch_add(1, std::memory_order_relaxed) & 31u];
+#else
+    thread_local char ring[8][28];
+    thread_local unsigned next = 0;
+    char* out = ring[next++ & 7u];
+#endif
     snprintf(out, 28, "%u.%u.%u.%u:%u", a.ip >> 24, (a.ip >> 16) & 255, (a.ip >> 8) & 255, a.ip & 255, a.port);
     return out;
 }
@@ -27,9 +34,15 @@ const char* AddrLog(const Addr& a) {
     static const bool full = true;
 #endif
     if (full || IsPrivateIp(a.ip) || a.ip == 0) return AddrStr(a);
-    static char ring[8][28];
-    static unsigned next = 0;
-    char* out = ring[next++ & 7];
+#if defined(NP_TARGET_VITA)
+    static char ring[32][28];
+    static std::atomic<unsigned> next{0};
+    char* out = ring[next.fetch_add(1, std::memory_order_relaxed) & 31u];
+#else
+    thread_local char ring[8][28];
+    thread_local unsigned next = 0;
+    char* out = ring[next++ & 7u];
+#endif
     snprintf(out, 28, "%u.%u.x.x:%u", a.ip >> 24, (a.ip >> 16) & 255, a.port);
     return out;
 }
@@ -89,14 +102,18 @@ const char* NatClassName(int nat) {
 
 bool PunchPossible(int a, int b) { return !(a == NAT_SYMMETRIC && b == NAT_SYMMETRIC); }
 
-uint64_t SteadyNowMs(void*) {
+uint64_t SteadyNowUs(void*) {
 #if defined(NP_TARGET_VITA)
-    return sceKernelGetProcessTimeWide() / 1000u;
+    return sceKernelGetProcessTimeWide();
 #else
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return uint64_t(ts.tv_sec) * 1000u + uint64_t(ts.tv_nsec / 1000000);
+    return uint64_t(ts.tv_sec) * 1000000ull + uint64_t(ts.tv_nsec / 1000);
 #endif
+}
+
+uint64_t SteadyNowMs(void*) {
+    return SteadyNowUs(0) / 1000u;
 }
 
 }  // namespace NpNet

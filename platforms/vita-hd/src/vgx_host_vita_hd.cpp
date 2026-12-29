@@ -1700,3 +1700,7 @@ extern "C" void vgxvita_asyncShaderBoost_v1(int on) {
     const int prio = on ? sceKernelGetThreadCurrentPriority() : (base >= 0x40 && base <= 0xBF ? base : 0xBF);
     sceKernelChangeThreadPriority(tid, prio);
 }
+
+extern "C" size_t melee_vita_gpu_mem_free(int type) {
+    return vglMemFree(type == 0 ? VGL_MEM_VRAM : VGL_MEM_RAM);
+}

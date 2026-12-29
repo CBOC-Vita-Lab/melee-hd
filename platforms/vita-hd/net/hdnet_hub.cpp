@@ -37,6 +37,7 @@ __attribute__((weak)) bool np_vita_radio_closing(void);
 __attribute__((weak)) const char* hd_ime_username(void);
 __attribute__((weak)) void NpLanWifiSetDirectPeer(uint32_t ip, uint16_t port);
 __attribute__((weak)) void hdnet_game_session_closing(void);   /* hdnet_game.c: reports an abnormal end before the session is torn down */
+__attribute__((weak)) uint32_t melee_disc_gameplay_mod_hash(void); /* disc.c: 0 for vanilla/visual-only, non-zero for Stage/Gameplay mods */
 }
 
 namespace {
@@ -83,6 +84,23 @@ struct Hub {
 } H;
 
 uint64_t now() { return hdnet_now_us(); }
+
+/* Mix Stage/Gameplay mod hash into the session fingerprint so peers with identical custom stages or balance mods
+ * automatically match & play in Rooms, Direct, Same Wi-Fi, and Nearby, while mismatched peers get HDNET_END_INCOMPATIBLE.
+ * Pure vanilla and visual-only mods return hash 0, leaving the fingerprint 100% unchanged. */
+uint32_t mix_mod_fp(uint32_t fp) {
+    const uint32_t mh = melee_disc_gameplay_mod_hash ? melee_disc_gameplay_mod_hash() : 0u;
+    if (mh == 0u) return fp;
+    uint32_t h = fp ? fp : 2166136261u;
+    for (int i = 0; i < 4; ++i) {
+        h ^= (mh >> (i * 8)) & 0xFFu;
+        h *= 16777619u;
+    }
+    if (h == 0u) h = 1u;
+    if (h == fp) h ^= 1u;
+    if (h == 0u) h = 2u;
+    return h;
+}
 
 /* A match seed from the system RNG: a few retries, never 0 (a dead generator falls back to a clock mix; the seed is not a secret, the links are keyed
  * separately) */
@@ -509,7 +527,7 @@ void poll_lan() {
 
 extern "C" {
 
-void hdnet_hub_set_fingerprint(uint32_t fp) { H.fp = fp; H.base_fp = fp; H.fp_explicit = true; }
+void hdnet_hub_set_fingerprint(uint32_t fp) { H.base_fp = fp; H.fp = mix_mod_fp(fp); H.fp_explicit = true; }
 void hdnet_hub_set_callbacks(const HdnetCallbacks* cb) { if (cb) H.cb = *cb; else memset(&H.cb, 0, sizeof H.cb); }
 void hdnet_hub_set_options(int d, int r) { H.delay = d; H.relay_only = r; NpNetSetRelayOnly(r); }
 void hdnet_hub_set_lan_mode(int m) { H.lan_mode = m == HDNET_LINK_ADHOC ? HDNET_LINK_ADHOC : HDNET_LINK_WIFI; }
@@ -581,6 +599,12 @@ int hdnet_hub_launch(int what, const char* arg) {
         return hdsvc_call(arg) ? 0 : -3;
     }
     if (what < HDNET_LAUNCH_UNRANKED || what > HDNET_LAUNCH_ROOM) return -1;
+    if ((what == HDNET_LAUNCH_RANKED || what == HDNET_LAUNCH_UNRANKED || what == HDNET_LAUNCH_FFA) &&
+        melee_disc_gameplay_mod_hash && melee_disc_gameplay_mod_hash() != 0u) {
+        snprintf(H.why, sizeof H.why, "Gameplay/stage mods active: remove them from mods/ for Ranked & Quick Join");
+        hdnet_log("hdnet hub: launch %d blocked (gameplay/stage mods active, hash=0x%08x)", what, melee_disc_gameplay_mod_hash());
+        return -5;
+    }
     const char* room = hdsvc_room_code();
     if (!room || !room[0]) { snprintf(H.why, sizeof H.why, "You are not in a room."); return -3; }
     if (!hdsvc_prepare_transport()) { snprintf(H.why, sizeof H.why, "Register an online name first."); return -4; }
@@ -610,7 +634,11 @@ int hdnet_hub_launch(int what, const char* arg) {
                   carried ? "carried by the room" : "defaults",
                   (int) mine.ucf, (int) mine.wide, (int) mine.opt[0], (int) mine.opt[1]);
         rules_lock(&r);
-        H.fp = hdnet_rules_fp(hdsvc_build_fingerprint(), &r);
+        H.fp = mix_mod_fp(hdnet_rules_fp(hdsvc_build_fingerprint(), &r));
+        if (melee_disc_gameplay_mod_hash) {
+            const uint32_t mh = melee_disc_gameplay_mod_hash();
+            if (mh != 0u) hdnet_log("hdnet hub: gameplay/stage mod hash 0x%08x mixed into room fingerprint 0x%08x", mh, H.fp);
+        }
     }
     hdnet_hub_set_options(delay, relay);
     char room_esc[40], name_esc[48], json[192];
@@ -636,6 +664,7 @@ void hdnet_hub_poll(void) {
             if (H.reopen_lan) {
                 H.reopen_lan = false;
                 H.mode = H.lan_mode;
+                H.fp = mix_mod_fp(H.fp_explicit ? H.base_fp : hdsvc_build_fingerprint());
                 H.why[0] = 0;
                 H.ph = P_LAN_LINK;
                 H.t0 = now();
@@ -739,7 +768,7 @@ void hdnet_hub_stop(void) {
     hdnet_shutdown();
     VLink::Default().Stop();
     if (NpLanWifiSetDirectPeer) NpLanWifiSetDirectPeer(0, 0);
-    H.fp = H.base_fp;
+    H.fp = mix_mod_fp(H.base_fp);
     H.room[0] = 0;
     H.why[0] = 0;
     H.lan_pressed = false;
@@ -801,7 +830,11 @@ int hdnet_hub_lan_open(void) {
     if (H.mode == HDNET_LINK_ONLINE && NpNetActive()) return 0;   /* an online session owns the link (a hub launch): nothing to open */
     if (H.ph == P_FAIL) hdnet_shutdown(); /* D30: tear down old session before re-entering P_LAN_LINK so VlinkTx::close() doesn't kill the new socket */
     H.mode = H.lan_mode;
-    H.fp = H.fp_explicit ? H.base_fp : hdsvc_build_fingerprint(); /* B12: check Melee HD build/app fingerprint on LAN/Nearby */
+    H.fp = mix_mod_fp(H.fp_explicit ? H.base_fp : hdsvc_build_fingerprint()); /* B12: check Melee HD build/app + gameplay mod fingerprint on LAN/Nearby */
+    if (melee_disc_gameplay_mod_hash) {
+        const uint32_t mh = melee_disc_gameplay_mod_hash();
+        if (mh != 0u) hdnet_log("hdnet hub: gameplay/stage mod hash 0x%08x mixed into local fingerprint 0x%08x", mh, H.fp);
+    }
     H.why[0] = 0;
     H.lan_pressed = false;
     H.auto_start_2p = false;

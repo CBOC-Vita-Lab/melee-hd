@@ -19,7 +19,9 @@
 #define MELEE_HD_GAME_DIR             MELEE_HD_ROOT "/game"
 #define MELEE_HD_GAME_DIR_UMA0        "uma0:data/melee-hd/game"
 #define MELEE_HD_GAME_DIR_IMC0        "imc0:data/melee-hd/game"
-#define MELEE_HD_OVERLAY_DIR          MELEE_HD_ROOT "/overlay"   /* a file here replaces the disc's file of the same path */
+#define MELEE_HD_MODS_DIR             MELEE_HD_ROOT "/mods"      /* drop-in mods (skins, audio, stages, balance): wins over overlay/ */
+#define MELEE_HD_MODS_DIR_UMA0        "uma0:data/melee-hd/mods"
+#define MELEE_HD_OVERLAY_DIR          MELEE_HD_ROOT "/overlay"   /* legacy fallback: a file here replaces the disc's file of the same path */
 #define MELEE_HD_SAVE_DIR             MELEE_HD_ROOT "/save"
 #define MELEE_HD_SETTINGS             MELEE_HD_ROOT "/settings.bin"
 #define MELEE_HD_CONFIG_TXT           MELEE_HD_ROOT "/config.txt"  /* tester switches, key=value per line */

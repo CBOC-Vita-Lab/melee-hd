@@ -47,13 +47,32 @@ uint32_t melee_disc_file_count(void);
 typedef struct MeleeDiscExtent { char path[200]; uint64_t base; uint32_t size; } MeleeDiscExtent;
 int melee_disc_locate(const char* name, MeleeDiscExtent* out);   /* 0 ok */
 
-/* Overlay: ux0:data/melee-hd/overlay/<path> replaces the disc's file of that path (mods, HD file replacements).  Returns the host path or NULL. */
+/* Overlay / drop-in mods: ux0:data/melee-hd/mods/<path> (and uma0:.../mods/, with legacy fallback overlay/) replaces the disc's file of that path. */
 const char* melee_disc_overlay_path(const char* disc_path, char* buffer, size_t size);
-/* The overlay folder is listed ONCE (at mount, or by rescan): a lookup is a table search, and an empty folder costs no syscall at all.  `dir` NULL = the
- * default folder (tests pass their own).  A file added to the folder afterwards is not seen until the next rescan / mount. */
+/* The mod / overlay folders are listed ONCE (at mount, or by rescan): a lookup is a table search, and an empty folder costs no syscall at all.
+ * `dir` NULL = the default folders (mods/, uma0:mods/, overlay/; tests pass their own).  MELEE_MODS=0 skips scanning (Safe Start bypass). */
 void melee_disc_overlay_rescan(const char* dir);
 uint32_t melee_disc_overlay_count(void);
 int melee_disc_has_overlay(const char* disc_path);          /* 1 when an overlay file replaces this disc path (the RAM cache must not serve the disc's copy) */
+
+/* Indexed overlay lookup & reading: backed by an 8-slot LRU refcounted FD cache (up to 2048 files, up to 2 GiB each). */
+int32_t melee_disc_overlay_find_index(const char* disc_path, uint32_t* size_out); /* >= 0 overlay index, or -1 */
+int32_t melee_disc_overlay_read(uint32_t idx, void* out, uint32_t len, uint32_t file_offset);
+uint32_t melee_disc_overlay_size(uint32_t idx);                                   /* 0 if out of range */
+
+/* Online determinism classification of active overlays:
+ *   NONE / VISUAL: online & Ranked safe (audio, movies, UI/HUD, trophies, fighter costume skins Pl<XX><CC>.dat != AJ)
+ *   STAGE:         custom stage files (Gr*.dat) — allowed in Rooms / LAN / Nearby with matching peers, blocked in Ranked & Quick Join
+ *   GAMEPLAY:      fighter/item/common/effect/AJ or unrecognized .dat — allowed in Rooms / LAN / Nearby with matching peers, blocked in Ranked & Quick Join */
+typedef enum MeleeModClass {
+    MELEE_MOD_NONE = 0,
+    MELEE_MOD_VISUAL = 1,
+    MELEE_MOD_STAGE = 2,
+    MELEE_MOD_GAMEPLAY = 3
+} MeleeModClass;
+
+int melee_disc_mod_class(void);              /* highest MeleeModClass among active overlays */
+uint32_t melee_disc_gameplay_mod_hash(void); /* 0 when vanilla or visual-only; non-zero 32-bit FNV-1a hash of sorted Stage/Gameplay paths + contents */
 
 /* Load-time diagnostics: bytes and wall time the disc layer spent on reads that missed the RAM cache (the SD card / ISO), and a log line sink
  * ("[disc] ..." in the platform log on the Vita, stderr on the host when MELEE_DISC_LOG is set). */

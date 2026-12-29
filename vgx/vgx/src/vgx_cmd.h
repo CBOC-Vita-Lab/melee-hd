@@ -10,6 +10,7 @@
 #include "vgx_static_crowd.h"
 #include "vgx_common.h"
 #include "vgx_hrw_pair_depth.h"
+#include <atomic>
 #include <memory>
 #include <new>
 #include <string>
@@ -114,7 +115,9 @@ struct RenderState {
     uint8_t blend, blendSrc, blendDst, blendEq;
     uint8_t depthTest, depthFunc, depthWrite, cull;
     uint8_t colorWrite, alphaWrite;
-    uint8_t dstAlphaZero; // blended RGB with independent alpha factors: 1 ZERO/ZERO, 2 ONE/ZERO (GXV_FIX_DSTA: the shader writes the constant)
+    uint8_t dstAlphaZero : 2; // blended RGB with independent alpha factors: 1 ZERO/ZERO, 2 ONE/ZERO (GXV_FIX_DSTA: the shader writes the constant)
+    uint8_t rgb8Efb : 1;      // GXV_MASKFULL_RGB8: EFB has no alpha channel; back end widens RGB-only mask to RGBA while keeping AlphaOutputUnused true
+    uint8_t rsPad : 5;
     uint8_t lineWidth6;   // GX line width / point size in 1/6 pixel
     // Scissor and viewport in EFB pixels, origin top-left. The back end scales
     // them to the render target.
@@ -124,7 +127,7 @@ struct RenderState {
     constexpr RenderState() noexcept
         : blend(0), blendSrc(BF_ONE), blendDst(BF_ZERO), blendEq(BE_ADD),
           depthTest(0), depthFunc(CMP_LEQUAL), depthWrite(0), cull(CULL_NONE),
-          colorWrite(1), alphaWrite(1), dstAlphaZero(0), lineWidth6(6),
+          colorWrite(1), alphaWrite(1), dstAlphaZero(0), rgb8Efb(0), rsPad(0), lineWidth6(6),
           scX(0), scY(0), scW(640), scH(528),
           vpX(0), vpY(0), vpW(640), vpH(528), zNear(0), zFar(1) {}
     explicit RenderState(DrawRecUninit) noexcept {}
@@ -160,6 +163,13 @@ inline bool RejectIsNoop(const RenderState& rs) {
     const bool dstOne = rs.blendDst == BF_ONE || rs.blendDst == BF_INV_SRC_ALPHA || rs.blendDst == BF_INV_SRC_COLOR;
     if (!dstOne || (rs.blendEq != BE_ADD && rs.blendEq != BE_REVSUB)) return false;
     return !rs.alphaWrite || rs.dstAlphaZero == 0;
+}
+// GXV_AT_TINY (vgx_draw.cpp TinyTestFs): whether a fragment whose alpha rounds to 0 leaves the target as it is, whatever its colour: no depth write, and the source
+// term is multiplied by the source alpha (SRC_ALPHA) while the destination factor is 1 for alpha 0 (ONE, ONE_MINUS_SRC_ALPHA).
+inline bool TinyAlphaIsNoop(const RenderState& rs) {
+    if (!RejectIsNoop(rs)) return false;
+    if (!rs.colorWrite && !rs.alphaWrite) return true;
+    return rs.blend && rs.blendSrc == BF_SRC_ALPHA && (rs.blendDst == BF_ONE || rs.blendDst == BF_INV_SRC_ALPHA);
 }
 // CMD_VARIANT: this program will be drawn with this vertex layout, blend function and
 // colour mask. On the console a patched vertex program exists per (vertex shader, layout)
@@ -359,16 +369,34 @@ enum : uint8_t {
 // builds a frame on one thread); not thread_local (the console's emulated TLS costs a call).
 struct NoInitPending { void* block = nullptr; size_t bytes = 0; };
 inline NoInitPending& NoInitPendingBlock() { static NoInitPending p; return p; }
+// Blocks inside this range belong to the back end (its GPU-mapped vertex arenas, vgx_arena.h Reserve): a vector that outgrows one leaves it alone.
+// `each`: their size; `freed`: a bit for every one that a vector has let go of, taken again by the next request of exactly that size (gxm_mem.cpp ArenaRecycle).
+struct NoInitForeign { uintptr_t lo = 0; uintptr_t bytes = 0; uintptr_t each = 0; std::atomic<uint32_t> freed{0}; };
+inline NoInitForeign& NoInitForeignRange() { static NoInitForeign r; return r; }
 template <typename T> struct NoInitAlloc {
     using value_type = T;
     NoInitAlloc() = default;
     template <typename U> NoInitAlloc(const NoInitAlloc<U>&) {}
     T* allocate(size_t n) {
+        // Check lock-free atomic GPU-mapped foreign arena pool first so render-thread recycling never touches non-atomic NoInitPendingBlock().
+        NoInitForeign& r = NoInitForeignRange();
+        if (__builtin_expect(r.each != 0 && r.each == n * sizeof(T), 0)) {
+            for (uint32_t m = r.freed.load(std::memory_order_acquire); m;) {
+                const uint32_t bit = m & (0u - m);
+                if (r.freed.compare_exchange_weak(m, m & ~bit, std::memory_order_acq_rel, std::memory_order_acquire))
+                    return reinterpret_cast<T*>(r.lo + r.each * static_cast<uint32_t>(__builtin_ctz(bit)));
+            }
+        }
         NoInitPending& p = NoInitPendingBlock();
-        if (p.block && p.bytes == n * sizeof(T)) { T* r = static_cast<T*>(p.block); p.block = nullptr; p.bytes = 0; return r; }
+        if (p.block && p.bytes == n * sizeof(T)) { T* ret = static_cast<T*>(p.block); p.block = nullptr; p.bytes = 0; return ret; }
         return static_cast<T*>(::operator new(n * sizeof(T)));
     }
-    void deallocate(T* p, size_t) { ::operator delete(p); }
+    void deallocate(T* p, size_t) {
+        NoInitForeign& r = NoInitForeignRange();
+        const uintptr_t at = reinterpret_cast<uintptr_t>(p) - r.lo;
+        if (__builtin_expect(at < r.bytes, 0)) { r.freed.fetch_or(1u << (at / r.each), std::memory_order_acq_rel); return; }
+        ::operator delete(p);
+    }
     template <typename U> void construct(U* p) { ::new (static_cast<void*>(p)) U; }
     template <typename U, typename A0, typename... A> void construct(U* p, A0&& a0, A&&... a) {
         ::new (static_cast<void*>(p)) U(std::forward<A0>(a0), std::forward<A>(a)...);
@@ -403,6 +431,7 @@ struct BufUpload {
     uint32_t bufId = 0;
     NoInitBytes vtx;
     std::vector<uint16_t> idx;
+    volatile uint8_t* arrived = nullptr;   // the game's "this buffer is there" mark: a back end that cannot keep the buffer clears it
 };
 struct EfbRect { int16_t x = 0, y = 0, w = 0, h = 0; };
 struct ClearSpec {
@@ -429,6 +458,7 @@ struct CopyTexCmd {
     bool passMore = false;       // with fromPass: the next command is another copy of the same pass, which stays open for it
     bool fill = false;           // the source rectangle is known to hold the constant colour fillRgba: no read of the EFB is needed
     float fillRgba[4] = {};
+    bool soft = false;           // (GXV_SHADOW_FULL) a 1:1 copy that reads between four pixels (half a pixel off, filtered): the box average of the half-size copy it replaces
     bool clearElided = false;    // clear.enable was switched off by the front end: the rectangle already held these values
     // GXV_EFBSWAP2 (MarkSwapCopies in vgx_draw.cpp): every draw (and atlas copy) of this frame that samples the copy before the
     // texture is written again reads only channels the conversion leaves as they are (mat row = that channel, add 0), so the
@@ -500,6 +530,9 @@ struct CopyTexCmd {
     // rectangle that this picture puts back with one unblended draw of the copy's texture. The front end leaves the copy and that draw out when nothing drew into
     // the rectangle in between (the chain between them became an offscreen pass). 0 (always, with the switch off: the marker is not written) changes nothing.
     uint8_t tileSave = 0;
+    // readback1: 1 when the game marked this copy as read by the CPU (port_gx_cpu_copy before GXCopyTex): the back end reads the copy's pixels back, encodes them in the
+    // copy's GX texture format and writes them into the guest buffer at gxDest (32-bit builds). Never left out (not a dead copy).
+    uint8_t cpuRead = 0;
 };
 // scenes25: the capture classes, told from a copy's shape (what the game's code makes of them is in agents/scenes25/REPORT.txt).
 enum CopyClass : uint8_t {

@@ -13,6 +13,7 @@
 #include "np_crypto.h"
 #include "np_http.h"
 #include "np_json.h"
+#include "../vlink_rx_ring.h"
 #include "../../text_clean.h"
 
 // release3: the game's "a newer version is available" notice (platform/src/mp/mp_update.cpp); weak so Strikers and host tests link without it
@@ -183,8 +184,8 @@ public:
         nowCtx_ = ctx;
     }
 
-    void Host(const char* name) override { Begin(name, 0); }
-    void Join(const char* invite, const char* name) override { Begin(name, invite ? invite : ""); }
+    void Host(const char* name) override { VLinkIo::LockGuard lk(mu_); Begin(name, 0); }
+    void Join(const char* invite, const char* name) override { VLinkIo::LockGuard lk(mu_); Begin(name, invite ? invite : ""); }
 
     static bool SafeRoomCode(const char* s) {
         if (!s || !*s) return false;
@@ -198,6 +199,7 @@ public:
     }
 
     void PublishCandidates(const SigCandidates& mine) override {
+        VLinkIo::LockGuard lk(mu_);
         if (!SafeRoomCode(code_)) return;
         mine_ = mine;
         if (!haveNonce_ || nonceGen_ != mine.gen) {   // a rebuilt link is a new attempt: the partner sees a new nonce and punches afresh
@@ -220,6 +222,7 @@ public:
     }
 
     void ReportPunch(const PunchReport& r) override {
+        VLinkIo::LockGuard lk(mu_);
         if (!SafeRoomCode(code_)) return;
         Job j;
         j.kind = K_PUNCH;
@@ -252,6 +255,7 @@ public:
     }
 
     void RequestTurn() override {
+        VLinkIo::LockGuard lk(mu_);
         if (status_ != IN_ROOM) return;
         if (turnBlockedUntil_ && now_ && now_(nowCtx_) < turnBlockedUntil_) {   // the service said "not now" (a limit): not asked again until its time is up
             turnState_ = TURN_FAILED;
@@ -276,6 +280,7 @@ public:
     const char* TurnError() const override { return turnError_; }
     uint32_t TurnWaitMs() const override { return turnState_ == TURN_FAILED ? turnWaitMs_ : 0; }
     void ReportTurnUsage(uint64_t bytes) override {
+        VLinkIo::LockGuard lk(mu_);
         if (bytes == 0 || bases_.empty()) return;
         char body[64];
         // (netfix B8a: no %llu on the Vita: the decimal digits by hand)
@@ -290,6 +295,7 @@ public:
     }
 
     void Started() override {
+        VLinkIo::LockGuard lk(mu_);
         if (startedSent_ || status_ != IN_ROOM || !SafeRoomCode(code_)) return;
         startedSent_ = true;
         Job j;
@@ -300,7 +306,9 @@ public:
     }
 
     void NextMatch() override {
+        VLinkIo::LockGuard lk(mu_);
         if (status_ != IN_ROOM || !SafeRoomCode(code_)) return;
+        room_.matchId[0] = 0;   // clear previous match's id so hdsvc never adopts a stale id across rematches
         startedSent_ = true;
         Job j;
         j.kind = K_STARTED;
@@ -310,6 +318,7 @@ public:
     }
 
     void SetDirectLinks(uint32_t mask) override {
+        VLinkIo::LockGuard lk(mu_);
         mask &= 0x3f;
         const uint32_t changed = mask ^ directMask_;
         directMask_ = mask;
@@ -323,10 +332,11 @@ public:
         nextPoll_ = now;
     }
 
-    void SetLeaveSummary(const char* json) override { leaveSummary_ = json ? json : ""; }
-    void SetKeepRoom(bool on) override { keepRoom_ = on; }   // Melee HD: the menus own the room (oc_room_leave); stopping the transport must not leave it
+    void SetLeaveSummary(const char* json) override { VLinkIo::LockGuard lk(mu_); leaveSummary_ = json ? json : ""; }
+    void SetKeepRoom(bool on) override { VLinkIo::LockGuard lk(mu_); keepRoom_ = on; }   // Melee HD: the menus own the room (oc_room_leave); stopping the transport must not leave it
 
     void Leave() override {
+        VLinkIo::LockGuard lk(mu_);
         if (cur_) { HttpCancel(cur_); cur_ = 0; }
         queue_.clear();
         if (SafeRoomCode(code_) && (status_ == IN_ROOM || status_ == WORKING) && !bases_.empty() && !keepRoom_) {
@@ -339,6 +349,7 @@ public:
     }
 
     void Poll() override {
+        VLinkIo::LockGuard lk(mu_);
         HttpPump();
         if (status_ != WORKING && status_ != IN_ROOM) return;
         const uint64_t now = now_(nowCtx_);
@@ -412,7 +423,7 @@ public:
         }
     }
 
-    Status GetStatus() const override { return status_; }
+    Status GetStatus() const override { VLinkIo::LockGuard lk(mu_); return status_; }
     const SigRoom& Room() const override { return room_; }
     const char* Error() const override { return error_; }
     const char* ErrorCode() const override { return status_ == FAILED || status_ == CLOSED ? errCode_ : ""; }
@@ -790,6 +801,8 @@ private:
         case K_STARTED: {
             const uint32_t before = room_.version;
             ApplyRoom(doc, root, now);
+            // Compact POST /started answers may include matchId even without a full room view ("state").
+            if (j.kind == K_STARTED) ParseMatchId(doc, root, room_.matchId, sizeof room_.matchId);
             AcceptPending();
             {   // svc3: pace hint, 1 when absent (a service without pacing, or one with budget to spare)
                 double sc = doc.GetNum(root, "pollScale", 1.0);
@@ -924,11 +937,31 @@ private:
         return true;
     }
 
+    static void ParseMatchId(const Json& d, int v, char* out, size_t cap) {
+        const int midNode = d.Get(v, "matchId");
+        if (!d.Has(midNode)) return;
+        if (d.TypeOf(midNode) == Json::NUL) {
+            if (cap) out[0] = 0;
+            return;
+        }
+        if (d.TypeOf(midNode) == Json::STR) {
+            const std::string& ms = d.Str(midNode);
+            if (!ms.empty() && ms != "0") CopyStr(out, cap, ms);
+            else if (cap) out[0] = 0;
+        } else if (d.TypeOf(midNode) == Json::NUM) {
+            const double mn = d.Num(midNode, 0);
+            if (mn > 0 && mn < 9.0e15) snprintf(out, cap, "%.0f", mn);
+            else if (cap) out[0] = 0;
+        }
+    }
+
     void ApplyRoom(const Json& d, int v, uint64_t now) {
         if (!d.Has(d.Get(v, "state"))) return;   // not a room view
         if (d.Has(d.Get(v, "changed")) && !d.GetBool(v, "changed", true)) {
             peersQuiet_ = d.GetBool(v, "peersQuiet", false);   // (Galaxy service: some other member has not called for a while)
             const std::string& st = d.GetStr(v, "state");
+            if (st == "open") room_.matchId[0] = 0;
+            ParseMatchId(d, v, room_.matchId, sizeof room_.matchId);
             if (st == "closed" || st == "expired") CloseWith(st == "expired", "");
             return;
         }
@@ -943,6 +976,9 @@ private:
         CopyStr(code_, sizeof code_, roomCode);
         r.mySlot = slot;
         r.version = uint32_t(d.GetNum(v, "version", 0));
+        // Clear stale matchId when returning to "open"; otherwise preserve across views that omit it and update/clear when present.
+        if (state != "open") CopyStr(r.matchId, sizeof r.matchId, room_.matchId);
+        ParseMatchId(d, v, r.matchId, sizeof r.matchId);
         {   // Galaxy host migration (DESIGN.md section 8): the room's host now and the move count; absent = slot 0, epoch 0 (a two-player view)
             // (the coordinator's contract names them host_slot / host_epoch; the smg service sends hostSlot / hostEpoch: both are read)
             const int hsNode = d.Has(d.Get(v, "host_slot")) ? d.Get(v, "host_slot") : d.Get(v, "hostSlot");
@@ -1160,6 +1196,7 @@ private:
     bool keepRoom_ = false;
     bool badKey_ = false;   // the view being read carries a key that must not be used
     char errCode_[32] = {};   // Galaxy (fix3): the service's code behind the last refusal (ErrorCode)
+    mutable VLinkIo::Mutex mu_;
 };
 
 }  // namespace

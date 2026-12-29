@@ -1459,6 +1459,7 @@ void HandleDrawPobj(const uint8_t* pktBytes) {
     rs.vpX = g_liveVpSc.vpX; rs.vpY = g_liveVpSc.vpY; rs.vpW = g_liveVpSc.vpW; rs.vpH = g_liveVpSc.vpH;
     rs.zNear = g_liveVpSc.zNear; rs.zFar = g_liveVpSc.zFar;
     if (!g_liveEfbAlpha) rs.alphaWrite = 0;
+    rs.rgb8Efb = (!g_liveEfbAlpha && VGX_KNOB(EnvInt("GXV_MASKFULL_RGB8", 0) != 0)) ? 1 : 0;
     static constexpr uint8_t kCullMap[4] = {CULL_NONE, CULL_FRONT, CULL_BACK, CULL_ALL};
     const uint8_t cullVal = pkt->cull & 3u;
     rs.cull = kCullMap[cullVal];
@@ -1759,15 +1760,23 @@ void HandleDrawImmLe(const uint8_t* pktBytes) {
         savedVcd[i] = g.vcd[i];
         if (g.vcd[i] != 0) vcdDirty = true;
     }
-    if (vcdDirty) {
-        std::memset(g.vcd, 0, 9);
-        ++g.vcdGen;
+    const uint8_t savedCol0 = g.vcd[11], savedCol1 = g.vcd[12];
+    const uint8_t wantCol0 = (pkt->layout_mask & VL_COL0) ? 1 : 0;
+    const uint8_t wantCol1 = (pkt->layout_mask & VL_COL1) ? 1 : 0;
+    const bool colDirty = (savedCol0 != wantCol0 || savedCol1 != wantCol1);
+    if (vcdDirty) std::memset(g.vcd, 0, 9);
+    if (colDirty) {
+        g.vcd[11] = wantCol0;
+        g.vcd[12] = wantCol1;
     }
+    if (vcdDirty || colDirty) ++g.vcdGen;
     DrawDecoded(pkt->prim, pkt->layout_mask, verts, pkt->count);
-    if (vcdDirty) {
-        std::memcpy(g.vcd, savedVcd, 9);
-        ++g.vcdGen;
+    if (vcdDirty) std::memcpy(g.vcd, savedVcd, 9);
+    if (colDirty) {
+        g.vcd[11] = savedCol0;
+        g.vcd[12] = savedCol1;
     }
+    if (vcdDirty || colDirty) ++g.vcdGen;
 }
 
 } // namespace

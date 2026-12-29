@@ -23,6 +23,7 @@
 #include "np_hash.h"
 #include "np_json.h"
 #include "np_signal_http.h"
+#include "../vlink_rx_ring.h"
 
 namespace NpNet {
 namespace {
@@ -81,6 +82,7 @@ public:
     int turnBudget = -1, turnRequests = 0;
     bool pairKeys = true;
     uint32_t rng;
+    VLinkIo::Mutex mu;
     explicit SignalMemoryHub(uint32_t seed) : rng(seed ? seed : 1) {}
     uint32_t Next() {
         rng ^= rng << 13;
@@ -183,6 +185,7 @@ public:
     const char* TurnError() const override { return turnErr_; }
     uint32_t TurnWaitMs() const override { return turnState_ == TURN_FAILED ? turnWait_ : 0; }
     void Host(const char* name) override {
+        VLinkIo::LockGuard lk(hub_->mu);
         SignalMemoryHub::Room r;
         r.exists = true;
         MakeInvite(r.room.invite, hub_->Next());
@@ -191,9 +194,10 @@ public:
         hub_->rooms[code_] = r;
         slot_ = 0;
         status_ = IN_ROOM;
-        Refresh();
+        RefreshLocked();
     }
     void Join(const char* invite, const char* name) override {
+        VLinkIo::LockGuard lk(hub_->mu);
         std::map<std::string, SignalMemoryHub::Room>::iterator it = hub_->rooms.find(invite ? invite : "");
         if (it == hub_->rooms.end() || !it->second.exists) {
             snprintf(err_, sizeof err_, "no such room");
@@ -213,22 +217,32 @@ public:
         code_ = invite;
         slot_ = slot;
         status_ = IN_ROOM;
-        Refresh();
+        RefreshLocked();
     }
     void PublishCandidates(const SigCandidates& c) override {
         if (status_ != IN_ROOM) return;
+        VLinkIo::LockGuard lk(hub_->mu);
         SignalMemoryHub::Room& r = hub_->rooms[code_];
         r.room.members[slot_].cands = c;
         r.room.members[slot_].cands.valid = true;
         ++r.room.version;
     }
-    void ReportPunch(const PunchReport& r) override { hub_->reports.push_back(r); }
+    void ReportPunch(const PunchReport& r) override {
+        VLinkIo::LockGuard lk(hub_->mu);
+        hub_->reports.push_back(r);
+    }
     void Leave() override {
-        if (status_ == IN_ROOM) HubRemoveMember(hub_->rooms[code_].room, slot_);   // Galaxy: with the host role moving on
+        if (status_ == IN_ROOM) {
+            VLinkIo::LockGuard lk(hub_->mu);
+            HubRemoveMember(hub_->rooms[code_].room, slot_);   // Galaxy: with the host role moving on
+        }
         status_ = CLOSED;
     }
     void Poll() override {
-        if (status_ == IN_ROOM) Refresh();
+        if (status_ == IN_ROOM) {
+            VLinkIo::LockGuard lk(hub_->mu);
+            RefreshLocked();
+        }
     }
     Status GetStatus() const override { return status_; }
     const SigRoom& Room() const override { return view_; }
@@ -236,7 +250,7 @@ public:
     const char* ErrorCode() const override { return status_ == CLOSED && dropped_ ? "not_member" : ""; }
 
 private:
-    void Refresh() {
+    void RefreshLocked() {
         const SigRoom& r = hub_->rooms[code_].room;
         if (slot_ >= 0 && slot_ < kMaxSlots && !r.members[slot_].present) {
             // Galaxy (fix3): the service dropped this member (SignalMemoryHubEvict: silent for a minute): its next call is 403 not_member

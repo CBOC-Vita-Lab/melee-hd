@@ -29,11 +29,18 @@ struct State {
     std::unordered_set<uint64_t> seen[2];
     std::unordered_set<uint64_t> pairs;   // hash of the two hashes
     unsigned nShader[2] = {0, 0}, nPairs = 0;
+    FILE* scenes = nullptr;
+    char scene[64] = "boot";
 };
 inline State& St() { static State s; return s; }
 inline bool On() {
     static const bool on = [] { const char* e = std::getenv("GXV_SHADER_DUMP"); return e && *e; }();
     return on;
+}
+inline void SetScene(const char* name) {
+    State& s = St();
+    std::lock_guard<std::mutex> lock(s.mu);
+    std::snprintf(s.scene, sizeof s.scene, "%s", name && *name ? name : "?");
 }
 inline void PutRecord(State& s, uint32_t kind, const void* p, uint32_t n) {
     const uint32_t head[2] = {kind, n};
@@ -55,6 +62,7 @@ inline bool Open(State& s) {
     std::fwrite(&word, sizeof word, 1, s.f);
     std::fwrite(tail, sizeof tail, 1, s.f);
     std::fflush(s.f);
+    s.scenes = std::fopen((std::string(path) + ".scenes").c_str(), "w");
     return true;
 }
 // stage: 1 vertex, 2 fragment. The text is the concatenation of `parts` (what glShaderSource joins).
@@ -68,6 +76,7 @@ inline void Shader(int stage, const char* const* parts, int nParts) {
     if (!s.seen[stage - 1].insert(h).second) return;
     ++s.nShader[stage - 1];
     PutRecord(s, static_cast<uint32_t>(stage), joined.data(), static_cast<uint32_t>(joined.size()));
+    if (s.scenes) { std::fprintf(s.scenes, "%016llx %c %s\n", static_cast<unsigned long long>(h), stage == 1 ? 'V' : 'F', s.scene); std::fflush(s.scenes); }
 }
 inline void Pair(const std::string& vs, const std::string& fs) {
     const uint64_t v = XXH3_64bits(vs.data(), vs.size()), f = XXH3_64bits(fs.data(), fs.size());

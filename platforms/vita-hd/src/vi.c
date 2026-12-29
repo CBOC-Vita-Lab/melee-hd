@@ -60,6 +60,8 @@ static int s_retrace_started;
  * by wall time when it stops; melee_pace_wait_refresh sleeps in short slices.  The loop also has its own wall-clock cap. */
 /* online quick chat (platforms/vita-hd/net/hdnet_game.c): D-pad phrases and the banner, once per frame; weak so a build without the net layer links */
 extern void hdnet_chat_frame(void) __attribute__((weak));
+/* netplay time-sync pacing (platforms/vita-hd/src/pace.c): smooth phase adjustment during active netplay, zero effect offline */
+extern uint32_t melee_pace_net_timesync(uint32_t vc) __attribute__((weak));
 
 void VIWaitForRetrace(void)
 {
@@ -76,6 +78,9 @@ void VIWaitForRetrace(void)
         }
         melee_pace_wait_refresh();
         vc = melee_pace_refresh_count();
+    }
+    if (melee_pace_net_timesync != NULL) {
+        vc = melee_pace_net_timesync(vc);
     }
     s_retrace_count += vc - s_last_retrace_vc;
     s_last_retrace_vc = vc;

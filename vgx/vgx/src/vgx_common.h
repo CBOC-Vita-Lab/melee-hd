@@ -10,6 +10,12 @@
 #include <arm_neon.h>
 #endif
 
+// The value proofs behind opaque drawing (GXV_PIX_BLENDOFF / GXV_PIX_ATPASS / GXV_PIX_ZERO). Kept in slim builds:
+// solid models drawn with blending or an alpha test keep SGX543 HSR once proven opaque. -DVGX_PIX_PROOF=0 leaves it out.
+#ifndef VGX_PIX_PROOF
+#define VGX_PIX_PROOF 1
+#endif
+
 namespace vgx {
 
 // Comparing and copying short runs of 4-byte words (uniform blocks, matrices, shader keys)

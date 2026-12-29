@@ -73,6 +73,8 @@ public:
         fcntl(fd_, F_SETFL, fcntl(fd_, F_GETFL, 0) | O_NONBLOCK);
         int big = 256 * 1024;
         if (setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &big, sizeof big) != 0) NPN_LOG("SO_RCVBUF refused (errno %d)\n", errno);   // Galaxy: logged
+        int tos = 0xB8;   // DSCP EF (46 << 2) -> WMM Voice
+        (void)setsockopt(fd_, IPPROTO_IP, IP_TOS, &tos, sizeof tos);
         if (!port && !sim_) {   // mp74: bound to port 0: the port the system chose (the room's address carries it)
             sockaddr_in got;
             socklen_t gl = sizeof got;
@@ -115,6 +117,11 @@ public:
     }
 
     int RecvFrom(Addr* from, void* buffer, size_t capacity) override {
+        return RecvFromTimed(from, buffer, capacity, nullptr);
+    }
+
+    int RecvFromTimed(Addr* from, void* buffer, size_t capacity, uint64_t* arrivalUs) override {
+        if (arrivalUs) *arrivalUs = 0;
         if (fd_ < 0) return -1;
         for (int tries = 0; tries < 16; ++tries) {
             sockaddr_in addr;
@@ -124,6 +131,7 @@ public:
                 const ssize_t n = ::recvfrom(fd_, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&addr), &addrLen);
                 if (n < 0) return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNREFUSED) ? 0 : -1;
                 if (n <= 6) continue;
+                if (arrivalUs) *arrivalUs = SteadyNowUs(0);
                 from->ip = uint32_t(buf[0]) << 24 | uint32_t(buf[1]) << 16 | uint32_t(buf[2]) << 8 | buf[3];
                 from->port = uint16_t(buf[4] << 8 | buf[5]);
                 const size_t m = size_t(n) - 6 < capacity ? size_t(n) - 6 : capacity;
@@ -133,6 +141,7 @@ public:
             const ssize_t n = ::recvfrom(fd_, buffer, capacity, 0, reinterpret_cast<sockaddr*>(&addr), &addrLen);
             if (n < 0) return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNREFUSED) ? 0 : -1;
             if (n == 0) continue;
+            if (arrivalUs) *arrivalUs = SteadyNowUs(0);
             from->ip = ntohl(addr.sin_addr.s_addr);
             from->port = ntohs(addr.sin_port);
             return int(n);

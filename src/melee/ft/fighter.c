@@ -63,6 +63,9 @@
 #include <melee/db/db.h>
 #include <melee/ef/efasync.h>
 #include <melee/gm/gm_unsplit.h>
+#ifdef TARGET_PC
+#include <pc/hdset.h>
+#endif
 #include <melee/gr/ground.h>
 #include <melee/gr/stage.h>
 #include <melee/if/ifmagnify.h>
@@ -2373,6 +2376,76 @@ __attribute__((weak)) bool pc_cstick_in_1p(void)
     return false;
 }
 
+#ifdef TARGET_PC
+__attribute__((weak)) int pc_hdset_get_rstick_mode(void)
+{
+    return 0;
+}
+
+/* Grounded motion states that accept standard Melee tilts (AttackS3 / AttackHi3 / AttackLw3). */
+static bool ft_rstick_is_tilt_state(const Fighter* fp)
+{
+    switch (fp->motion_id) {
+    case ftCo_MS_Wait:
+    case ftCo_MS_WalkSlow:
+    case ftCo_MS_WalkMiddle:
+    case ftCo_MS_WalkFast:
+    case ftCo_MS_Turn:
+    case ftCo_MS_Squat:
+    case ftCo_MS_SquatWait:
+    case ftCo_MS_SquatRv:
+    case ftCo_MS_Landing:
+    case ftCo_MS_Ottotto:
+    case ftCo_MS_OttottoWait:
+    case ftCo_MS_AppealSR:
+    case ftCo_MS_AppealSL:
+        return true;
+    case ftCo_MS_GuardOff:
+        return fp->mv.co.guard.x1C != 0;
+    case ftCo_MS_Attack11:
+    case ftCo_MS_Attack12:
+    case ftCo_MS_AttackS3Hi:
+    case ftCo_MS_AttackS3HiS:
+    case ftCo_MS_AttackS3S:
+    case ftCo_MS_AttackS3LwS:
+    case ftCo_MS_AttackS3Lw:
+    case ftCo_MS_AttackHi3:
+    case ftCo_MS_AttackLw3:
+    case ftCo_MS_AttackS4Hi:
+    case ftCo_MS_AttackS4HiS:
+    case ftCo_MS_AttackS4S:
+    case ftCo_MS_AttackS4LwS:
+    case ftCo_MS_AttackS4Lw:
+    case ftCo_MS_AttackHi4:
+    case ftCo_MS_AttackLw4:
+        return fp->allow_interrupt != 0;
+    default:
+        return false;
+    }
+}
+
+/* Grounded states where C-stick would normally trigger ground smashes (suppressed in Tilt Mode).
+ * Shield (GuardOn/Guard/GuardReflect), Run/RunDirect (C-stick Dash Attack), C-stick OOS KneeBend
+ * (needs live cstick.y for Full Hop), ledge, knockdown, and hitstun states are excluded so they
+ * continue working natively. */
+static bool ft_rstick_suppress_smash_state(const Fighter* fp)
+{
+    if (ft_rstick_is_tilt_state(fp)) {
+        return true;
+    }
+    switch (fp->motion_id) {
+    case ftCo_MS_Dash:
+    case ftCo_MS_RunBrake:
+    case ftCo_MS_TurnRun:
+        return true;
+    case ftCo_MS_KneeBend:
+        return fp->mv.co.kneebend.jump_input != JumpInput_CStick;
+    default:
+        return false;
+    }
+}
+#endif
+
 void Fighter_procInput(Fighter_GObj* gobj)
 {
     Fighter* fp = GET_FIGHTER(gobj);
@@ -2743,7 +2816,107 @@ void Fighter_procInput(Fighter_GObj* gobj)
             Fighter_UnkIncrementCounters_8006ABEC(gobj);
 
             if (fp->input_cb) {
+#ifdef TARGET_PC
+                if (!ftCo_IsCpuControlled(fp) &&
+                    fp->ground_or_air == GA_Ground && !gm_8016B0FC() &&
+                    pc_hdset_get_rstick_mode() == 1 &&
+                    ft_rstick_suppress_smash_state(fp))
+                {
+                    Vec2 orig_c0 = fp->input.cstick[0];
+                    Vec2 orig_c1 = fp->input.cstick[1];
+                    Vec2 orig_l0 = fp->input.lstick[0];
+                    HSD_Pad orig_pressed = fp->input.pressed_buttons;
+                    u8 orig_tx = fp->active_timer.lstick.x;
+                    u8 orig_ty = fp->active_timer.lstick.y;
+                    float orig_facing = fp->facing_dir;
+                    FtMotionId orig_msid = fp->motion_id;
+                    float orig_frame = fp->cur_anim_frame;
+                    bool orig_allow = fp->allow_interrupt != 0;
+                    HSD_Pad orig_turn_x1C =
+                        (orig_msid == ftCo_MS_Turn) ? fp->mv.co.turn.x1C : 0;
+                    bool injected_tilt = false;
+
+                    /* Suppress ground C-stick smashes in Tilt Mode. */
+                    fp->input.cstick[0].x = 0.0f;
+                    fp->input.cstick[0].y = 0.0f;
+                    fp->input.cstick[1].x = 0.0f;
+                    fp->input.cstick[1].y = 0.0f;
+
+                    /* Translate a fresh ground C-stick flick into an authentic tilt
+                     * input (magnitude 0.50 + A press, expired smash timers) so
+                     * ftCo_AttackS3 / Hi3 / Lw3 trigger cleanly without smashes,
+                     * dash attacks, or tap-jumps. */
+                    if (ft_rstick_is_tilt_state(fp) &&
+                        (orig_pressed &
+                         (HSD_PAD_A | HSD_PAD_B | HSD_PAD_XY | HSD_PAD_LR |
+                          HSD_PAD_L | HSD_PAD_R | HSD_PAD_Z)) == 0 &&
+                        (fp->input.held_buttons[0] &
+                         (HSD_PAD_LR | HSD_PAD_L | HSD_PAD_R | HSD_PAD_Z)) == 0)
+                    {
+                        float prev_m2 =
+                            orig_c1.x * orig_c1.x + orig_c1.y * orig_c1.y;
+                        float cur_m2 =
+                            orig_c0.x * orig_c0.x + orig_c0.y * orig_c0.y;
+                        const float flick_th2 = 0.50f * 0.50f;
+                        if (prev_m2 < flick_th2 && cur_m2 >= flick_th2) {
+                            float inv = 0.50f / sqrtf(cur_m2);
+                            float tx = orig_c0.x * inv;
+                            float ty = orig_c0.y * inv;
+                            float angle = atan2f(ty, ABS(tx));
+                            if (ABS(ABS(angle) - p_ftCommonData->x20_radians) <
+                                0.002f)
+                            {
+                                tx *= 1.02f;
+                                angle = atan2f(ty, ABS(tx));
+                            }
+                            if (ABS(angle) < p_ftCommonData->x20_radians &&
+                                tx != 0.0f)
+                            {
+                                float want_dir = tx >= 0.0f ? 1.0f : -1.0f;
+                                /* ftCo_Turn_IASA flips facing_dir before checking tilts
+                                 * when !has_turned; pre-negate so it lands on want_dir. */
+                                if (orig_msid == ftCo_MS_Turn &&
+                                    !fp->mv.co.turn.has_turned)
+                                {
+                                    fp->facing_dir = -want_dir;
+                                } else {
+                                    fp->facing_dir = want_dir;
+                                }
+                            }
+                            fp->input.lstick[0].x = tx;
+                            fp->input.lstick[0].y = ty;
+                            fp->input.pressed_buttons |= HSD_PAD_A;
+                            fp->active_timer.lstick.x = 254;
+                            fp->active_timer.lstick.y = 254;
+                            injected_tilt = true;
+                        }
+                    }
+
+                    fp->input_cb(gobj);
+
+                    fp->input.cstick[0] = orig_c0;
+                    fp->input.cstick[1] = orig_c1;
+                    if (injected_tilt) {
+                        fp->input.lstick[0] = orig_l0;
+                        fp->input.pressed_buttons = orig_pressed;
+                        fp->active_timer.lstick.x = orig_tx;
+                        fp->active_timer.lstick.y = orig_ty;
+                        if (fp->motion_id == ftCo_MS_Turn) {
+                            fp->mv.co.turn.x1C = orig_turn_x1C;
+                        }
+                        if (fp->motion_id == orig_msid &&
+                            fp->cur_anim_frame == orig_frame &&
+                            (fp->allow_interrupt != 0) == orig_allow)
+                        {
+                            fp->facing_dir = orig_facing;
+                        }
+                    }
+                } else {
+                    fp->input_cb(gobj);
+                }
+#else
                 fp->input_cb(gobj);
+#endif
             }
         }
     }

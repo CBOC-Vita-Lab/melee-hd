@@ -764,6 +764,7 @@ struct Resolved {
     uint8_t pixVtx = 0; // bit ch: the blend could be proven a no-op from this draw's own vertex colours (channel ch read, from the vertices)
     bool pixAt = false, pixTest = false;
     uint16_t pixBase = 0;
+    uint8_t pixCol = 0; // PixColAttrs() when the last decision was made (ResolveState makes it again when it differs)
     int16_t pixRegs[8] = {};
     // gpu960 (PixDecide / PixUseFs): pixBlendWant: what the draw's values prove about its blend (1 it overwrites: exact; 2 within GXV_PIX_BLENDOFF_LEVELS);
     // pixBlendOff: it is being drawn unblended (cur.rs.blend was cleared; pixSavedBlend is what it had, put back by PixBlendRestore, forgotten when
@@ -1266,6 +1267,10 @@ void BuildRenderState(RenderState& rs) {
         // ONE/ZERO is normally unblended, but its alpha still needs the override.
         rs.blend = 1;
     }
+    // GXV_MASKFULL_RGB8 (default 0; takeaway #24): on an RGB8 EFB the render target has no alpha channel (copies read alpha as 1).
+    // Mark the state so the back end widens an unblended RGB-only mask to full RGBA (keeping SGX543 HSR even after GXV_PIX_BLENDOFF),
+    // while keeping rs.alphaWrite == 0 so GXV_FS_ADEAD and GXV_ATOC stay active.
+    rs.rgb8Efb = (!hasAlpha && VGX_KNOB(EnvInt("GXV_MASKFULL_RGB8", 0) != 0)) ? 1 : 0;
     if (bits(zm, 0, 1)) {
         rs.depthTest = 1;
         rs.depthFunc = static_cast<uint8_t>(bits(zm, 1, 3));
@@ -2199,9 +2204,52 @@ uint16_t ColorDeadFs(uint16_t id, const RenderState& rs) {
     keys27::SetGeneral(vid, id, keys27::kColorDead, v); // (keys27: the general form is the key the variant came from: same u_tev block, the same alpha and the same masked colour)
     return vid;
 }
-uint16_t RejectZeroFs(uint16_t id, const RenderState& rs) {
+// GXV_AT_TINY (default 0): a draw whose alpha test only kills fragments whose 8-bit alpha rounds to 0 (ai >= 1, ai > 0, ai != 0). Under a plain
+// SRC_ALPHA blend without depth write such a fragment adds less than half an 8-bit level: the test has nothing to do. The draw takes the key's atPass
+// variant (no test text, the same u_tev rows). Not for keys whose written alpha is a constant or whose output is remade.
+// The references are in BP 0xF3, a key register: a change of them resolves the draw again.
+bool TinyTest(uint32_t ac) {
+    auto weak = [&](uint32_t c, uint32_t r) { // passes for every alpha >= 1
+        return c == 7 || (c == 6 && r <= 1) || (c == 4 && r == 0) || (c == 5 && r == 0) || (c == 3 && r == 255);
+    };
+    const bool w0 = weak(bits(ac, 16, 3), bits(ac, 0, 8)), w1 = weak(bits(ac, 19, 3), bits(ac, 8, 8));
+    const uint32_t op = bits(ac, 22, 2);
+    return op == 0 ? (w0 && w1) : (op == 1 && (w0 || w1));
+}
+std::vector<uint16_t> g_tinyVar; // per fragment shader id: its variant's id + 1 (0: not made yet, 0xFFFF: refused)
+uint16_t TinyTestFs(uint16_t id, const RenderState& rs) {
+    const bool on = VGX_KNOB(EnvInt("GXV_AT_TINY", 0) != 0) != 0;
+    if (!on || id >= g_fsReg.keys.size()) return id;
+    {
+        const FsKey& k = g_fsReg.keys[id];
+        if (!k.alphaTestOn || k.atPass() || k.rejectZero() || k.dstAlpha || k.logicSrc || k.preAlpha() || k.atoc() || k.silhFuse() || !TinyTest(g.bp[0xF3]) || !TinyAlphaIsNoop(rs)) return id;
+    }
+    if (id < g_tinyVar.size() && g_tinyVar[id]) return g_tinyVar[id] == 0xFFFFu ? id : static_cast<uint16_t>(g_tinyVar[id] - 1);
+    FsKey v = g_fsReg.keys[id]; // (a copy: Lookup may grow the registry)
+    v.setAtPass(1);
+    if (v.dualWrap() && FsTevBase(v) != FsTevBase(g_fsReg.keys[id])) { // (dualWrap rows at FsTevBase must not shift)
+        if (g_tinyVar.size() <= id) g_tinyVar.resize(static_cast<size_t>(id) + 1, 0);
+        g_tinyVar[id] = 0xFFFFu;
+        return id;
+    }
+    const uint16_t vid = Lookup(g_fsReg, v, true, GenerateFragmentShader);
+    if (g_tinyVar.size() <= id) g_tinyVar.resize(static_cast<size_t>(id) + 1, 0);
+#if defined(VGX_CLONE_B)
+    const bool ok = vid != id && FsTevCount(v) <= FsTevCount(g_fsReg.keys[id]);
+#else
+    const bool ok = vid != id && vid < g_fsReg.sources.size() && id < g_fsReg.sources.size() && g_fsReg.sources[vid] && g_fsReg.sources[id] &&
+                    g_fsReg.sources[vid]->nTevCanon <= g_fsReg.sources[id]->nTevCanon; // (GXV_FS_ATFAST's threshold row is the one the variant has less)
+#endif
+    g_tinyVar[id] = ok ? static_cast<uint16_t>(vid + 1) : 0xFFFFu;
+#if !defined(VGX_CLONE_B)
+    if (ok) keys27::SetGeneral(vid, id, keys27::kAtPass, v);
+#endif
+    return ok ? vid : id;
+}
+uint16_t RejectZeroFs(uint16_t id, const RenderState& rs, bool liveState) {
     id = ColorDeadFs(id, rs); // (GXV_FS_NOCOLOR; with the switch off: id unchanged)
     id = AlphaDeadFs(id, rs); // (GXV_FS_ADEAD; with the switch off: id unchanged)
+    if (liveState) id = TinyTestFs(id, rs); // (GXV_AT_TINY; a snapshot's references are not g's)
     if (!DiscardBlend() || id >= g_fsReg.keys.size()) return id;
     {
         const FsKey& k = g_fsReg.keys[id];
@@ -2276,7 +2324,7 @@ uint16_t AtocFs(uint16_t id, const RenderState& rs) {
 //                     ~320 blended or alpha-tested draws a picture) for -0.3 ms of GPU 3D = -3.2 / -3.5 fps where the game thread is the limit, while
 //                     13.0 of the 13.2 draws a picture it leaves out come from the vertex-colour proof. Exact, as =1 (a subset of its decisions).
 // Read once. Log: "pix23:" every 10 s while either is on (PixLog).
-#if !defined(VGX_SLIM_MELEE) || !VGX_SLIM_MELEE
+#if VGX_PIX_PROOF
 long PixZeroMode() {
     const long m = VGX_KNOB(static_cast<int>(std::clamp<long>(EnvInt("GXV_PIX_ZERO", 0), 0, 3)));
     return m;
@@ -2295,7 +2343,7 @@ long PixBlendOffMode() {
     return m;
 }
 double PixBlendOffLevels() {
-    static const double v = [] { const long t = EnvInt("GXV_PIX_BLENDOFF_LEVELS", 10); return std::clamp<long>(t, 0, 40) / 10.0; }(); // (tenths of a level)
+    static const double v = [] { const long t = EnvInt("GXV_PIX_BLENDOFF_LEVELS", 15); return std::clamp<long>(t, 0, 40) / 10.0; }(); // (tenths of a level)
     return v;
 }
 bool PixCensusOn() {
@@ -2368,23 +2416,43 @@ uint16_t AtPassFs(uint16_t id) {
     if (id < g_atPassVar.size() && g_atPassVar[id]) return g_atPassVar[id] == 0xFFFFu ? id : static_cast<uint16_t>(g_atPassVar[id] - 1);
     FsKey v = g_fsReg.keys[id]; // (a copy: Lookup may grow the registry)
     v.setAtPass(1);
+    if (v.dualWrap() && FsTevBase(v) != FsTevBase(g_fsReg.keys[id])) { // (dualWrap rows at FsTevBase must not shift)
+        if (g_atPassVar.size() <= id) g_atPassVar.resize(static_cast<size_t>(id) + 1, 0);
+        g_atPassVar[id] = 0xFFFFu;
+#if VGX_PIX_PROOF
+        ++g_pixTotal.atRefused;
+#endif
+        return id;
+    }
     const uint16_t vid = Lookup(g_fsReg, v, true, GenerateFragmentShader);
+    // (GXV_FS_ATEARLY writes the tested key in another order and GXV_FS_ATFAST uses a threshold row/compare: the texts are then two forms of one key,
+    //  not text plus test, and what has to agree is the u_tev block)
+    const bool twoForms = FsAtEarlyMode() != 0 || FsAtFastMode() != 0;
+#if defined(VGX_CLONE_B)
+    (void)twoForms;
+    const bool same = vid != id && FsTevCount(v) <= FsTevCount(g_fsReg.keys[id]);
+#else
     const bool same = vid != id && vid < g_fsReg.sources.size() && id < g_fsReg.sources.size() &&
-                      PixStripTest(g_fsReg.sources[id]->text) == g_fsReg.sources[vid]->text;
+                      g_fsReg.sources[vid] && g_fsReg.sources[id] &&
+                      (twoForms ? g_fsReg.sources[vid]->nTevCanon <= g_fsReg.sources[id]->nTevCanon
+                                : PixStripTest(g_fsReg.sources[id]->text) == g_fsReg.sources[vid]->text);
+#endif
     if (g_atPassVar.size() <= id) g_atPassVar.resize(static_cast<size_t>(id) + 1, 0);
     if (!same) {
         g_atPassVar[id] = 0xFFFFu;
-#if !defined(VGX_SLIM_MELEE) || !VGX_SLIM_MELEE
+#if VGX_PIX_PROOF
         ++g_pixTotal.atRefused;
 #endif
         VGX_LOG_N(16, "pix23: atPass variant of fragment shader %u refused: its text is not the key's text less the alpha test\n", id);
         return id;
     }
     g_atPassVar[id] = static_cast<uint16_t>(vid + 1);
-#if !defined(VGX_SLIM_MELEE) || !VGX_SLIM_MELEE
+#if VGX_PIX_PROOF
     ++g_pixTotal.atMade;
 #endif
+#if !defined(VGX_CLONE_B)
     keys27::SetGeneral(vid, id, keys27::kAtPass, v); // (keys27: the tested key; its text is this text plus the test, checked above)
+#endif
     return vid;
 }
 // ---- GXV_ALPHATEST_PREPASS (dread25, vgx_prepass.h): the alpha-tested draw as a depth-only first pass and a colour pass without `discard`.
@@ -2439,7 +2507,11 @@ uint16_t PrepassFs(uint16_t id, const RenderState& rs) {
     ++g_preCtr.draws;
     return pid;
 }
-#if !defined(VGX_SLIM_MELEE) || !VGX_SLIM_MELEE
+#if VGX_PIX_PROOF
+// Which colour attributes the vertices about to be drawn have. One they lack is the constant 1, 1, 1, 1 (both back ends): models that read their alpha from
+// the vertex colour without supplying a colour attribute are proven solid.
+inline uint8_t PixColAttrs() { return static_cast<uint8_t>((g.vcd[11] ? 1 : 0) | (g.vcd[12] ? 2 : 0)); } // (GX_VA_CLR0, GX_VA_CLR1)
+inline bool PixColMatches() { return !PixAny() || cur.pixCol == PixColAttrs(); }
 // The rasterised colours a draw's vertex key makes (v_col0 / v_col1), from the material colours (XF 0x0C / 0x0D) where they are the source.
 void PixRas(const VsKey& vs, FsValueIn& in) {
     for (int ch = 0; ch < 2; ++ch) {
@@ -2450,9 +2522,13 @@ void PixRas(const VsKey& vs, FsValueIn& in) {
             in.rasLo[ch][comp] = 0.0f;
             in.rasHi[ch][comp] = 1.0f;
             in.rasZero[ch][comp] = false;
+            in.rasOne[ch][comp] = false;
             if (ch >= vs.numChans || PixLitDebug()) continue; // (the vertex colour attribute itself: 0..1)
             const VsKey::Chan& c = vs.chan[ch + (comp == 3 ? 2 : 0)];
-            if (c.matSrcVtx) continue;                         // (the vertex colour times the light: 0..1)
+            if (c.matSrcVtx) {                                 // (the vertex colour times the light: 0..1)
+                in.rasOne[ch][comp] = !c.enable && !(PixColAttrs() & (1u << ch));
+                continue;
+            }
             const float m = mb[comp] / 255.0f;
             in.rasHi[ch][comp] = m;
             in.rasLo[ch][comp] = c.enable ? 0.0f : m;           // (lit: the material colour times a light sum clamped to 0..1)
@@ -2532,6 +2608,7 @@ uint16_t PixDecide(uint16_t id, const RenderState& rs, bool allowAt) {
     cur.pixAt = false;
     cur.pixTest = false;
     cur.pixBase = id;
+    cur.pixCol = PixColAttrs();
     for (int c = 0; c < 4; ++c) {
         cur.pixRegs[c] = static_cast<int16_t>(g.tevReg[1][c]);
         cur.pixRegs[4 + c] = static_cast<int16_t>(g.tevReg[2][c]);
@@ -2671,6 +2748,7 @@ uint16_t PixBisectFs(uint16_t id, const RenderState& rs, long mode) {
     g_bisectVar[id] = out == 0xFFFFu ? 0xFFFFu : static_cast<uint16_t>(out + 1);
     return out == 0xFFFFu ? id : out;
 }
+#if !defined(VGX_SLIM_MELEE) || !VGX_SLIM_MELEE // (diagnostics and the Galaxy water forms)
 // ---- GXV_DIAG_FETCHONLY=<hex key>[,<hex key>...] (gpu27, DIAGNOSTIC, NOT exact, default off): a draw whose fragment shader's key hash (the "fh" of the scene dump, the low 32 bits of
 // ShaderSource::keyHash, e.g. f9d97a8b = Freezeflame's additive glow sheet) is listed is drawn with a fetch-only shader: ONE stage that outputs the texture of the key's first
 // texture stage (same map, same texgen, same swizzle) as colour and alpha, nothing else (no TEV arithmetic, no indirect warp, no fog, no konst, no vertex colour). The render state
@@ -2827,6 +2905,15 @@ static inline uint16_t ScalarWarpFs(uint16_t id, const RenderState& rs) {
     return on ? ScalarWarpFsSlow(id, rs) : id;
 }
 #else
+inline bool DiagFetchOn() { return false; }
+inline uint16_t DiagFetchFs(uint16_t id) { return id; }
+inline void DiagFetchNote(uint32_t) {}
+inline void DiagFetchLog() {}
+static inline uint16_t WaterFs(uint16_t id) { return id; }
+static inline uint16_t ScalarWarpFs(uint16_t id, const RenderState&) { return id; }
+#endif
+#else
+inline bool PixColMatches() { return true; }
 inline uint16_t PixDecide(uint16_t id, const RenderState&, bool) { return id; }
 } // namespace
 inline void PixBlendRestore(RenderState&) {}
@@ -2859,9 +2946,9 @@ uint16_t PixUseFs(uint16_t id, RenderState& rs) {
     } else {
         cur.diagFetch = 0;
     }
-    return ScalarWarpFs(WaterFs(PrepassFs(AtocFs(RejectZeroFs(id, rs), rs), rs)), rs);
+    return ScalarWarpFs(WaterFs(PrepassFs(AtocFs(RejectZeroFs(id, rs, true), rs), rs)), rs);
 }
-#if !defined(VGX_SLIM_MELEE) || !VGX_SLIM_MELEE
+#if VGX_PIX_PROOF
 // A folded draw (GXV_FOLDREGS) carries TEV registers 1 and 2 in its vertices: the resolution's fast path does not run again when only
 // they change, so the GXV_PIX_ZERO decision is made again here when they differ from the ones it was made with.
 inline void PixFoldRecheck() {
@@ -3076,8 +3163,8 @@ void PixLog() {
     FsRegsLog();
     VsLtRegsLog();
     DiagFetchLog(); // (GXV_DIAG_FETCHONLY: its own line)
-#if !defined(VGX_SLIM_MELEE) || !VGX_SLIM_MELEE
-    if (!PixAny()) return;
+#if VGX_PIX_PROOF
+    if (!PixAny() || (!diag::kEnabled && !PixCensusOn())) return;
     ++g_pix.pictures;
     static auto last = FeClock::Picture();
     const auto now = FeClock::Picture();
@@ -3216,7 +3303,7 @@ void ResolveStateLegacy(uint32_t vcdMtxMask, uint32_t vertexCount) {
     const bool flatFogCut = FlatFogCutForFrame();
     const int fastMode = static_cast<int>(VGX_KNOB(static_cast<int>(EnvInt("GXV_RESOLVEFAST", 1))));
     if (fastMode != 0 && cur.valid && !g_blocksStale && !g.DirtyAny() && vcdMtxMask == cur.vcdMtxMask &&
-        flatFogCut == cur.flatFogCut &&
+        flatFogCut == cur.flatFogCut && PixColMatches() &&
         !((vcdMtxMask & 1u) && palCls != cur.palCls) && (g.xfPosRowsDirty & cur.mtxRowsUsed) == 0 &&
         (!IsSkinPal(cur.vs.perVtxPos) || (skinSlots & ~g_curSkinSlots) == 0)) {
         const bool soft = vertexCount <= SoftXformLimit() && SoftEligible(cur.vs);
@@ -3484,7 +3571,7 @@ inline bool SoftEligibleCur() {
 void ResolveStateCached(uint32_t vcdMtxMask, uint32_t vertexCount) {
     const bool flatFogCut = FlatFogCutForFrame();
     if (cur.valid && !g_blocksStale && !g.DirtyAny() && vcdMtxMask == cur.vcdMtxMask &&
-        flatFogCut == cur.flatFogCut &&
+        flatFogCut == cur.flatFogCut && PixColMatches() &&
         !(vcdMtxMask & 1u) && (g.xfPosRowsDirty & cur.mtxRowsUsed) == 0) {
         const bool soft = vertexCount <= SoftXformLimit() && SoftEligibleCur();
         if (soft == cur.soft) {
@@ -3517,7 +3604,7 @@ void ResolveStateCached(uint32_t vcdMtxMask, uint32_t vertexCount) {
 #else
     const bool otherFlags = g.bpDirty || g.bpRsDirty || g.xfViewDirty || g.xfProjDirty || g.xfColorDirty || g.xfMtxDirty || g.xfLightDirty || g.texDirty;
 #endif
-    if (sameKeys && !g_blocksStale && !otherFlags && (g.xfPosRowsDirty & cur.mtxRowsUsed) == 0 &&
+    if (sameKeys && !g_blocksStale && !otherFlags && PixColMatches() && (g.xfPosRowsDirty & cur.mtxRowsUsed) == 0 &&
         (!IsSkinPal(cur.vs.perVtxPos) || (skinSlots & ~g_curSkinSlots) == 0)) {
         // (sameKeys: cur.valid and the vertex-matrix mask unchanged, so the old path's "keys may have changed" is this)
         const bool legacyKeysDirty = g.bpKeyDirty || g.xfKeyDirty || g.xfRegDirty || ((vcdMtxMask & 1u) && palCls != cur.palCls);
@@ -3737,7 +3824,7 @@ void ResolveStateVerifyBody(uint32_t vcdMtxMask, uint32_t vertexCount) {
 // (tests) since the start: [0] draws, [1] alpha test fails everywhere, [2] blend no-op, [3] drawn with the atPass variant (or would),
 // [4] atPass variants made, [5] refused, [6] evaluations, [7] not analysed
 void PixCounters(uint64_t out[8]) {
-#if !defined(VGX_SLIM_MELEE) || !VGX_SLIM_MELEE
+#if VGX_PIX_PROOF
     const PixCtr& a = g_pixTotal;
     const PixCtr& b = g_pix;
     out[0] = a.draws + b.draws; out[1] = a.zeroKill + b.zeroKill; out[2] = a.zeroBlend + b.zeroBlend; out[3] = a.atDraws + b.atDraws;
@@ -7011,7 +7098,7 @@ float BoxScreenFrac(const ClipNow& c, const float* const m[3], const RowBox& b) 
 }
 // Before PixDrop of a static run (rigid ones: with per-vertex matrices the rows differ per vertex: not known, 1.00 in the census).
 void PixCoverStatic() {
-    if ((!PixCensusOn() && PixBlendOffMode() == 0) || !g_cha.pend || !g_cha.pendN || g.vcd[0] != 0) return;
+    if ((!PixCensusOn() && !(diag::kEnabled && cur.pixBlendOff != 0)) || !g_cha.pend || !g_cha.pendN || g.vcd[0] != 0) return;
     const uint32_t pi = g.matIdxA & 0x3F;
     const float* m[3];
     for (uint32_t r = 0; r < 3; ++r) m[r] = g.xfPos[pi + r < 64 ? pi + r : 63];
@@ -7984,7 +8071,7 @@ bool EmitDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, uint32_t fold
         if (cur.pixVtx && !pixZero && count <= 256 && prim == PRIM_TRIANGLES && !later() && PixZeroMode() != 0 && !warm)
             pixZero = PixVtxRecheck(g_buf.vtx.data() + g_pendingVtxStart, count, L);
     }
-    if ((PixCensusOn() || PixBlendOffMode() != 0) && cur.soft && prim == PRIM_TRIANGLES && count <= 256 && !later() && !warm) { // (gpu960: the bounds of a small CPU-transformed draw)
+    if ((PixCensusOn() || (diag::kEnabled && cur.pixBlendOff != 0)) && cur.soft && prim == PRIM_TRIANGLES && count <= 256 && !later() && !warm) { // (gpu960: the bounds of a small CPU-transformed draw)
         workload::FeScope feSm(fe, workload::FeSmall);
         EfbRect bb;
         bool rc = false;
@@ -15284,7 +15371,7 @@ void ResolveFromSnapshot(const MobjSnapshot& snap, uint16_t vcdMtxMask, uint8_t 
 }
 
 uint16_t ResolveVariantFs(uint16_t baseFsId, const RenderState& rs) {
-    return PrepassFs(AtocFs(RejectZeroFs(baseFsId, rs), rs), rs);
+    return PrepassFs(AtocFs(RejectZeroFs(baseFsId, rs, false), rs), rs);
 }
 
 void FillLodSamplerFromSnapshot(const MobjSnapshot& snap, const FsKey& fs, TexBind tex[8]) {
@@ -15762,8 +15849,11 @@ void ResolveRawMatDraw(uint32_t vgxBufId, uint8_t cull, uint16_t vcdMtxMask, uin
     const RowBox* pb = static_cast<const RowBox*>(rowBoxes);
     uint8_t savedVcd[9];
     std::memcpy(savedVcd, g.vcd, sizeof savedVcd);
+    const uint8_t savedCol0 = g.vcd[11], savedCol1 = g.vcd[12];
     g.vcd[0] = (vcdMtxMask & 1u) ? 1 : 0;
     for (int i = 0; i < 8; ++i) g.vcd[1 + i] = (vcdMtxMask & (2u << i)) ? 1 : 0;
+    g.vcd[11] = (layoutMask & VL_COL0) ? 1 : 0;
+    g.vcd[12] = (layoutMask & VL_COL1) ? 1 : 0;
     g_cha.pend = pb;
     g_cha.pendN = nRowBoxes;
     g_pendingPosMtxMax = (palCls == 4) ? static_cast<uint32_t>(kPalTinyMaxRow)
@@ -15774,6 +15864,8 @@ void ResolveRawMatDraw(uint32_t vgxBufId, uint8_t cull, uint16_t vcdMtxMask, uin
     { workload::FeScope feR(fe, workload::FeResolve); ResolveState(vcdMtxMask, 0xFFFFFFFFu); }
     g_pendingPosMtxMax = 0xFF;
     std::memcpy(g.vcd, savedVcd, sizeof savedVcd);
+    g.vcd[11] = savedCol0;
+    g.vcd[12] = savedCol1;
 
     static constexpr uint8_t kCullMap[4] = {CULL_NONE, CULL_FRONT, CULL_BACK, CULL_ALL};
     const uint8_t useCull = kCullMap[cull & 3u];

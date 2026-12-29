@@ -27,11 +27,16 @@ PGO=${MELEE_HD_PGO:-$ROOT/build-vita-pgo}
 VOL=${MELEE_HD_VOLUME:-melee-hd-work}
 CMD=${1:-all}; [ $# -gt 0 ] && shift
 NAME=${1:-hd-local}
+HD_BACKEND=${HD_BACKEND:-gxm}
 [ -d "$ROOT/platforms/vita-hd" ] || { echo "run-hd.sh: not a melee-hd checkout: $ROOT"; exit 2; }
-[ -f "$DEPS/lib/libvitaGL.a" ] || { echo "run-hd.sh: no $DEPS/lib/libvitaGL.a (tools/build_vita_deps.sh, or set MELEE_HD_DEPS)"; exit 2; }
+if [ "$HD_BACKEND" = "gxm" ]; then
+  [ -f "$DEPS/lib/libvitashark.a" ] || { echo "run-hd.sh: no $DEPS/lib/libvitashark.a (tools/build_vita_deps.sh, or set MELEE_HD_DEPS)"; exit 2; }
+else
+  [ -f "$DEPS/lib/libvitaGL.a" ] || { echo "run-hd.sh: no $DEPS/lib/libvitaGL.a (tools/build_vita_deps.sh, or set MELEE_HD_DEPS)"; exit 2; }
+fi
 mkdir -p "$OUT" "$PGO" "$TLS"
 docker volume create "$VOL" >/dev/null
-ENVS=()
+ENVS=(-e "HD_BACKEND=$HD_BACKEND")
 for v in HD_STUB UNDEF_N MELEE_FETWO MELEE_O3_TUS MELEE_NOINIT_OFF VGX_SLIM_MELEE TC_RELEASE TC_PLAYER TC_NOTRAP TC_NOTS TC_LTO TC_VGX_THINLTO TC_OPT \
          TC_O3_GROUPS TC_PGO TC_PGO_DIR TC_PGO_GROUPS TC_VGX_PGO TC_VGX_PROFDATA TC_XFLAGS TC_CXXFLAGS TC_VGX_NDEBUG TC_LDFLAGS TC_WARN \
          TC_NEON_MEMOPS HD_HOT_ORDER \
@@ -39,8 +44,10 @@ for v in HD_STUB UNDEF_N MELEE_FETWO MELEE_O3_TUS MELEE_NOINIT_OFF VGX_SLIM_MELE
   ENVS+=(-e "$v")
 done
 case "$CMD" in build|gen|sh) ARGS=("$@") ;; *) ARGS=("$NAME") ;; esac
+_DEF_LDEXTRA="-Wl,--wrap=sceKernelExitProcess -Wl,--wrap=abort -Wl,--wrap=__assert_func -Wl,--wrap=exit"
+[ "$HD_BACKEND" = "gl" ] && _DEF_LDEXTRA="$_DEF_LDEXTRA -Wl,--wrap=vglSwapBuffers"
 exec docker run --rm \
-  -e HD_LDEXTRA="${HD_LDEXTRA--Wl,--wrap=sceKernelExitProcess -Wl,--wrap=abort -Wl,--wrap=__assert_func -Wl,--wrap=exit -Wl,--wrap=vglSwapBuffers}" \
+  -e HD_LDEXTRA="${HD_LDEXTRA-$_DEF_LDEXTRA}" \
   -e HD_EXTRA="-I/tls/include ${HD_EXTRA:-}" -e PCSUP="${PCSUP-src/pc/misc.c,src/pc/region.c,src/pc/stb_vorbis.c,src/pc/net_sfx.c}" "${ENVS[@]}" \
   -v "$ROOT:/src:ro" -v "$SDK:/opt/vitasdk:ro" -v "$DEPS:/vdeps:ro" -v "$TLS:/tls:ro" -v "$VOL:/work" -v "$HERE:/build:ro" -v "$OUT:/out" \
   -v "$PGO:/profile:ro" "$IMAGE" bash /build/hd-inner.sh "$CMD" "${ARGS[@]}"

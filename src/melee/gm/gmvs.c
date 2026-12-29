@@ -2188,6 +2188,7 @@ void gm_Scene_Vs_OnExit(void* user_data)
     int i;
 
 #ifdef TARGET_PC
+    Camera_ClearGObj();
     pc_slp_match_end();
 #endif
     if (controller.state.match_over == 0) {

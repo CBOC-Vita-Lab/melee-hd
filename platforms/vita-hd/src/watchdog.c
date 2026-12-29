@@ -24,12 +24,19 @@ unsigned long long gxglue_frames(void);
 static volatile unsigned s_swaps;
 static SceUID s_game_thread = -1;
 
+void melee_vita_watchdog_note_swap(void)
+{
+    __atomic_add_fetch(&s_swaps, 1u, __ATOMIC_RELAXED);
+}
+
+#ifndef MELEE_HD_BACKEND_GXM
 void __real_vglSwapBuffers(unsigned char has_commondialog);
 void __wrap_vglSwapBuffers(unsigned char has_commondialog)
 {
-    __atomic_add_fetch(&s_swaps, 1u, __ATOMIC_RELAXED);
+    melee_vita_watchdog_note_swap();
     __real_vglSwapBuffers(has_commondialog);
 }
+#endif
 
 static int watchdog_main(SceSize args, void* argp)
 {

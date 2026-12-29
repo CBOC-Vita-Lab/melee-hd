@@ -184,10 +184,24 @@ inline void SoftFrameEnd(uint64_t frame) {
                          SoftOn() ? 1 : 0, s.grows, s.fails, s.framesHit, s.dropsTotal);
 }
 
+// GXM_ARENA=1: a vertex arena the GPU reads in place, from the back end (gxm_mem.cpp; weak: only the GXM back end has them, and only when they are on).
+extern "C" void* vgx_mapped_arena_take(size_t* bytes) __attribute__((weak));
+template <typename V> inline bool ReserveMapped(V& vtx) {
+    size_t n = 0;
+    void* const p = vgx_mapped_arena_take && vtx.capacity() == 0 ? vgx_mapped_arena_take(&n) : nullptr;
+    if (!p) return false;
+    NoInitPending& pend = NoInitPendingBlock();
+    pend.block = p;
+    pend.bytes = n;
+    vtx.reserve(n);
+    const bool taken = pend.block == nullptr;
+    pend.block = nullptr; pend.bytes = 0;
+    return taken;
+}
 // A frame buffer's arenas at their floors (at the renderer's start, before the heap is cut up).
 inline void Reserve(CmdBuf& b, const Floors& f) {
     if (!f.on) return;
-    ReserveBytes(b.vtx, f.vtxBytes);
+    if (!ReserveMapped(b.vtx)) ReserveBytes(b.vtx, f.vtxBytes);
     ReserveBytes(b.idx, f.idxBytes);
     ReserveBytes(b.uni, f.uniBytes);
     if (b.draws.capacity() < f.draws) b.draws.reserve(f.draws);

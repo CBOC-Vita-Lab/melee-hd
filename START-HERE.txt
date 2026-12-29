@@ -1,9 +1,10 @@
-Super Smash Bros. Melee HD for PS Vita & PS TV - Version 1.1
+Super Smash Bros. Melee HD for PS Vita & PS TV - Version 1.2
 =============================================================
 
 Thanks for downloading Melee HD! This is Melee's own game code running
-natively on the Vita: a sharp 960x544 widescreen picture, with online,
-local and four-player PS TV play.
+natively on the Vita with a custom Direct-sceGxm renderer: a sharp
+960x544 2x MSAA widescreen picture, faster online play, full controller
+customization, drop-in mods / HD textures, and four-player PS TV play.
 
 
 What You Need
@@ -33,17 +34,18 @@ Manual Install
 4. Launch Melee HD from the LiveArea.
 
 On PS TV, put the game on a USB drive and see INSTALL.md.
-Optional for the smoothest play: PSVshell (500 MHz) and CapUnlocker
-(fourth CPU core). With both, the game aims for 60 fps. Without them,
-"Auto" picks a steady 30 at normal game speed (HD Settings -> Display
--> Frame Rate to choose).
+Optional for uncapped 60 fps everywhere: PSVshell (500 MHz) and CapUnlocker
+(fourth CPU core). Without them, "Auto" runs adaptive 60 fps on light and
+medium stages / 1v1 and drops smoothly to 30 fps on heavy 4-player stages
+at normal game speed (HD Settings -> Display -> Frame Rate to choose).
 
 
 Updating
 --------
-Install the new VPK over the old one. Your game, saves, settings and
-online account stay put. Saves live in ux0:data/melee-hd/save/;
-back that folder up now and then.
+Install the new VPK over the old one. Your game, saves, settings, button
+layouts and online account stay put (v1.0/v1.1 settings migrate
+automatically). Saves live in ux0:data/melee-hd/save/; back that folder up
+now and then.
 
 
 Have Fun
@@ -51,21 +53,31 @@ Have Fun
 You can tap the menus, fighters and stages on the touch screen.
 Handheld: Square attacks, Cross/Triangle jump, R shields, L grabs. In
 menus Cross confirms and Circle goes back. Press Triangle in Button
-Layout for the Classic (GameCube-style), Competitive or Rear Grab preset.
-PS TV: L2/R2 analog shields, R1 is Grab, L1 light shield (Triangle in
-Button Layout has a Swapped Face preset).
+Layout for the Classic (GameCube-style), Competitive or Rear Grab preset,
+or customize Short Hop, Full Hop, Light Shield Mod, Shield+Jump Grab,
+4-zone rear touch, stick curves, diagonal notches, Tap Jump and Right
+Stick Tilt (with a Live Stick & Trigger Visualizer).
+PS TV: L2/R2 analog shields (with configurable trigger mode and hard-press
+click), R1 is Grab, L1 light shield, and independent P1-P4 layouts (press
+L1/R1 in Button Layout to switch ports).
+Quit a paused match: hold L + R (or L1+R1 / L2+R2 on DS3/DS4) + START.
 Controls in a muddle? Hold START + SELECT while the game starts.
-The game won't start? Hold L + R while it launches for a Safe Start.
-A Safe Start notice appears after a crash or an L + R hold; the next
-start is normal.
+The game won't start? Hold L + R while it launches for a Safe Start
+(bypasses mods, HD textures, 4th core and overclock for one start).
 Pause and press SELECT, or go to Options -> HD SETTINGS, to change
 the picture, rules and controls.
 
-  Online play works between 1.0 and 1.1; older test builds can't
+Mods & HD texture packs: drop skins, custom .hps music or stage/gameplay
+mods into ux0:data/melee-hd/mods/ (or uma0:data/melee-hd/mods/), and
+Dolphin .dds/.png HD texture packs into ux0:data/melee-hd/textures/.
+See MODS.md for details and online rules.
+
+  Online play works between 1.0, 1.1 and 1.2; older test builds can't
   match with them.
 
   Full install guide:  INSTALL.md
   Controls:            CONTROLS.md
+  Mods & HD textures:  MODS.md
   What's new:          CHANGELOG.md
   Known issues:        KNOWN-ISSUES.md
   Bugs and ideas:      https://github.com/CBOC-Vita-Lab/melee-hd/issues

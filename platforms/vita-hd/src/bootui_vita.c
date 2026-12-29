@@ -49,6 +49,7 @@ static void* s_buf[2];
 static SceUID s_blk[2] = { -1, -1 };
 static int s_cur;
 static SceUID s_thread = -1;
+static SceUID s_wake_sema = -1;
 static volatile int s_stop;
 static int s_up;
 static int s_test_run;                 /* an unattended run (boot-scene / debug switches): an error screen must not wait for a button forever */
@@ -57,8 +58,60 @@ static unsigned s_buttons_prev;
 static int s_cache_peak;
 static atomic_int s_art_blocked;
 static atomic_int s_gl_progress_active;
+static atomic_int s_game_ready;
+static atomic_int s_bufs_held;
+static atomic_uint s_game_presents;
 static atomic_int s_back_source;       /* 0 = none, 1 = fallback backdrop.rgba, 2 = full-res 960x544 title.rgba */
 static atomic_flag s_back_lock = ATOMIC_FLAG_INIT;
+
+static void bootui_wake(void)
+{
+    if (s_wake_sema >= 0) (void) sceKernelSignalSema(s_wake_sema, 1);
+}
+
+static void bootui_free_buffers(void)
+{
+    int j;
+    for (j = 0; j < 2; ++j) {
+        if (s_blk[j] >= 0) {
+            sceKernelFreeMemBlock(s_blk[j]);
+            s_blk[j] = -1;
+        }
+        s_buf[j] = NULL;
+    }
+    atomic_store_explicit(&s_bufs_held, 0, memory_order_release);
+}
+
+static int bootui_alloc_buffers(int allow_single)
+{
+    const SceSize size = (BOOTUI_W * BOOTUI_H * 4 + 0x3FFFF) & ~0x3FFFFu;   /* CDRAM blocks come in 256 KiB steps */
+    int i;
+    if (s_buf[0] && (s_buf[1] || allow_single)) return 1;
+    for (i = 0; i < 2; ++i) {
+        SceUID blk;
+        void* base = NULL;
+        int rc;
+        if (s_blk[i] >= 0 && s_buf[i]) continue;
+        blk = sceKernelAllocMemBlock("melee_bootui_fb", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, size, NULL);
+        rc = (blk >= 0) ? sceKernelGetMemBlockBase(blk, &base) : (int) blk;
+        if (blk < 0 || rc < 0 || !base) {
+            if (blk >= 0) sceKernelFreeMemBlock(blk);
+            if (i == 1 && allow_single && s_buf[0]) {
+                melee_vita_log_info("[bootui] display buffer 1: 0x%08X: using single CDRAM buffer", (unsigned) rc);
+                atomic_store_explicit(&s_bufs_held, 1, memory_order_release);
+                return 1;
+            }
+            melee_vita_log_info("[bootui] display buffer %d: 0x%08X: no loading or error screens", i, (unsigned) rc);
+            bootui_free_buffers();
+            return 0;
+        }
+        s_blk[i] = blk;
+        s_buf[i] = base;
+        /* ops_show() overwrites the entire 960x544 framebuffer before displaying it; skip zeroing 4.5 MiB of uncached CDRAM here. */
+    }
+    atomic_store_explicit(&s_bufs_held, 1, memory_order_release);
+    return 1;
+}
 
 static void bootui_sync_art_blocked(int want_blocked)
 {
@@ -146,9 +199,14 @@ static void ops_log(const char* line) { melee_vita_log_info("%s", line); }
 static void ops_show(const uint32_t* px)
 {
     SceDisplayFrameBuf fb;
-    if (!s_buf[0]) return;
+    if (!s_buf[0] && !bootui_alloc_buffers(1)) return;
     bootui_sync_art_blocked(1);   /* block title capture before presenting any BootUI frame */
-    s_cur ^= 1;
+    if (s_buf[1]) {
+        s_cur ^= 1;
+    } else {
+        s_cur = 0;
+        sceDisplayWaitVblankStart();
+    }
     memcpy(s_buf[s_cur], px, (size_t) BOOTUI_W * BOOTUI_H * 4u);   /* one write-only copy from cached memory into the display buffer */
     memset(&fb, 0, sizeof fb);
     fb.size = sizeof fb;
@@ -221,55 +279,61 @@ static const BootUiOps k_ops = { ops_now, ops_show, ops_buttons, ops_sleep, ops_
 static int screen_thread(SceSize args, void* argp)
 {
     int was_owned = 1, backdrop_tried = 0;
+    unsigned presents_at_release = 0;
     (void) args; (void) argp;
     while (!s_stop) {
-        const int owned_now = bootui_ctl_owned();
+        const unsigned presents_before = atomic_load_explicit(&s_game_presents, memory_order_acquire);
+        int owned_now = bootui_ctl_owned();
         if (owned_now) {
             bootui_sync_art_blocked(1);   /* block title capture before bootui_ctl_tick() can present a newly-owned frame */
             if (!was_owned && atomic_load(&s_back_source) < 2) (void) bootui_try_load_backdrop();
         }
-        was_owned = owned_now;
         bootui_ctl_tick();
         if (!backdrop_tried && owned_now) {   /* once, with the first frame already on screen */
             backdrop_tried = 1;
             (void) bootui_try_load_backdrop();
         }
-        bootui_sync_art_blocked((bootui_ctl_owned() || atomic_load(&s_gl_progress_active)) ? 1 : 0);   /* no title capture while a loading/error screen holds the display */
-        if (!bootui_ctl_owned()) sceKernelDelayThread(50 * 1000);   /* watching for a stall/error: no need to run often */
+        owned_now = bootui_ctl_owned();
+        if (was_owned && !owned_now) {
+            presents_at_release = presents_before;
+        }
+        was_owned = owned_now;
+        bootui_sync_art_blocked((owned_now || atomic_load(&s_gl_progress_active)) ? 1 : 0);   /* no title capture while a loading/error screen holds the display */
+        if (!owned_now) {
+            if ((s_buf[0] || s_buf[1]) && atomic_load_explicit(&s_game_ready, memory_order_acquire) &&
+                atomic_load_explicit(&s_game_presents, memory_order_acquire) != presents_at_release) {
+                /* Wait 2 vblanks after GXM/GL has presented so SceDisplay has finished scanning BootUI's framebuffer, then reclaim 4.5 MiB CDRAM. */
+                sceDisplayWaitVblankStart();
+                sceDisplayWaitVblankStart();
+                if (!bootui_ctl_owned()) {
+                    bootui_free_buffers();
+                    melee_vita_log_info("[bootui] reclaimed 4.5 MiB display CDRAM after game takeover");
+                }
+            }
+            if (!bootui_ctl_owned()) {
+                /* Sleep on semaphore with 250 ms timeout once CDRAM is freed (< 0.5 s suspend/resume gap guard in bootui_ctl.c). */
+                const SceUInt wait_us = (s_buf[0] || s_buf[1]) ? (50u * 1000u) : (250u * 1000u);
+                if (s_wake_sema >= 0) {
+                    SceUInt to = wait_us;
+                    (void) sceKernelWaitSema(s_wake_sema, 1, &to);
+                } else {
+                    sceKernelDelayThread(wait_us);
+                }
+            }
+        }
     }
     bootui_sync_art_blocked(0);
     return 0;
 }
 
-static void bootui_free_buffers(void)
-{
-    int j;
-    for (j = 0; j < 2; ++j) {
-        if (s_blk[j] >= 0) {
-            sceKernelFreeMemBlock(s_blk[j]);
-            s_blk[j] = -1;
-        }
-        s_buf[j] = NULL;
-    }
-}
-
 void melee_bootui_start(void)
 {
     BootUiConfig cfg;
-    const SceSize size = (BOOTUI_W * BOOTUI_H * 4 + 0x3FFFF) & ~0x3FFFFu;   /* CDRAM blocks come in 256 KiB steps */
-    int i;
     if (s_up) return;
     s_test_run = melee_cfg_get("MELEE_BOOT_SCENE") != NULL || melee_cfg_get("MELEE_DEBUG_VS") != NULL || melee_cfg_int("MELEE_KEEP_AWAKE", 0) != 0;
     if (melee_cfg_int("MELEE_BOOTUI", 1) == 0) { melee_vita_log_info("[bootui] off (MELEE_BOOTUI=0): no loading or error screens"); return; }
-    for (i = 0; i < 2; ++i) {
-        s_blk[i] = sceKernelAllocMemBlock("melee_bootui_fb", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, size, NULL);
-        if (s_blk[i] < 0 || sceKernelGetMemBlockBase(s_blk[i], &s_buf[i]) < 0) {
-            melee_vita_log_info("[bootui] display buffer %d: 0x%08X: no loading or error screens", i, (unsigned) s_blk[i]);
-            bootui_free_buffers();
-            return;
-        }
-        /* ops_show() overwrites the entire 960x544 framebuffer before displaying it; skip zeroing 4.5 MiB of uncached CDRAM here. */
-    }
+    if (!bootui_alloc_buffers(0)) return;
+    s_wake_sema = sceKernelCreateSema("melee_bootui_w", 0, 0, 1, NULL);
     (void) bootui_try_load_backdrop();
     bootui_ctl_defaults(&cfg);
     { const int v = melee_cfg_int("MELEE_BOOT_HINT", 90); cfg.hint_after_s = v > 0 ? (double) v : 1e9; }
@@ -286,6 +350,10 @@ void melee_bootui_start(void)
         if (s_thread >= 0) {
             sceKernelDeleteThread(s_thread);
             s_thread = -1;
+        }
+        if (s_wake_sema >= 0) {
+            sceKernelDeleteSema(s_wake_sema);
+            s_wake_sema = -1;
         }
         bootui_ctl_shutdown();
         bootui_free_buffers();
@@ -322,13 +390,19 @@ void melee_bootui_game_ready(void)
     static int said;
     if (!s_up) return;
     if (!said) { said = 1; melee_vita_log_info("[bootui] game ready at +%u ms", (unsigned) (sceKernelGetProcessTimeWide() / 1000u)); }
+    atomic_store_explicit(&s_game_ready, 1, memory_order_release);
     bootui_ctl_game_ready();
+    bootui_wake();
 }
 
 int melee_bootui_present_filter(void)
 {
     const int dropped = s_up ? bootui_ctl_present_filter() : 0;
-    if (!dropped) melee_launch_guard_frame();   /* a picture really shown: the launch guard clears after the first few hundred */
+    if (!dropped) {
+        melee_launch_guard_frame();   /* a picture really shown: the launch guard clears after the first few hundred */
+        atomic_fetch_add_explicit(&s_game_presents, 1u, memory_order_release);
+        if (atomic_load_explicit(&s_bufs_held, memory_order_relaxed)) bootui_wake();
+    }
     return dropped;
 }
 int melee_bootui_owned(void) { return s_up ? bootui_ctl_owned() : 0; }
@@ -364,6 +438,7 @@ int melee_bootui_error(int err, const char* detail, int can_continue)
         const int counted = err == BUI_ERR_FATAL || err == BUI_ERR_OUT_OF_MEMORY;
         int answer;
         if (!counted) melee_launch_guard_hold(1);   /* (PS button and close, copy the game, start again: a normal start) */
+        bootui_wake();
         answer = bootui_ctl_error(err, detail, can_continue, s_test_run ? 4.0 : 600.0);
         /* the player chose Exit (or no answer came): that is not a start that failed; a real fatal error or running out of memory stays counted */
         if (!counted) {

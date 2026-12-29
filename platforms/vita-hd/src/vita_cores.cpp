@@ -587,10 +587,11 @@ static int CoresMaskTable(MeleeRole role) {
         if (gSwitches.clockCore) return ClockMask(gSwitches);
         return (gSwitches.helperCores || gSwitches.core0Alone) ? kUser1 : 0;
     case MELEE_ROLE_AUDIO_MIX:
-        // The mixer (prio -12, 3-4 ms a picture with four fighters and items) preempts whatever shares its core.  With the fourth core the back end (core 1)
-        // is the light one since GXV_BE_PREP, and the front end (core 2) the one that runs over: on the console (22 Dec, FoD 4P + items) the move to core 1
-        // took late pictures from 53 to 15 a match, 58.9 -> 59.8 fps, no underrun.  Without the fourth core the back end does all its own work: core 2 as before.
-        // audio_mix_core=0|1|2 (test builds) overrides; core3_audio_mix=1 was as good for the pictures but held the game's interrupt lock for up to 4 ms.
+        // The mixer (prio -12, 2-3 ms a picture with four fighters and items) preempts whatever shares its core.
+        // On 4-core, Core 1 (vgx-back) has slack on most stages while skin/dprep/audio-out run on Core 3.
+        // On 3-core, draw-heavy stages like FoD 4P saturate Core 1 (~15.3 ms BE), while Core 2 (vgx-front) has
+        // more headroom (~11-12 ms); pinning audio-mix to Core 2 on 3-core prevents Core 1 from tipping over 16.6 ms.
+        // audio_mix_core=0|1|2 (test builds) and GXV_HELPER_CORE still override.
         if (gAudioMixCore >= 0) return kUser0 << gAudioMixCore;
         if (gSwitches.helperCore) return HelpersMaskFor(role);
         return (gSwitches.helperCores || gSwitches.core0Alone) ? (melee_cores_fourth_available() ? kUser1 : kUser2) : 0;
@@ -600,6 +601,12 @@ static int CoresMaskTable(MeleeRole role) {
         // explicit GXV_HELPER_CORE=1|2 or mask_<role> still overrides.
         if (gSwitches.helperCore) return HelpersMaskFor(role);
         return (gSwitches.helperCores || gSwitches.core0Alone) ? kUser1 : 0;
+#ifdef MELEE_HD_BACKEND_GXM
+    case MELEE_ROLE_SKIN:
+        // On 4-core, skin/dprep uses Core 3 via place_self; on 3-core (or if Core 3 is lost on resume),
+        // float across Cores 1+2 (HelpersMaskFor) so dprep doesn't stack on top of Core 1's vgx-back on 650+ draw stages.
+        return HelpersMaskFor(role);
+#endif
     case MELEE_ROLE_MOVIE_READ:
         if (gSwitches.helperCore) return HelpersMaskFor(role);
         return (gSwitches.helperCores || gSwitches.core0Alone) ? kUser2 : 0;
@@ -623,6 +630,14 @@ int melee_cores_fourth_usable(void) {
 }
 
 int melee_cores_fourth_available(void) { return gProven.load(std::memory_order_acquire) == 1 ? 1 : 0; }
+
+int melee_cores_dprep_allow_3core(void) {
+#ifdef MELEE_HD_BACKEND_GXM
+    return 1;
+#else
+    return 0;
+#endif
+}
 
 int melee_cores_place_self(MeleeRole role) {
     melee_fpu_thread_init();

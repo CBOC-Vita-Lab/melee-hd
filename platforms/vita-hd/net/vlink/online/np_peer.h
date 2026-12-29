@@ -35,19 +35,21 @@ struct Candidate {
 };
 
 struct PunchConfig {
-    uint32_t intervalMs;        // between probe rounds (natneg: 700)
+    uint32_t intervalMs;        // between probe rounds after initial burst (natneg: 500-700)
+    uint32_t fastIntervalMs;    // initial fast hole-punch burst interval (180 ms, VitAdhoc cadence)
+    uint32_t fastDurationMs;    // how long the fast burst runs (2000 ms) before relaxing to intervalMs
     uint32_t timeoutMs;         // no confirmed path after this: needs relay
     uint32_t hopelessTimeoutMs; // the same when PunchPossible() says it cannot work (two symmetric NATs)
     uint32_t localGraceMs;      // after a public path confirmed first, wait this long for a local one
     uint32_t lingerMs;          // keep probing the chosen path this long after connecting (until the other side confirms too)
     uint32_t confirmGraceMs;    // connected is reported at the latest this long after our own confirmation
-    uint32_t keepaliveMs;       // idle send interval (keeps NAT mappings and the loss detector alive)
+    uint32_t keepaliveMs;       // idle send interval (50 ms prevents 802.11 PSM DTIM sleep; 0 extra traffic at 60 Hz)
     uint32_t staleMs;           // nothing received for this long: probe every candidate again (NAT rebinding, brief outage)
     uint32_t lostMs;            // nothing received for this long: the peer is lost
-    bool symmetricRelay;        // a symmetric NAT on either side goes straight to NEEDS_RELAY after hopelessTimeoutMs (the policy for when a relay exists)
+    bool symmetricRelay;        // a symmetric NAT on either side goes straight to NEEDS_RELAY after hopelessTimeoutMs
     PunchConfig()
-        : intervalMs(500), timeoutMs(8000), hopelessTimeoutMs(1200), localGraceMs(300), lingerMs(5000), confirmGraceMs(1500),
-          keepaliveMs(2000), staleMs(3000), lostMs(25000), symmetricRelay(false) {}
+        : intervalMs(500), fastIntervalMs(180), fastDurationMs(2000), timeoutMs(8000), hopelessTimeoutMs(1200), localGraceMs(300), lingerMs(5000), confirmGraceMs(1500),
+          keepaliveMs(50), staleMs(3000), lostMs(25000), symmetricRelay(false) {}
 };
 
 struct PeerParams {
@@ -95,8 +97,9 @@ public:
     void Tick();
 
     // A datagram from the socket (`via` = the relay server it came from, set when the controller unwrapped a ChannelData message
-    // and `from` is that server). True when it was an authentic packet of this peer.
-    bool OnPacket(const Addr& from, const uint8_t* data, size_t len, bool viaRelay = false);
+    // and `from` is that server). `arrivalUs` = optional monotonic arrival timestamp in microseconds (0 = read env_->NowUs()).
+    // True when it was an authentic packet of this peer.
+    bool OnPacket(const Addr& from, const uint8_t* data, size_t len, bool viaRelay = false, uint64_t arrivalUs = 0);
 
     // One VLink frame (<= kMaxFrame bytes). False when no path is confirmed or the frame is too big.
     bool SendFrame(const void* data, size_t len);
@@ -154,9 +157,13 @@ private:
     void SendPunch(const Candidate& to, bool ack);
     void SendRaw(const Candidate& to, const uint8_t* pkt, size_t len);
     void ProbeRound();
+    void ProbeDirect(bool sendDirectPing);
+    void SendDirectPing(const Candidate& to, uint64_t now);
+    bool HasDirectCandidate() const;
     bool OnPunch(const Addr& from, const uint8_t* d, size_t n, bool viaRelay);
-    bool OnSecure(const Addr& from, const uint8_t* d, size_t n, bool viaRelay);
+    bool OnSecure(const Addr& from, const uint8_t* d, size_t n, bool viaRelay, uint64_t arrivalUs);
     bool SendSecure(uint8_t type, const uint8_t* plain, size_t len);
+    bool SendSecureTo(const Candidate& to, uint8_t type, const uint8_t* plain, size_t len);
     void Connect();
     Candidate CandidateFor(const Addr& from, bool viaRelay) const;
     void EnterPunching();
@@ -175,6 +182,9 @@ private:
     uint32_t rxTop_;
     uint64_t rxBits_;
     uint64_t startedAt_, nextProbe_, connectedAt_, lastRx_, lastTx_, confirmedAt_, localDeadline_;
+    uint64_t upgradeUntil_, nextUpgradeProbe_, nextDirectKa_;   // direct P2P upgrade race while connected via TURN relay
+    Addr directProbeAddr_;                                      // target of in-flight authenticated direct kCtrlPing probe
+    uint64_t directProbeTagUs_, directProbeSentMs_;             // tag echoed by direct kCtrlPong to prove bidirectional direct path
     bool rxSinceCredit_;   // a packet was heard since the last local-stall credit (CreditLocalStall gives one credit per packet heard)
     bool pathChosen_, stale_, closeSent_;
     // measurements

@@ -17,16 +17,21 @@
 #endif
 
 #define OPT_MAGIC 0x3150444Du /* 'MDP1' */
-#define OPT_VERSION 3u   /* 3: msaa_user is real (v1.0.0 wrote version 2 with that byte reserved = 0) */
+#define OPT_VERSION 4u   /* 4: v1.2 48-byte MeleeOptions (v1..v3 were 32 bytes; migrated cleanly below) */
+#define OPT_V3_OPTS_BYTES 32u
+#define OPT_V3_LEGACY_FIELDS 29u /* offsets 0..28 before v3 reserved[3] */
 #define CFG_MAX 48
 
 typedef struct { uint32_t magic, version; MeleeOptions opts; uint32_t check; } OptFile;
-/* settings.bin layout: new fields take reserved bytes, the struct never grows (frame_rate was reserved[0]) */
-_Static_assert(sizeof(MeleeOptions) == 32, "MeleeOptions is settings.bin's on-disk layout");
+typedef struct { uint32_t magic, version; uint8_t opts[OPT_V3_OPTS_BYTES]; uint32_t check; } OptFileV3;
+_Static_assert(sizeof(MeleeOptions) == 48, "MeleeOptions v4 is settings.bin's on-disk layout");
+_Static_assert(sizeof(OptFileV3) == 44, "v1..v3 settings.bin on-disk size (8 hdr + 32 opts + 4 check)");
+_Static_assert(sizeof(OptFile) == 60, "v4 settings.bin on-disk size (8 hdr + 48 opts + 4 check)");
 
 static MeleeOptions s_opts;
 static MeleeOptions s_boot_opts;
 static int s_loaded;
+static int s_cfg_loaded;
 static int s_boot_perf = -1;
 static int s_boot_edge_aa = -1;
 static int s_edge_live_pushed;
@@ -47,6 +52,25 @@ static void controls_defaults(MeleeOptions* o)
     o->rumble = 6;
 }
 
+/* v1.2 (settings.bin v4) defaults: applied on fresh install and when migrating v1..v3 files. */
+static void v4_defaults(MeleeOptions* o)
+{
+    o->stick_curve = 0;
+    o->cstick_deadzone = 4;
+    o->cstick_reach = 5;
+    o->stick_diag_notch = 0;
+    o->trigger_mode = 0;
+    o->trigger_hard_press = 175;
+    o->rear_debounce = 2;
+    o->extra_pads = 0;
+    o->tap_jump = 1;
+    o->rstick_mode = 0;
+    o->net_delay = 0;
+    o->low_lag_drain = 1;
+    o->shield_jump_grab = 0;
+    memset(o->reserved, 0, sizeof(o->reserved));
+}
+
 void melee_options_defaults(MeleeOptions* o)
 {
     memset(o, 0, sizeof(*o));
@@ -63,14 +87,19 @@ void melee_options_defaults(MeleeOptions* o)
     o->performance_mode = 0;
     o->camera_zoom = 100;
     controls_defaults(o);
+    v4_defaults(o);
+}
+
+static uint32_t check_bytes(const uint8_t* p, size_t len, uint32_t version)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; ++i) h = (h ^ p[i]) * 16777619u;
+    return h ^ version;
 }
 
 static uint32_t check_of(const OptFile* f)
 {
-    const uint8_t* p = (const uint8_t*) &f->opts;
-    uint32_t h = 2166136261u;
-    for (size_t i = 0; i < sizeof(f->opts); ++i) h = (h ^ p[i]) * 16777619u;
-    return h ^ f->version;
+    return check_bytes((const uint8_t*) &f->opts, sizeof(f->opts), f->version);
 }
 
 static void sanitize(MeleeOptions* o)
@@ -110,6 +139,23 @@ static void sanitize(MeleeOptions* o)
     if (o->camera_zoom == 0) o->camera_zoom = 100;
     if (o->camera_zoom < 85) o->camera_zoom = 85;
     if (o->camera_zoom > 135) o->camera_zoom = 135;
+    /* v1.2 (settings.bin v4) sanitization */
+    if (o->stick_curve > 3) o->stick_curve = 0;
+    if (o->cstick_deadzone < 1 || o->cstick_deadzone > 10) o->cstick_deadzone = 4;
+    if (o->cstick_reach < 1 || o->cstick_reach > 10) o->cstick_reach = 5;
+    if (o->stick_diag_notch > 2) o->stick_diag_notch = 0;
+    if (o->trigger_mode > 2) o->trigger_mode = 0;
+    if (o->trigger_hard_press == 0) o->trigger_hard_press = 175;
+    if (o->trigger_hard_press < 120) o->trigger_hard_press = 120;
+    if (o->trigger_hard_press > 240) o->trigger_hard_press = 240;
+    if (o->rear_debounce == 0) o->rear_debounce = 2;
+    if (o->rear_debounce > 3) o->rear_debounce = 3;
+    if (o->extra_pads > 2) o->extra_pads = 0;
+    if (o->tap_jump > 1) o->tap_jump = 1;
+    if (o->rstick_mode > 1) o->rstick_mode = 0;
+    if (o->net_delay > 6) o->net_delay = 6;
+    if (o->low_lag_drain > 1) o->low_lag_drain = 1;
+    if (o->shield_jump_grab > 2) o->shield_jump_grab = 0;
 }
 
 /* HD Settings: the edge smoothing strength 1..10 in per mille (lower = more edges smoothed); 6 is the default (125 FXAA fallback, 100 fast present). */
@@ -143,7 +189,13 @@ static void auto60_env(const MeleeOptions* o)
     setenv("GXV_HUD_NATIVE", "1", 0);
     setenv("GXV_SHARPEN_CAS", "1", 0);
     setenv("GXV_AUTOQ", "0", 0);
+#ifdef MELEE_HD_BACKEND_GXM
+    /* Direct-GXM: hardware 2x/4x MSAA resolves in-tile directly to the display surface (0 ms present pass).
+     * Keep EdgeAA for MSAA=Off (1x) or explicit GXV_EDGE_WITH_MSAA=1 override. */
+    setenv("GXV_EDGE_WITH_MSAA", "0", 0);
+#else
     setenv("GXV_EDGE_WITH_MSAA", "1", 0);
+#endif
     setenv("MELEE_COSMETIC_DYN_30HZ", "0", 0);
     setenv("MELEE_REFRACT_GHOST", "0", 0);
     setenv("MELEE_4P_LEAN_SPEC", "0", 0);
@@ -158,7 +210,11 @@ static void max_quality_env(const MeleeOptions* o)
     setenv("GXV_HUD_NATIVE", "1", 0);
     setenv("GXV_SHARPEN_CAS", "1", 0);
     setenv("GXV_AUTOQ", "0", 0);
+#ifdef MELEE_HD_BACKEND_GXM
+    setenv("GXV_EDGE_WITH_MSAA", "0", 0);
+#else
     setenv("GXV_EDGE_WITH_MSAA", "1", 0);
+#endif
     setenv("MELEE_COSMETIC_DYN_30HZ", "0", 0);
     setenv("MELEE_REFRACT_GHOST", "0", 0);
     setenv("MELEE_4P_LEAN_SPEC", "0", 0);
@@ -333,6 +389,7 @@ int melee_options_release_cfg_allowed(const char* key)
         "MELEE_DPREP",              /* draw_prep.c (getenv): 0 = fighters' matrices are not prepared on the fourth core */
         "GXV_NO_PLAY_COMPILE_STOP", /* vgx_backend_gl.cpp (getenv): 1 = defer in-play uncached compiles off the render thread, 0 = legacy blocking */
         "MELEE_SAFE_START",         /* launch_guard.c: 1 = this start is a Safe Start, 0 = no launch guard */
+        "MELEE_MODS",               /* disc.c: 0 = skip scanning mods/ and overlay/ (Safe Start / manual bypass) */
     };
     if (key == NULL) return 0;
     for (size_t i = 0; i < sizeof(k_allow) / sizeof(k_allow[0]); ++i)
@@ -382,6 +439,7 @@ static void load_config_txt(void)
     FILE* f = fopen(MELEE_OPTIONS_CONFIG_PATH, "r");
     char line[256];
     if (!f) return;
+    s_cfg_loaded = 1;
     while (fgets(line, sizeof(line), f)) {
         char* eq;
         char* nl = strpbrk(line, "\r\n");
@@ -401,9 +459,9 @@ static void load_config_txt(void)
         if (melee_options_release_cfg_env(line) && eq[1] != '\0') setenv(line, eq + 1, 1);   /* `KEY=` = unset */
 #else
         melee_cfg_set(line, eq + 1);
-        /* MELEE_* keys are also the game's own getenv switches (GXV_* the renderer's, MLH_* the net layer's):
+        /* MELEE_* keys are also the game's own getenv switches (GXV_* / GXM_* the renderer's, MLH_* the net layer's):
          * the console has no environment, so a test config.txt provides it */
-        if ((!strncmp(line, "MELEE_", 6) || !strncmp(line, "GXV_", 4) || !strncmp(line, "MLH_", 4) || !strncmp(line, "HDNET_", 6) || !strncmp(line, "HDSVC_", 6)) && eq[1] != '\0')   /* `KEY=` = unset */
+        if ((!strncmp(line, "MELEE_", 6) || !strncmp(line, "GXV_", 4) || !strncmp(line, "GXM_", 4) || !strncmp(line, "MLH_", 4) || !strncmp(line, "HDNET_", 6) || !strncmp(line, "HDSVC_", 6)) && eq[1] != '\0')   /* `KEY=` = unset */
             setenv(line, eq + 1, 1);
         if (!strcmp(line, "MELEE_HTTPS_SELFTEST"))
             setenv("MLH_NET_SELFTEST", eq + 1, 0);
@@ -422,27 +480,41 @@ static int s_restore_bak;   /* settings.bin is missing and s_opts came from .bak
 
 static int load_options_file(const char* path, MeleeOptions* dst)
 {
-    OptFile f;
+    uint8_t raw[sizeof(OptFile)];
+    uint32_t magic = 0, version = 0;
     long long size = 0;
-    const int r = melee_read3(path, &f, sizeof(f), &size);
+    const int r = melee_read3(path, raw, sizeof(raw), &size);
     if (r != MELEE_READ_OK) return r;
-    if (size < (long long) sizeof(f) || f.magic != OPT_MAGIC || f.check != check_of(&f)) return OPT_DAMAGED;
-    if (f.version == OPT_VERSION) {
+    if (size < (long long) sizeof(OptFileV3)) return OPT_DAMAGED;
+    memcpy(&magic, raw, 4);
+    memcpy(&version, raw + 4, 4);
+    if (magic != OPT_MAGIC) return OPT_DAMAGED;
+    if (version == OPT_VERSION) {
+        OptFile f;
+        if (size < (long long) sizeof(OptFile)) return OPT_DAMAGED;
+        memcpy(&f, raw, sizeof(f));
+        if (f.check != check_of(&f)) return OPT_DAMAGED;
         *dst = f.opts;
-    } else if (f.version == 2u) {
-        /* v1.0.0's settings.bin: msaa_user did not exist (a zero byte), so Max Quality would turn the player's Off / 2x into 4x.  Whatever
-         * multisampling the file holds is what that player ran with: keep it as their own choice. */
-        *dst = f.opts;
-        dst->msaa_user = 1;
-    } else if (f.version == 1u) {
-        /* settings.bin of version 1 (before the controls options): keep what it holds, controls take their defaults */
-        *dst = f.opts;
-        controls_defaults(dst);
-        dst->msaa_user = 1;
-    } else {
-        return OPT_DAMAGED;
+        return MELEE_READ_OK;
     }
-    return MELEE_READ_OK;
+    if (version == 3u || version == 2u || version == 1u) {
+        OptFileV3 f3;
+        memcpy(&f3, raw, sizeof(f3));
+        if (f3.check != check_bytes(f3.opts, sizeof(f3.opts), f3.version)) return OPT_DAMAGED;
+        melee_options_defaults(dst);
+        memcpy(dst, f3.opts, OPT_V3_LEGACY_FIELDS);
+        v4_defaults(dst);
+        if (version == 2u) {
+            /* v1.0.0's settings.bin: msaa_user did not exist (zero byte); keep player's MSAA as explicit choice. */
+            dst->msaa_user = 1;
+        } else if (version == 1u) {
+            /* settings.bin v1 (before controls options): keep what it holds, controls take defaults. */
+            controls_defaults(dst);
+            dst->msaa_user = 1;
+        }
+        return MELEE_READ_OK;
+    }
+    return OPT_DAMAGED;
 }
 
 /* Fills s_opts (which holds the defaults) from settings.bin, a complete .tmp (newer) or .bak.  MELEE_READ_CANNOT changes nothing, on the card or in s_opts. */
@@ -480,9 +552,18 @@ void melee_options_report(void)
     int asks = 0;
     while (s_unread) {
         if (!melee_read3_ask(BUI_ERR_SAVE_READ, MELEE_HD_SETTINGS, &asks)) return;   /* (defaults for this run; the file stays) */
+        melee_options_defaults(&s_opts);
         if (read_settings() == MELEE_READ_OK) {
+            int cfg_mb = 0;
             s_unread = 0;
             sanitize(&s_opts);
+            /* RISK 7 recovery: if config.txt was also unreadable at boot, re-load it now so cache_mb and recovery switches take effect. */
+            if (!s_cfg_loaded) load_config_txt();
+            if (cfg_cache_mb_override(&cfg_mb)) {
+                melee_vita_log_info("disc cache: config.txt override cache_mb=%d MiB after settings recovery (runtime only; settings.bin untouched)", cfg_mb);
+            } else {
+                melee_vita_log_info("disc cache: recovered settings.bin cache_mb=%u MiB", (unsigned) s_opts.cache_mb);
+            }
             s_boot_opts = s_opts;
         }
     }
@@ -530,9 +611,11 @@ void melee_options_load(void)
     s_loaded = 1;
 }
 
-/* the platform's live hooks (widescreen.c; vgx_backend_gl.cpp live edge AA — weak so unit tests without vgx still link) */
+/* the platform's live hooks (widescreen.c; vgx_backend_gl/gxm live edge AA; netcode delay & drain — weak so unit tests link) */
 extern void pc_widescreen_set_mode(int mode);
 extern void vgx_set_edge_aa_live(int on, int strength_1_to_10) __attribute__((weak));
+extern void pc_net_set_manual_delay(int frames) __attribute__((weak));
+extern void melee_vita_set_low_lag_drain(int on) __attribute__((weak));
 
 void melee_options_apply(void)
 {
@@ -543,6 +626,8 @@ void melee_options_apply(void)
             s_edge_live_pushed = 1;
         }
     }
+    if (pc_net_set_manual_delay != NULL) pc_net_set_manual_delay((int) s_opts.net_delay);
+    if (melee_vita_set_low_lag_drain != NULL) melee_vita_set_low_lag_drain(s_opts.low_lag_drain != 0 ? 1 : 0);
 }
 
 const MeleeOptions* melee_options_get(void)
@@ -610,3 +695,37 @@ int melee_options_unlock_all_enabled(void)
 {
     return s_net_lock ? s_net_unlock_all : melee_options_get()->unlock_all != 0;
 }
+
+extern bool pc_net_active(void) __attribute__((weak));
+extern bool pc_net_deterministic(void) __attribute__((weak));
+
+static int options_net_active(void)
+{
+    return s_net_lock != 0 ||
+           (pc_net_active != NULL && pc_net_active()) ||
+           (pc_net_deterministic != NULL && pc_net_deterministic());
+}
+
+int melee_options_stick_curve(void) { return (int) melee_options_get()->stick_curve; }
+int melee_options_cstick_deadzone(void) { return (int) melee_options_get()->cstick_deadzone; }
+int melee_options_cstick_reach(void) { return (int) melee_options_get()->cstick_reach; }
+int melee_options_stick_diag_notch(void) { return (int) melee_options_get()->stick_diag_notch; }
+int melee_options_trigger_mode(void) { return (int) melee_options_get()->trigger_mode; }
+int melee_options_trigger_hard_press(void) { return (int) melee_options_get()->trigger_hard_press; }
+int melee_options_rear_debounce(void) { return (int) melee_options_get()->rear_debounce; }
+int melee_options_extra_pads(void) { return (int) melee_options_get()->extra_pads; }
+int melee_options_tap_jump(void) { return options_net_active() ? 1 : (melee_options_get()->tap_jump != 0); }
+int melee_options_rstick_mode(void) { return options_net_active() ? 0 : (int) melee_options_get()->rstick_mode; }
+int melee_options_net_delay(void) { return (int) melee_options_get()->net_delay; }
+void melee_options_sync_net_delay(int delay)
+{
+    MeleeOptions next;
+    if (delay < 0) delay = 0;
+    if (delay > 6) delay = 6;
+    next = *melee_options_get();
+    if (next.net_delay == (uint8_t) delay) return;
+    next.net_delay = (uint8_t) delay;
+    melee_options_set(&next);
+}
+int melee_options_low_lag_drain(void) { return melee_options_get()->low_lag_drain != 0; }
+int melee_options_shield_jump_grab(void) { return (int) melee_options_get()->shield_jump_grab; }

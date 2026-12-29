@@ -148,4 +148,13 @@ GXV_FS_HALF=1 "$T/vgx_tevfold"
 echo "== front end: uniform blocks kept by content, tables in drawing order (GXV_FE_KEEP, GXV_FE_ORDER)"
 g++ -O2 -std=gnu++17 -I"$REPO/vgx/vgx/src" "$REPO/vgx/tests/vgx_fe_keep.cpp" -o "$T/vgx_fe_keep"
 "$T/vgx_fe_keep"
+echo "== v1.2 community bug fixes & Kongo Cloaking sub-rect math"
+gcc $CF tests/v12_bugs_test.c -lm -o "$T/v12_bugs_test"
+"$T/v12_bugs_test"
+echo "== PS TV per-port Restore Defaults & Edge Smoothing MSAA gating"
+mkdir -p "$T/pstvroot"
+gcc $CF -DMELEE_HD_BACKEND_GXM=1 -DMELEE_HD_ROOT="\"$T/pstvroot\"" -I"$REPO/vgx/include" -I"$REPO/extern/aurora/include" -I"$REPO/src" -DTARGET_PC=1 \
+    -include stdint.h -include stdbool.h -include dolphin/types.h \
+    tests/hdset_pstv_restore_test.c src/hdset.c src/options.c tests/stubs/log_stub.c -o "$T/hdset_pstv_restore_test"
+"$T/hdset_pstv_restore_test"
 echo "all host tests passed"

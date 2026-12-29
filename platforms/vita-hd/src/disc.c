@@ -27,6 +27,12 @@
 #define DISC_RESUME_WINDOW_US UINT64_C(10000000)
 #define OVERLAY_MAX 2048u      /* overlay files listed at mount */
 #define OVERLAY_DEPTH 6
+#define OVERLAY_FD_CACHE 8
+#define OVERLAY_DAT_WARN_BYTES (4u * 1024u * 1024u)
+#define OVERLAY_MIN_XFER 32u   /* DVD_MIN_TRANSFER_SIZE: 32-byte rounded tail reads are zero-padded */
+#define OVERLAY_MAX_FILE_SIZE 0x7FFFFFE0u /* keeps OSRoundUp32B(size) within signed 32-bit DVD sizes */
+#define OVERLAY_HASH_BUF_BYTES (128u * 1024u)
+#define OVERLAY_SKIP_LOG_CAP 8u
 
 enum {
     MELEE_DISC_ERR_OK = 0,
@@ -133,10 +139,26 @@ static unsigned retry_delay_ms(int attempt)
     return 400u;
 }
 
-/* Overlay files, listed once: the key is the lower-case path below the overlay folder. */
-typedef struct { uint32_t hash; char* key; char* host; uint32_t size; } OverlayFile;
+/* Overlay / drop-in mod files, listed once: the key is the lower-case disc path (no leading slash). */
+typedef struct {
+    uint32_t hash;
+    char* key;
+    char* host;
+    uint32_t size;
+    uint8_t mod_class;
+    uint8_t source_prio;
+    uint8_t auto_mapped;
+} OverlayFile;
 static OverlayFile* s_ov;
 static uint32_t s_ov_count;
+static int s_mod_class = MELEE_MOD_NONE;
+static uint32_t s_gameplay_mod_hash;
+static int s_gameplay_mod_hash_ready;
+static uint32_t s_ov_skip_logged;
+static struct { int32_t ov; mio_fd fd; uint32_t tick; uint32_t refs; uint32_t epoch; int retired; } s_ov_fd[OVERLAY_FD_CACHE];
+static uint32_t s_ov_fd_tick;
+static uint32_t s_ov_epoch;
+static int s_ov_fd_inited;
 static void overlay_free(void);
 
 static uint32_t be32(const uint8_t* p) { return ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16) | ((uint32_t) p[2] << 8) | p[3]; }
@@ -990,16 +1012,218 @@ uint8_t* melee_disc_read_dol(uint32_t* size_out)
     return dol;
 }
 
+static void overlay_fd_ensure_init(void)
+{
+    if (!s_lock_ready) { mt_mutex_init(&s_fd_lock); s_lock_ready = 1; }
+    if (!s_ov_fd_inited) {
+        int i;
+        memset(s_ov_fd, 0, sizeof(s_ov_fd));
+        for (i = 0; i < OVERLAY_FD_CACHE; ++i) { s_ov_fd[i].ov = -1; s_ov_fd[i].fd = -1; }
+        s_ov_fd_tick = 0;
+        s_ov_epoch = disc_resume_epoch();
+        s_ov_fd_inited = 1;
+    }
+}
+
+static void overlay_fd_close_all(void)
+{
+    mio_fd close_list[OVERLAY_FD_CACHE];
+    int i, nclose = 0;
+    if (!s_ov_fd_inited) return;
+    mt_mutex_lock(&s_fd_lock);
+    for (i = 0; i < OVERLAY_FD_CACHE; ++i) {
+        if (s_ov_fd[i].fd >= 0) close_list[nclose++] = s_ov_fd[i].fd;
+        s_ov_fd[i].ov = -1;
+        s_ov_fd[i].fd = -1;
+        s_ov_fd[i].tick = 0;
+        s_ov_fd[i].refs = 0;
+        s_ov_fd[i].epoch = 0;
+        s_ov_fd[i].retired = 0;
+    }
+    s_ov_fd_tick = 0;
+    s_ov_epoch = disc_resume_epoch();
+    mt_mutex_unlock(&s_fd_lock);
+    for (i = 0; i < nclose; ++i) mio_close(close_list[i]);
+}
+
 static void overlay_free(void)
 {
     uint32_t i;
+    overlay_fd_close_all();
+    if (s_lock_ready) mt_mutex_lock(&s_fd_lock);
     for (i = 0; i < s_ov_count; ++i) { free(s_ov[i].key); free(s_ov[i].host); }
     free(s_ov);
     s_ov = NULL;
     s_ov_count = 0;
+    s_mod_class = MELEE_MOD_NONE;
+    s_gameplay_mod_hash = 0u;
+    s_gameplay_mod_hash_ready = 0;
+    s_ov_skip_logged = 0u;
+    if (s_lock_ready) mt_mutex_unlock(&s_fd_lock);
 }
 
-static void overlay_scan(const char* host_dir, const char* rel, int depth)
+static int has_ext_lower(const char* s, const char* ext)
+{
+    const size_t sl = strlen(s);
+    const size_t el = strlen(ext);
+    return sl >= el && strcmp(s + sl - el, ext) == 0;
+}
+
+static int is_allowed_mod_ext(const char* key)
+{
+    return has_ext_lower(key, ".dat") || has_ext_lower(key, ".usd") || has_ext_lower(key, ".ukd") ||
+           has_ext_lower(key, ".hps") || has_ext_lower(key, ".ssm") || has_ext_lower(key, ".sem") ||
+           has_ext_lower(key, ".mth") || has_ext_lower(key, ".thp") || has_ext_lower(key, ".ini") ||
+           has_ext_lower(key, ".bin");
+}
+
+static uint8_t classify_overlay_key(const char* key)
+{
+    /* Audio & streaming movies: always visual/audio-only (online & Ranked safe). */
+    if (strncmp(key, "audio/", 6) == 0) return MELEE_MOD_VISUAL;
+    if (has_ext_lower(key, ".hps") || has_ext_lower(key, ".ssm") ||
+        has_ext_lower(key, ".sem") || has_ext_lower(key, ".thp"))
+        return MELEE_MOD_VISUAL;
+
+    /* Root-level disc archives. */
+    if (strchr(key, '/') == NULL) {
+        const size_t len = strlen(key);
+        const int is_dat_or_usd = has_ext_lower(key, ".dat") || has_ext_lower(key, ".usd");
+        if (strncmp(key, "mv", 2) == 0 && has_ext_lower(key, ".mth"))
+            return MELEE_MOD_VISUAL;
+        if ((strncmp(key, "mn", 2) == 0 || strncmp(key, "if", 2) == 0 || strncmp(key, "sd", 2) == 0 ||
+             strncmp(key, "ty", 2) == 0 || strncmp(key, "gmpause", 7) == 0) && is_dat_or_usd)
+            return MELEE_MOD_VISUAL;
+        /* Fighter costume skins: Pl<XX><CC>.dat|.usd (exact 10 chars, suffix != AJ; e.g. NTSC-U PlCaRe.usd). */
+        if (len == 10u && key[0] == 'p' && key[1] == 'l' && is_dat_or_usd &&
+            isalnum((unsigned char) key[2]) && isalnum((unsigned char) key[3]) &&
+            isalnum((unsigned char) key[4]) && isalnum((unsigned char) key[5]) &&
+            !(key[4] == 'a' && key[5] == 'j'))
+            return MELEE_MOD_VISUAL;
+        /* Kirby hat costume skins: PlKb<CC>Cp<XX>.dat (exact 14 chars, <CC> != AJ); 12-char PlKbCp<XX>.dat stays GAMEPLAY. */
+        if (len == 14u && strncmp(key, "plkb", 4) == 0 &&
+            isalnum((unsigned char) key[4]) && isalnum((unsigned char) key[5]) &&
+            !(key[4] == 'a' && key[5] == 'j') &&
+            key[6] == 'c' && key[7] == 'p' &&
+            isalnum((unsigned char) key[8]) && isalnum((unsigned char) key[9]) &&
+            strcmp(key + 10, ".dat") == 0)
+            return MELEE_MOD_VISUAL;
+        /* Stage archives: Gr*.dat */
+        if (strncmp(key, "gr", 2) == 0 && has_ext_lower(key, ".dat"))
+            return MELEE_MOD_STAGE;
+    }
+
+    /* PlCo.dat, ItCo.dat, LbRb.dat, LbBf.dat, Pl<XX>.dat, Pl<XX>AJ.dat, PlKbCp<XX>.dat, Ef*.dat, or any unrecognized archive. */
+    return MELEE_MOD_GAMEPLAY;
+}
+
+static int ov_idx_cmp(const void* a, const void* b)
+{
+    const uint32_t ia = *(const uint32_t*) a;
+    const uint32_t ib = *(const uint32_t*) b;
+    return strcmp(s_ov[ia].key, s_ov[ib].key);
+}
+
+static const char* mod_class_name(int cls)
+{
+    switch (cls) {
+    case MELEE_MOD_NONE: return "none";
+    case MELEE_MOD_VISUAL: return "visual";
+    case MELEE_MOD_STAGE: return "stage";
+    case MELEE_MOD_GAMEPLAY: return "gameplay";
+    default: return "unknown";
+    }
+}
+
+/* Classify active overlays immediately at scan time (0 file I/O). Hashing is deferred until
+ * melee_disc_gameplay_mod_hash() is first called so large stage/gameplay mods never stall boot. */
+static void overlay_finalize_mods(void)
+{
+    uint32_t i;
+    int max_cls = MELEE_MOD_NONE;
+    for (i = 0; i < s_ov_count; ++i) {
+        if ((int) s_ov[i].mod_class > max_cls) max_cls = (int) s_ov[i].mod_class;
+    }
+    s_mod_class = max_cls;
+    s_gameplay_mod_hash = 0u;
+    s_gameplay_mod_hash_ready = (max_cls < MELEE_MOD_STAGE) ? 1 : 0;
+}
+
+/* Caller holds s_fd_lock. */
+static uint32_t compute_gameplay_mod_hash_locked(void)
+{
+    uint32_t i, gp_count = 0;
+    uint32_t* gp_idx = NULL;
+    uint32_t h = 2166136261u;
+    uint8_t* buf = NULL;
+
+    for (i = 0; i < s_ov_count; ++i) {
+        if (s_ov[i].mod_class >= MELEE_MOD_STAGE) ++gp_count;
+    }
+    if (gp_count == 0u) return 0u;
+
+    gp_idx = (uint32_t*) malloc(gp_count * sizeof(uint32_t));
+    buf = (uint8_t*) malloc(OVERLAY_HASH_BUF_BYTES);
+    if (!gp_idx || !buf) {
+        /* Fail-safe: never return 0 when Stage/Gameplay mods are present. */
+        free(gp_idx);
+        free(buf);
+        return 0xBAD00001u;
+    }
+    {
+        uint32_t k = 0;
+        for (i = 0; i < s_ov_count; ++i) {
+            if (s_ov[i].mod_class >= MELEE_MOD_STAGE) gp_idx[k++] = i;
+        }
+    }
+    qsort(gp_idx, gp_count, sizeof(uint32_t), ov_idx_cmp);
+
+    for (i = 0; i < gp_count; ++i) {
+        const OverlayFile* o = &s_ov[gp_idx[i]];
+        const unsigned char* p;
+        uint32_t sz = o->size;
+        mio_fd fd;
+        uint64_t off = 0;
+        /* Hash lower-case disc path including NUL terminator for domain separation. */
+        for (p = (const unsigned char*) o->key; ; ++p) {
+            h = (h ^ (uint32_t) *p) * 16777619u;
+            if (*p == '\0') break;
+        }
+        /* Hash file length (LE). */
+        for (unsigned b = 0; b < 4u; ++b) {
+            h = (h ^ ((sz >> (b * 8u)) & 0xFFu)) * 16777619u;
+        }
+        /* Hash full file contents in 128 KiB chunks. */
+        fd = mio_open(o->host);
+        if (fd < 0) {
+            h = (h ^ 0xEEu) * 16777619u;
+            melee_disc_log("mods: warning: could not hash %s", o->host);
+            continue;
+        }
+        while (off < (uint64_t) o->size) {
+            const uint32_t left = o->size - (uint32_t) off;
+            const size_t want = left > OVERLAY_HASH_BUF_BYTES ? OVERLAY_HASH_BUF_BYTES : (size_t) left;
+            const int64_t got = mio_pread(fd, buf, want, off);
+            int64_t j;
+            if (got <= 0) {
+                h = (h ^ 0xEFu) * 16777619u;
+                melee_disc_log("mods: warning: short read while hashing %s", o->host);
+                break;
+            }
+            for (j = 0; j < got; ++j) {
+                h = (h ^ (uint32_t) buf[j]) * 16777619u;
+            }
+            off += (uint64_t) got;
+        }
+        mio_close(fd);
+    }
+
+    free(gp_idx);
+    free(buf);
+    return h != 0u ? h : 1u;
+}
+
+static void overlay_scan(const char* host_dir, const char* rel, int depth, uint8_t source_prio)
 {
     mio_dir d = mio_dir_open(host_dir);
     char name[256];
@@ -1009,10 +1233,18 @@ static void overlay_scan(const char* host_dir, const char* rel, int depth)
         char host[400], key[300];
         size_t k;
         if (name[0] == '.' || strstr(name, "..")) continue;
+        if (is_dir && strcasecmp(name, "__MACOSX") == 0) continue;
+        if (!is_dir && (strcasecmp(name, "desktop.ini") == 0 || strcasecmp(name, "thumbs.db") == 0)) {
+            if (s_ov_skip_logged < OVERLAY_SKIP_LOG_CAP) {
+                melee_disc_log("mods: ignoring OS metadata file %s/%s", host_dir, name);
+                ++s_ov_skip_logged;
+            }
+            continue;
+        }
         {
             const int hn = snprintf(host, sizeof(host), "%s/%s", host_dir, name);
             const int kn = snprintf(key, sizeof(key), "%s%s%s", rel, rel[0] ? "/" : "", name);
-            /* every consumer copies the host path into a MeleeDiscExtent.path (200) or dvd.c's overlay slot (200): a longer one would be
+            /* every consumer copies the host path into a MeleeDiscExtent.path (200): a longer one would be
              * opened cut short, so it is not listed at all */
             if (hn < 0 || (size_t) hn >= sizeof(((MeleeDiscExtent*) 0)->path) || kn < 0 || (size_t) kn >= sizeof(key)) {
                 melee_disc_log("overlay: %s/%s skipped (path longer than %u characters)", host_dir, name, (unsigned) sizeof(((MeleeDiscExtent*) 0)->path) - 1u);
@@ -1021,20 +1253,77 @@ static void overlay_scan(const char* host_dir, const char* rel, int depth)
         }
         for (k = 0; key[k]; ++k) key[k] = (char) tolower((unsigned char) key[k]);
         if (is_dir) {
-            if (depth < OVERLAY_DEPTH) overlay_scan(host, key, depth + 1);
-        } else if (size > 0 && size <= 0x7FFFFFFF && s_ov_count < OVERLAY_MAX) {
-            char* key_dup = dupstr(key);
-            char* host_dup = dupstr(host);
-            OverlayFile* grown;
-            if (!key_dup || !host_dup) { free(key_dup); free(host_dup); break; }
-            grown = realloc(s_ov, (s_ov_count + 1u) * sizeof(OverlayFile));
-            if (!grown) { free(key_dup); free(host_dup); break; }
-            s_ov = grown;
-            s_ov[s_ov_count].hash = fnv1a_lower(key);
-            s_ov[s_ov_count].key = key_dup;
-            s_ov[s_ov_count].host = host_dup;
-            s_ov[s_ov_count].size = (uint32_t) size;
-            ++s_ov_count;
+            if (depth < OVERLAY_DEPTH) overlay_scan(host, key, depth + 1, source_prio);
+        } else if (!is_allowed_mod_ext(key)) {
+            if (s_ov_skip_logged < OVERLAY_SKIP_LOG_CAP) {
+                melee_disc_log("mods: ignoring non-disc file %s", key);
+                ++s_ov_skip_logged;
+            }
+            continue;
+        } else if (size > 0 && (uint64_t) size <= (uint64_t) OVERLAY_MAX_FILE_SIZE) {
+            uint8_t auto_mapped = 0;
+            uint32_t h, i;
+            int dup_idx = -1;
+            /* Flat .hps / .ssm / .sem convenience: a root-level audio file not at FST root maps to audio/<name> or audio/us/<name>. */
+            if (depth == 0 && (has_ext_lower(key, ".hps") || has_ext_lower(key, ".ssm") || has_ext_lower(key, ".sem"))) {
+                if (melee_disc_file_by_path(key) == NULL) {
+                    char cand[320];
+                    int cn = snprintf(cand, sizeof(cand), "audio/%s", key);
+                    if (cn > 0 && (size_t) cn < sizeof(key) && melee_disc_file_by_path(cand) != NULL) {
+                        memcpy(key, cand, (size_t) cn + 1u);
+                        auto_mapped = 1;
+                    } else {
+                        cn = snprintf(cand, sizeof(cand), "audio/us/%s", key);
+                        if (cn > 0 && (size_t) cn < sizeof(key) && melee_disc_file_by_path(cand) != NULL) {
+                            memcpy(key, cand, (size_t) cn + 1u);
+                            auto_mapped = 1;
+                        }
+                    }
+                }
+            }
+            h = fnv1a_lower(key);
+            for (i = 0; i < s_ov_count; ++i) {
+                if (s_ov[i].hash == h && strcmp(s_ov[i].key, key) == 0) {
+                    dup_idx = (int) i;
+                    break;
+                }
+            }
+            if (dup_idx >= 0) {
+                /* An explicit path (e.g. mods/audio/castle.hps) beats a flat auto-mapped file in the same directory;
+                 * otherwise earlier scan order wins (mods/ > uma0:mods/ > overlay/). */
+                if (s_ov[dup_idx].auto_mapped && !auto_mapped && s_ov[dup_idx].source_prio == source_prio) {
+                    char* host_dup = dupstr(host);
+                    if (host_dup) {
+                        free(s_ov[dup_idx].host);
+                        s_ov[dup_idx].host = host_dup;
+                        s_ov[dup_idx].size = (uint32_t) size;
+                        s_ov[dup_idx].auto_mapped = 0;
+                    }
+                }
+                continue;
+            }
+            if (s_ov_count >= OVERLAY_MAX) continue;
+            if (has_ext_lower(key, ".dat") && size > (int64_t) OVERLAY_DAT_WARN_BYTES) {
+                melee_disc_log("mods: warning: %s is %u KiB (> 4 MiB; large .dat overlays can pressure MEM1 lbHeap)",
+                               key, (unsigned) (size >> 10));
+            }
+            {
+                char* key_dup = dupstr(key);
+                char* host_dup = dupstr(host);
+                OverlayFile* grown;
+                if (!key_dup || !host_dup) { free(key_dup); free(host_dup); break; }
+                grown = realloc(s_ov, (s_ov_count + 1u) * sizeof(OverlayFile));
+                if (!grown) { free(key_dup); free(host_dup); break; }
+                s_ov = grown;
+                s_ov[s_ov_count].hash = h;
+                s_ov[s_ov_count].key = key_dup;
+                s_ov[s_ov_count].host = host_dup;
+                s_ov[s_ov_count].size = (uint32_t) size;
+                s_ov[s_ov_count].mod_class = classify_overlay_key(key);
+                s_ov[s_ov_count].source_prio = source_prio;
+                s_ov[s_ov_count].auto_mapped = auto_mapped;
+                ++s_ov_count;
+            }
         }
     }
     mio_dir_close(d);
@@ -1042,12 +1331,43 @@ static void overlay_scan(const char* host_dir, const char* rel, int depth)
 
 void melee_disc_overlay_rescan(const char* dir)
 {
+    overlay_fd_ensure_init();
     overlay_free();
-    overlay_scan(dir ? dir : MELEE_HD_OVERLAY_DIR, "", 0);
-    if (s_ov_count) melee_disc_log("overlay: %u file(s) listed", s_ov_count);
+    if (melee_cfg_int("MELEE_MODS", 1) == 0) {
+        melee_disc_log("mods: disabled (MELEE_MODS=0)");
+        return;
+    }
+    if (dir != NULL) {
+        overlay_scan(dir, "", 0, 0);
+    } else {
+        overlay_scan(MELEE_HD_MODS_DIR, "", 0, 0);
+        overlay_scan(MELEE_HD_MODS_DIR_UMA0, "", 0, 1);
+        overlay_scan(MELEE_HD_OVERLAY_DIR, "", 0, 2);
+    }
+    overlay_finalize_mods();
+    if (s_ov_count) {
+        melee_disc_log("mods: %u file(s) listed (class=%s)", (unsigned) s_ov_count, mod_class_name(s_mod_class));
+    }
 }
 
 uint32_t melee_disc_overlay_count(void) { return s_ov_count; }
+int melee_disc_mod_class(void) { return s_mod_class; }
+
+uint32_t melee_disc_gameplay_mod_hash(void)
+{
+    uint32_t h;
+    if (s_mod_class < MELEE_MOD_STAGE) return 0u;
+    overlay_fd_ensure_init();
+    mt_mutex_lock(&s_fd_lock);
+    if (!s_gameplay_mod_hash_ready) {
+        s_gameplay_mod_hash = compute_gameplay_mod_hash_locked();
+        s_gameplay_mod_hash_ready = 1;
+        melee_disc_log("mods: computed gameplay/stage hash 0x%08x", (unsigned) s_gameplay_mod_hash);
+    }
+    h = s_gameplay_mod_hash;
+    mt_mutex_unlock(&s_fd_lock);
+    return h;
+}
 
 static const OverlayFile* overlay_find(const char* disc_path)
 {
@@ -1058,6 +1378,7 @@ static const OverlayFile* overlay_find(const char* disc_path)
     while (*disc_path == '/') ++disc_path;
     if (!*disc_path || strstr(disc_path, "..")) return NULL;
     for (; *disc_path && n < sizeof(key) - 1; ++disc_path) key[n++] = (char) tolower((unsigned char) *disc_path);
+    if (*disc_path != '\0') return NULL;                 /* reject overlong paths instead of silently truncating */
     key[n] = '\0';
     h = fnv1a_lower(key);
     for (i = 0; i < s_ov_count; ++i)
@@ -1074,6 +1395,213 @@ const char* melee_disc_overlay_path(const char* disc_path, char* buffer, size_t 
     if (!o || !buffer || size == 0) return NULL;
     n = snprintf(buffer, size, "%s", o->host);
     return n >= 0 && (size_t) n < size ? buffer : NULL;   /* never a truncated path */
+}
+
+int32_t melee_disc_overlay_find_index(const char* disc_path, uint32_t* size_out)
+{
+    const OverlayFile* o = overlay_find(disc_path);
+    if (!o) return -1;
+    if (size_out) *size_out = o->size;
+    return (int32_t) (o - s_ov);
+}
+
+uint32_t melee_disc_overlay_size(uint32_t idx)
+{
+    return idx < s_ov_count ? s_ov[idx].size : 0u;
+}
+
+/* 8-slot LRU refcounted FD cache for overlay reads: mirrors cooked_acquire / cooked_release so up to
+ * OVERLAY_MAX files of up to 2 GiB each share at most 8 open FDs with sleep/resume epoch handling. */
+static int overlay_acquire(uint32_t idx, uint32_t cur_epoch, const char* host, mio_fd* fd_out, int* cached)
+{
+    int i, victim = -1;
+    mio_fd close_list[OVERLAY_FD_CACHE];
+    int nclose = 0;
+    uint32_t open_epoch;
+    mio_fd fd;
+    overlay_fd_ensure_init();
+    mt_mutex_lock(&s_fd_lock);
+    if (cur_epoch > s_ov_epoch) {
+        s_ov_epoch = cur_epoch;
+        for (i = 0; i < OVERLAY_FD_CACHE; ++i) {
+            if (s_ov_fd[i].fd < 0) continue;
+            s_ov_fd[i].retired = 1;
+            if (s_ov_fd[i].refs == 0u) {
+                close_list[nclose++] = s_ov_fd[i].fd;
+                s_ov_fd[i].fd = -1;
+                s_ov_fd[i].ov = -1;
+                s_ov_fd[i].retired = 0;
+            }
+        }
+    }
+    for (i = 0; i < OVERLAY_FD_CACHE; ++i) {
+        if (s_ov_fd[i].ov == (int32_t) idx && !s_ov_fd[i].retired &&
+            s_ov_fd[i].epoch >= cur_epoch && s_ov_fd[i].epoch >= s_ov_epoch)
+        {
+            s_ov_fd[i].tick = ++s_ov_fd_tick;
+            ++s_ov_fd[i].refs;
+            *fd_out = s_ov_fd[i].fd;
+            *cached = 1;
+            mt_mutex_unlock(&s_fd_lock);
+            for (victim = 0; victim < nclose; ++victim) mio_close(close_list[victim]);
+            return i;
+        }
+    }
+    mt_mutex_unlock(&s_fd_lock);
+    for (i = 0; i < nclose; ++i) mio_close(close_list[i]);
+    nclose = 0;
+
+    open_epoch = disc_resume_epoch();
+    fd = mio_open(host);
+    if (fd < 0) return -1;
+    if (disc_resume_epoch() != open_epoch) {
+        mio_close(fd);
+        return -1;
+    }
+
+    mt_mutex_lock(&s_fd_lock);
+    if (disc_resume_epoch() != open_epoch || open_epoch < s_ov_epoch) {
+        mt_mutex_unlock(&s_fd_lock);
+        mio_close(fd);
+        return -1;
+    }
+    if (open_epoch > s_ov_epoch) {
+        s_ov_epoch = open_epoch;
+        for (i = 0; i < OVERLAY_FD_CACHE; ++i) {
+            if (s_ov_fd[i].fd < 0) continue;
+            s_ov_fd[i].retired = 1;
+            if (s_ov_fd[i].refs == 0u) {
+                close_list[nclose++] = s_ov_fd[i].fd;
+                s_ov_fd[i].fd = -1;
+                s_ov_fd[i].ov = -1;
+                s_ov_fd[i].retired = 0;
+            }
+        }
+    }
+    for (i = 0; i < OVERLAY_FD_CACHE; ++i) {
+        if (s_ov_fd[i].ov == (int32_t) idx && !s_ov_fd[i].retired && s_ov_fd[i].epoch >= open_epoch) {
+            s_ov_fd[i].tick = ++s_ov_fd_tick;
+            ++s_ov_fd[i].refs;
+            *fd_out = s_ov_fd[i].fd;
+            *cached = 1;
+            mt_mutex_unlock(&s_fd_lock);
+            for (victim = 0; victim < nclose; ++victim) mio_close(close_list[victim]);
+            mio_close(fd);
+            return i;
+        }
+    }
+    for (i = 0; i < OVERLAY_FD_CACHE; ++i) {
+        if (s_ov_fd[i].refs) continue;
+        if (s_ov_fd[i].ov < 0) { victim = i; break; }
+        if (s_ov_fd[i].retired) { victim = i; break; }
+        if (victim < 0 || s_ov_fd[i].tick < s_ov_fd[victim].tick) victim = i;
+    }
+    if (victim < 0) {
+        mt_mutex_unlock(&s_fd_lock);
+        for (i = 0; i < nclose; ++i) mio_close(close_list[i]);
+        *fd_out = fd;
+        *cached = 0;
+        return 0;
+    }
+    {
+        const mio_fd old = s_ov_fd[victim].fd >= 0 ? s_ov_fd[victim].fd : -1;
+        s_ov_fd[victim].ov = (int32_t) idx;
+        s_ov_fd[victim].fd = fd;
+        s_ov_fd[victim].tick = ++s_ov_fd_tick;
+        s_ov_fd[victim].refs = 1;
+        s_ov_fd[victim].epoch = open_epoch;
+        s_ov_fd[victim].retired = 0;
+        mt_mutex_unlock(&s_fd_lock);
+        for (i = 0; i < nclose; ++i) mio_close(close_list[i]);
+        if (old >= 0) mio_close(old);
+    }
+    *fd_out = fd;
+    *cached = 1;
+    return victim;
+}
+
+static void overlay_release(int slot, mio_fd fd, int cached, int invalidate)
+{
+    mio_fd to_close = -1;
+    if (!cached) { mio_close(fd); return; }
+    mt_mutex_lock(&s_fd_lock);
+    if (invalidate) s_ov_fd[slot].retired = 1;
+    if (s_ov_fd[slot].refs > 0u) --s_ov_fd[slot].refs;
+    if (s_ov_fd[slot].retired && s_ov_fd[slot].refs == 0u && s_ov_fd[slot].fd >= 0) {
+        to_close = s_ov_fd[slot].fd;
+        s_ov_fd[slot].fd = -1;
+        s_ov_fd[slot].ov = -1;
+        s_ov_fd[slot].retired = 0;
+    }
+    mt_mutex_unlock(&s_fd_lock);
+    if (to_close >= 0) mio_close(to_close);
+}
+
+int32_t melee_disc_overlay_read(uint32_t idx, void* out, uint32_t len, uint32_t file_offset)
+{
+    uint32_t ov_len, available;
+    const char* host;
+    if (len == 0u) return 0;
+    if (!out || idx >= s_ov_count || len > 0x7FFFFFFFu) return -1;
+    ov_len = s_ov[idx].size;
+    host = s_ov[idx].host;
+    if ((uint64_t) file_offset + (uint64_t) len > (uint64_t) ov_len + OVERLAY_MIN_XFER - 1u)
+        return -1;
+    available = file_offset < ov_len ? ov_len - file_offset : 0u;
+    if (available > len) available = len;
+    if (available > 0u) {
+        const uint64_t t0 = mio_now_us();
+        int attempt;
+        int max_retries = disc_recently_resumed(disc_resume_epoch())
+                              ? DISC_IO_RESUME_RETRIES : DISC_IO_RETRIES;
+        int ok = 0;
+        melee_disc_fg_begin();
+        for (attempt = 0; attempt <= max_retries; ++attempt) {
+            const uint32_t epoch = disc_resume_epoch();
+            mio_fd fd = -1;
+            int cached = 0, slot;
+            uint32_t file_done = 0;
+            int io_err = 0;
+            int64_t got = -1;
+            if (attempt > 0) disc_sleep_ms(retry_delay_ms(attempt));
+            slot = overlay_acquire(idx, epoch, host, &fd, &cached);
+            if (slot < 0) {
+                if (disc_recently_resumed(disc_resume_epoch())) max_retries = DISC_IO_RESUME_RETRIES;
+                continue;
+            }
+            while (file_done < available) {
+                const int64_t step = mio_pread(fd, (uint8_t*) out + file_done,
+                                               available - file_done,
+                                               (uint64_t) file_offset + file_done);
+                if (step < 0) { io_err = 1; got = step; break; }
+                if (step == 0) break;
+                file_done += (uint32_t) step;
+            }
+            if (!io_err) got = (int64_t) file_done;
+            if (!io_err && file_done == available) {
+                overlay_release(slot, fd, cached, 0);
+                ok = 1;
+                break;
+            }
+            overlay_release(slot, fd, cached, 1);
+            if (disc_resume_epoch() != epoch || disc_recently_resumed(epoch)) {
+                max_retries = DISC_IO_RESUME_RETRIES;
+            } else if (got > 0) {
+                /* Positive short read with no resume: genuine EOF / damaged overlay file. */
+                break;
+            }
+            melee_disc_log("overlay pread failed idx=%u off=%u len=%u rc=%d attempt=%d/%d; reopening",
+                           (unsigned) idx, (unsigned) file_offset, (unsigned) available,
+                           (int) got, attempt + 1, max_retries + 1);
+        }
+        melee_disc_fg_end();
+        if (!ok) return -1;
+        atomic_fetch_add(&s_io_reads, 1);
+        atomic_fetch_add(&s_io_bytes, available);
+        atomic_fetch_add(&s_io_us, mio_now_us() - t0);
+    }
+    if (available < len) memset((uint8_t*) out + available, 0, len - available);
+    return (int32_t) len;
 }
 
 int melee_disc_locate(const char* name, MeleeDiscExtent* out)

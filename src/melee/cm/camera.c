@@ -276,6 +276,8 @@ bool Camera_IsPauseOrFree(void)
            game_camera.mode == CAMERA_DEBUG_FREE;
 }
 
+static HSD_GObj* s_cam_last_gobj = NULL;
+
 void Camera_Init(int n_subjects)
 {
     CmSubject* cam_box;
@@ -343,6 +345,10 @@ void Camera_Init(int n_subjects)
     game_camera.x39A_b1 = 0;
     game_camera.x39A_b2 = 0;
     game_camera.gobj = NULL;
+    cm_804D6464 = NULL;
+#ifdef TARGET_PC
+    s_cam_last_gobj = NULL;
+#endif
     cam_box = HSD_MemAlloc(n_subjects * sizeof(CmSubject));
     cm_804D6458 = cam_box;
     cm_804D645C = cam_box;
@@ -1163,7 +1169,6 @@ void Camera_8002A4AC(HSD_GObj* gobj)
     HSD_CObj* cobj;
     CameraTransformState* transform = &game_camera.transform;
 
-    static HSD_GObj* s_last_gobj = NULL;
     static HSD_CObj* s_last_cobj = NULL;
     static u32 s_last_mode = 0xFFFFFFFFu;
     static GrKind s_last_grkind = (GrKind) -1;
@@ -1178,7 +1183,7 @@ void Camera_8002A4AC(HSD_GObj* gobj)
 #endif
 
     cobj = GET_COBJ(gobj);
-    if (gobj == s_last_gobj && cobj == s_last_cobj &&
+    if (gobj == s_cam_last_gobj && cobj == s_last_cobj &&
         game_camera.mode == s_last_mode &&
         (game_camera.mode == CAMERA_STANDARD ||
          game_camera.mode == CAMERA_FIXED || game_camera.mode == CAMERA_FREE) &&
@@ -1203,7 +1208,7 @@ void Camera_8002A4AC(HSD_GObj* gobj)
         return;
     }
 
-    s_last_gobj = NULL;
+    s_cam_last_gobj = NULL;
     switch (game_camera.mode) {
     case CAMERA_STANDARD:
     case CAMERA_FIXED:
@@ -1211,7 +1216,7 @@ void Camera_8002A4AC(HSD_GObj* gobj)
         Camera_8002AF68(cm_804D6464, &game_camera.transform_copy);
         HSD_CObjSetNear(cobj, game_camera.nearz);
         HSD_CObjSetFar(cobj, game_camera.farz);
-        s_last_gobj = gobj;
+        s_cam_last_gobj = gobj;
         s_last_cobj = cobj;
         s_last_mode = game_camera.mode;
         s_last_grkind = stage_info.grkind;
@@ -1228,7 +1233,7 @@ void Camera_8002A4AC(HSD_GObj* gobj)
         Camera_8002AF68(cobj, transform);
         HSD_CObjSetNear(cobj, game_camera.nearz);
         HSD_CObjSetFar(cobj, game_camera.farz);
-        s_last_gobj = gobj;
+        s_cam_last_gobj = gobj;
         s_last_cobj = cobj;
         s_last_mode = game_camera.mode;
         s_last_grkind = stage_info.grkind;
@@ -4971,6 +4976,13 @@ void Camera_800313E0(HSD_GObj* gobj, u64 prios)
 };
 
 #ifdef TARGET_PC
+void Camera_ClearGObj(void)
+{
+    game_camera.gobj = NULL;
+    cm_804D6464 = NULL;
+    s_cam_last_gobj = NULL;
+}
+
 /// View matrix of the game camera as the draw walk will see it, for the skin worker (sysdolphin/baselib/skin_worker.c).
 /// Does what fn_800301D0 does before HSD_CObjSetCurrent (set the CObj from the camera state, then build its view
 /// matrix); both steps give the same result when the draw repeats them.  Returns 0 when there is no live game camera.
@@ -4980,16 +4992,25 @@ int Camera_GetSkinView(Mtx out)
     HSD_GObj* cur;
     HSD_CObj* cobj;
 
-    if (gobj == NULL || gobj->hsd_obj == NULL || gobj->obj_kind != HSD_GObj_CameraKind) {
+    if (gobj == NULL) {
         return 0;
     }
-    /* A camera of an earlier scene may still be pointed to: it must be linked for the draw walk. */
+    /* Verify gobj is live on the camera GX link list before dereferencing it,
+     * and verify it is actually the match camera (classifier 0x10, p_link 0x12,
+     * render_cb fn_800301D0) so a recycled GObj at the same slab address in a
+     * later scene (e.g. Stage Select camera mnStageSel_804D6C9C) can never be
+     * mistaken for game_camera.gobj and overwritten with stale match/training
+     * camera state. */
     for (cur = HSD_GObjGXLinkHead[HSD_GObjLibInitData.gx_link_max + 1]; cur != NULL; cur = cur->next_gx) {
         if (cur == gobj) {
             break;
         }
     }
-    if (cur == NULL) {
+    if (cur == NULL || gobj->hsd_obj == NULL ||
+        gobj->obj_kind != HSD_GObj_CameraKind ||
+        gobj->classifier != 0x10 || gobj->p_link != 0x12 ||
+        gobj->render_cb != fn_800301D0)
+    {
         return 0;
     }
     cobj = GET_COBJ(gobj);

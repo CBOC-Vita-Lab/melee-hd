@@ -74,6 +74,8 @@ void NpNetRadioStop(void);
 int NpNetLocalEndpoint(unsigned int* ip, unsigned short* port);
 // The router forwards public ip:port (host byte order) to that socket: published as one more candidate; 0, 0 withdraws it.
 void NpNetSetMappedCandidate(unsigned int ip, unsigned short port);
+// Melee HD 1.2: matchId received by POST /v1/rooms/{code}/started (or room views), copied into out[cap]. 1 when populated, else 0.
+int NpNetMatchId(char* out, int cap);
 }
 
 #endif  // NP_NET_ONLINE_API_H

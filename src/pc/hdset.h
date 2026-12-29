@@ -6,6 +6,7 @@
 #define MELEE_PC_HDSET_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,6 +35,20 @@ typedef enum HdSetId {
     HDS_FRAME_RATE,     /* 0 auto (60 with an overclocked 4-core setup, else 30), 1 = 60, 2 = 30 (live; game speed the same in all) */
     HDS_CAMERA_ZOOM,    /* 0..10 -> 85%..135% in 5% steps (3 = 100% default; offline-only, live) */
     HDS_TOUCH,          /* 0/1: the front touch screen works Melee's menus (handheld only, live) */
+    /* 1.2 Controls & Online additions */
+    HDS_STICK_CURVE,     /* 0 Linear, 1 Smooth, 2 Precise, 3 Fine */
+    HDS_DIAG_NOTCH,      /* 0 Off, 1 Shield Drop, 2 SD + Wavedash */
+    HDS_CSTICK_DEADZONE, /* 1..10 */
+    HDS_CSTICK_REACH,    /* 1..10 */
+    HDS_TAP_JUMP,        /* 0 Off, 1 On (default 1; offline-only, forced 1 online) */
+    HDS_RSTICK_MODE,     /* 0 Smash (default), 1 Tilt (offline-only, forced 0 online) */
+    HDS_TRIGGER_MODE,    /* 0 Analog+Click, 1 Digital Only, 2 Analog Only */
+    HDS_TRIGGER_CLICK,   /* 0..24 -> 120..240 in steps of 5 (11 = 175 default) */
+    HDS_REAR_SPEED,      /* 0 Fast 1f, 1 Balanced 2f, 2 Safe 3f (maps to 1..3 frames, handheld only) */
+    HDS_EXTRA_PADS,      /* 0 Auto, 1 Mirror P1, 2 Own Players (handheld only) */
+    HDS_ONLINE_DELAY,    /* 0 Auto, 1..6 fixed frames */
+    HDS_LOW_LAG_DRAIN,   /* 0 Off, 1 On (low-lag queue drain) */
+    HDS_SHIELD_JUMP_GRAB,/* 0 Off, 1 Grab, 2 JC Grab (pure PADStatus chord; online-safe) */
     HDS_ID_COUNT
 } HdSetId;
 
@@ -49,10 +64,12 @@ bool hdset_online(void);                /* an online match is running (the pause
 bool hdset_pause_select_triggered(void); /* the SELECT button went down this frame (physical SELECT; on the host the scripted Z) */
 bool hdset_locked(HdSetId id);           /* online match holds the room's value (ucf, widescreen) */
 void hdset_end(void);                    /* applies and writes settings.bin once if anything changed */
+void hdset_cancel(void);                 /* reverts live changes back to hdset_begin() snapshot without saving */
 void hdset_tick(void);                   /* once per page frame: writes pending changes ~0.5 s after the last one */
 void hdset_flush(void);                  /* write pending changes now */
 bool hdset_needs_restart(void);          /* true when any boot-only display setting differs from boot */
 bool hdset_edge_live_ready(void);        /* true when edge smoothing can apply live without restart */
+bool hdset_edge_blocked_by_msaa(void);   /* true under Direct-GXM when MSAA 2x/4x suppresses edge smoothing */
 bool hdset_is_pstv(void);                /* true when running on PlayStation TV / Vita TV */
 int hdset_frame_rate_auto_hz(void);      /* what Frame Rate AUTO runs on this console now: 60 or 30 (host: 60) */
 
@@ -73,6 +90,45 @@ const char* hdset_map_preset_desc(int preset);
 int hdset_map_preset_phys(int preset, int action); /* the physical button of an action in a preset, -1 unbound */
 bool hdset_map_preset_apply(int preset);           /* false: refused, or no pad layer (host harness) */
 int hdset_map_preset_current(void);                /* the preset the live layout equals, -1 custom */
+
+/* 1.2 Controls & Smash Mechanics bridge hooks (Agent 3 integration contract). */
+int pc_hdset_get_tap_jump(void);    /* 1 = on (Melee standard), 0 = off (offline only; forced 1 during online/deterministic play) */
+int pc_hdset_get_rstick_mode(void); /* 0 = Smash (Melee standard), 1 = Tilt (offline only; forced 0 during online/deterministic play) */
+
+typedef struct PcHdLivePad {
+    int8_t raw_x;
+    int8_t raw_y;
+    int8_t map_x;
+    int8_t map_y;
+    int8_t raw_cx;
+    int8_t raw_cy;
+    int8_t map_cx;
+    int8_t map_cy;
+    uint8_t raw_lt;
+    uint8_t raw_rt;
+    uint8_t map_lt;
+    uint8_t map_rt;
+    bool has_ext_pad;
+    uint32_t buttons_mask;
+} PcHdLivePad;
+
+bool pc_hdset_live_pad_state(PcHdLivePad* out);              /* live raw/mapped stick & trigger sample for port 0; false if unavailable */
+bool pc_hdset_live_pad_state_port(int port, PcHdLivePad* out);
+bool pc_hdset_restart_app(void);                             /* saves settings and relaunches app0:eboot.bin on Vita; false on host */
+
+/* 1.2 Expanded button layout & per-port PS TV mapping bridge (fall back to global v1.1 APIs until Agent 3's v5 pad layer is linked). */
+int hdset_map_get_port(int port, int action);
+int hdset_map_get_phys_port(int port, int phys); /* action bound to physical button `phys` on `port`, -1 unbound */
+bool hdset_map_assign_port(int port, int action, int phys);
+void hdset_map_unbind_port(int port, int action);
+void hdset_map_reset_port(int port);
+bool hdset_map_preset_apply_port(int port, int preset);
+int hdset_map_preset_current_port(int port);
+bool hdset_map_per_port_supported(void);
+bool hdset_ext_pad_active(void);
+int hdset_map_action_count(void); /* 9 in v1.1, 12 in v1.2 (+ SHORT HOP, FULL HOP, LS MOD) */
+int hdset_map_phys_count(void);   /* 14 in v1.1, 20 in v1.2 (+ REAR BL/BR + D-PAD U/D/L/R) */
+const char* hdset_map_phys_name_ex(int phys);
 
 #ifdef __cplusplus
 }

@@ -31,6 +31,7 @@
 namespace NpNet { bool SystemRandom(void*, void* out, size_t n); }
 
 extern "C" void pc_log_line(const char* fmt, ...) __attribute__((weak));
+extern "C" int hdnet_hub_mode(void) __attribute__((weak));
 
 extern "C" void hdnet_log_v(const char* fmt, va_list ap) {
     char line[256];
@@ -91,7 +92,11 @@ struct Peer {
     int loss_permille = 0;
     double rtt = -1, jit = 0;
     double rtt_lo = -1;           /* the quickest trip of late: what the way itself takes, without waiting */
-    bool echo_sent = true;        /* last_rx_ts was reported back already */
+    double rtt_win[5] = {};       /* recent non-spike RTT samples for trimmed mean */
+    int rtt_win_n = 0, rtt_win_i = 0;
+    int rtt_spike_run = 0;        /* consecutive isolated spike samples (require >= 3 before moving EWMA) */
+    double rtt_spike_sum = 0;
+    uint32_t last_echo_ts = 0;    /* avoid double-counting identical echoed timestamps */
     bool joined = false;
     /* reliable channel */
     RelMsg q[RELQ];
@@ -139,7 +144,7 @@ const char* end_sentence(int r) {
     case HDNET_END_LEFT: return "The other player left the match.";
     case HDNET_END_TIMEOUT: return "Connection lost - the other player stopped answering.";
     case HDNET_END_DESYNC: return "The two games stopped matching (out of sync), so the match was ended.";
-    case HDNET_END_INCOMPATIBLE: return "Version mismatch - both consoles need the same Melee HD version";
+    case HDNET_END_INCOMPATIBLE: return "Version or mod mismatch - both consoles need the same Melee HD version and gameplay/stage mods";
     case HDNET_END_RESUME: return "The connection could not be resumed.";
     case HDNET_END_FULL: return "That room is full.";
     case HDNET_END_CANCELLED: return "You left the match.";
@@ -151,6 +156,7 @@ const char* end_sentence(int r) {
 
 struct Engine {
     bool up = false;
+    int lockstep_active = 0; /* atomic mirror of (up && lockstep_on()) for cross-thread readers (e.g. gx_glue FE) */
     HdnetConfig cfg;
     HdnetCallbacks cb;
     char my_name[HDNET_NAME_MAX];
@@ -170,9 +176,14 @@ struct Engine {
     Peer sp[MAXS];         /* spectators (host side), or unused */
     int32_t frame = -1;    /* frame about to be simulated (lockstep) */
     int32_t written = -1;  /* newest slot written to my own ring */
-    int delay = 3;         /* frames in force */
-    int delay_want = 3;
-    int32_t delay_stable = 0, delay_idle_wait = 0;
+    int delay = 2;         /* frames in force */
+    int delay_want = 2;
+    int32_t delay_up = 0, delay_stable = 0, delay_idle_wait = 0;
+    int delay_down_backoff = 0; /* 0 -> 105f, 1 -> 210f, 2 -> 420f after stall-triggered step-ups */
+    bool stall_triggered = false;
+    int32_t last_real_stall_frame = -1;
+    int32_t stall_window_start = -1;
+    int stall_window_count = 0;
     uint64_t last_adapt_us = 0;
     uint64_t begin_us = 0;
     /* scene hand-off */
@@ -219,8 +230,10 @@ struct Engine {
     int want_slot = -1;   /* preferred player slot of the next JOIN (the service's rank order), -1 = any */
     char end_text[160];
     /* players the host removed from this room: by address and by the key their link proved (hdnet_kick) */
-    struct Banned { HdnetAddr addr; bool has_key; uint8_t key[32]; } banned[8];
+    enum { MAX_BANNED = 64 };
+    struct Banned { HdnetAddr addr; bool has_key; uint8_t key[32]; } banned[MAX_BANNED];
     int nbanned = 0;
+    int ban_next = 0; /* ring-buffer write index */
     int roster_dirty = 0;
     uint32_t tick_recv_seq = 0;
     uint8_t buf[2048];
@@ -230,7 +243,7 @@ struct Engine {
     /* diag */
     int32_t delay_hist[8]; int delay_hist_n = 0;
     /* session rules exchanged during LAN/Nearby handshake (B12) */
-    HdnetRules session_rules = {1, 1, {1, 1}};
+    HdnetRules session_rules = {1, 1, {1, 1}, 0};
     bool has_session_rules = false;
     /* D33: delayed BYE end so slower peer finishes frames up to gone_after before ending */
     int32_t pending_bye_end_after = -1;
@@ -241,6 +254,12 @@ struct Engine {
 };
 
 Engine E;
+int g_manual_delay = -1; /* -1 = unset (use cfg.delay / env), 0 = Auto, 1..6 = fixed manual delay */
+
+void update_lockstep_flag() {
+    int active = (E.up && (E.state == HDNET_RUNNING || E.state == HDNET_RECONNECTING)) ? 1 : 0;
+    __atomic_store_n(&E.lockstep_active, active, __ATOMIC_RELEASE);
+}
 
 uint64_t now_us() { return hdnet_now_us(); }
 
@@ -277,6 +296,7 @@ void event(int ev, int arg) {
 void set_state(HdnetState s) {
     if (E.state == s) return;
     E.state = s;
+    update_lockstep_flag();
     event(HDNET_EV_STATE, (int)s);
 }
 
@@ -307,7 +327,6 @@ int put_hdr(uint8_t* b, uint8_t type, Peer* to, uint8_t flags = 0) {
     wr32(b + 22, to ? to->last_rx_ts : 0);
     uint32_t hold = 0;
     if (to && to->last_rx_ts_at) hold = (uint32_t)((now - to->last_rx_ts_at) / 100);
-    if (to) to->echo_sent = true;
     wr16(b + 26, hold > 0xFFFF ? 0xFFFF : (uint16_t)hold);
     return HDR;
 }
@@ -495,6 +514,13 @@ void stream_reset() {
     E.desync_frame = -1;
     E.pending_bye_end_after = -1;
     E.pending_bye_reason = 0;
+    E.delay_up = 0;
+    E.delay_stable = 0;
+    E.delay_down_backoff = 0;
+    E.stall_triggered = false;
+    E.last_real_stall_frame = -1;
+    E.stall_window_start = -1;
+    E.stall_window_count = 0;
 }
 
 /* ---- delay ---------------------------------------------------------------------------------------------------------- */
@@ -512,14 +538,25 @@ double worst_jit() {
         if (!is_me_player(i) && E.pl[i].present && !E.pl[i].gone && E.pl[i].jit > w) w = E.pl[i].jit;
     return w;
 }
-/* how long an input can be under way: half the quickest trip, and all the waiting on top (it may all be on our way there) */
+bool is_local_link() {
+    if (E.cfg.transport == HDNET_TX_UDP) return true;
+    if (hdnet_hub_mode != NULL) {
+        int m = hdnet_hub_mode();
+        return m == 1 || m == 2; /* HDNET_LINK_WIFI or HDNET_LINK_ADHOC */
+    }
+    return false;
+}
+
+/* how long an input can be under way: half the baseline trip plus smoothed jitter/queueing headroom */
 double worst_way() {
     double w = 0;
     for (int i = 0; i < MAXP; i++) {
         const Peer* p = &E.pl[i];
         if ((!E.spec && is_me_player(i)) || !p->present || p->gone || p->rtt < 0) continue;
         double lo = p->rtt_lo >= 0 && p->rtt_lo < p->rtt ? p->rtt_lo : p->rtt;
-        double wait = p->rtt - lo, v = lo / 2.0 + (wait > 2.0 * p->jit ? wait : 2.0 * p->jit);
+        double wait = p->rtt - lo;
+        double margin = wait > 1.5 * p->jit ? wait : 1.5 * p->jit;
+        double v = lo / 2.0 + margin;
         if (v > w) w = v;
         if (E.spec) break;
     }
@@ -535,10 +572,11 @@ int worst_loss() {
 
 int auto_delay() {
     double rtt = worst_rtt();
-    if (rtt < 0) return 3;
-    double need = worst_way() + 4.0 + (worst_loss() > 30 ? 8.0 : 0.0);
+    if (rtt < 0) return is_local_link() ? 1 : 2;
+    double need = worst_way() + 2.5 + (worst_loss() > 30 ? 8.0 : 0.0);
     int d = (int)(need / kFrameMs + 0.999);
-    int lo = rtt < 10.0 ? 1 : 2;
+    double max_1f_jit = is_local_link() ? 6.0 : 4.0;
+    int lo = (rtt < 22.0 && worst_jit() <= max_1f_jit) ? 1 : 2;
     if (d < lo) d = lo;
     if (d > 6) d = 6;
     return d;
@@ -583,26 +621,71 @@ Peer* peer_by_addr(const HdnetAddr& a) {
 void note_link(Peer* p, const uint8_t* b, uint64_t now) {
     p->last_rx = now;
     uint32_t ts = rd32(b + 18);
-    /* Wi-Fi hands packets over in bunches (power saving: about ten a second). The newest of a bunch was always quick; the one that waited longest is what
-     * the input delay has to cover, so that one is reported back. */
-    if (p->echo_sent || !p->last_rx_ts_at || (int32_t)(((uint32_t)now - ts) - ((uint32_t)p->last_rx_ts_at - p->last_rx_ts)) >= 0) {
+    /* Echo the newest timestamp received in a burst (not the oldest/most-queued packet) so Wi-Fi DTIM
+     * bunching does not systematically inflate RTT estimates. Out-of-order older packets are ignored. */
+    if (!p->last_rx_ts_at || (int32_t)(ts - p->last_rx_ts) >= 0) {
         p->last_rx_ts = ts;
         p->last_rx_ts_at = now;
-        p->echo_sent = false;
     }
     uint32_t echo = rd32(b + 22);
     uint16_t hold = rd16(b + 26);
-    if (echo) {
+    if (echo && hold < 0xFFFF && echo != p->last_echo_ts) {
+        p->last_echo_ts = echo;
         uint32_t el = (uint32_t)now - echo; /* wraps correctly in 32 bits (71 min) */
-        double rtt = (double)el / 1000.0 - (double)hold / 10.0;
-        if (rtt >= 0 && rtt < 5000) {
-            if (p->rtt_lo < 0 || rtt < p->rtt_lo) p->rtt_lo = rtt;
-            else p->rtt_lo += (rtt - p->rtt_lo) * 0.001;
-            if (p->rtt < 0) { p->rtt = rtt; p->jit = 0; }
-            else {
-                double d = rtt - p->rtt;
-                p->jit += (fabs_d(d) - p->jit) * 0.125;
-                p->rtt += d * 0.125;
+        double sample = (double)el / 1000.0 - (double)hold / 10.0;
+        if (sample >= 0 && sample < 5000) {
+            if (p->rtt < 0) {
+                p->rtt = sample;
+                p->rtt_lo = sample;
+                p->jit = 0;
+                p->rtt_win[0] = sample;
+                p->rtt_win_n = 1;
+                p->rtt_win_i = 1;
+                p->rtt_spike_run = 0;
+                p->rtt_spike_sum = 0;
+            } else {
+                double thresh = p->jit * 2.5;
+                if (thresh < 15.0) thresh = 15.0;
+                if (sample > p->rtt + thresh) {
+                    p->rtt_spike_run++;
+                    p->rtt_spike_sum += sample;
+                    if (p->rtt_spike_run < 3) {
+                        /* Exclude isolated 1-2 sample spikes from rtt, while feeding a damped deviation into jit
+                         * so periodic Wi-Fi interference is recognized without ratcheting on a single blip. */
+                        double spike_dev = sample - p->rtt;
+                        if (spike_dev > 60.0) spike_dev = 60.0;
+                        p->jit += (spike_dev - p->jit) * 0.03125;
+                        sample = -1.0;
+                    } else if (p->rtt_spike_run == 3) {
+                        sample = p->rtt_spike_sum / 3.0;
+                    }
+                } else {
+                    p->rtt_spike_run = 0;
+                    p->rtt_spike_sum = 0;
+                }
+                if (sample >= 0) {
+                    p->rtt_win[p->rtt_win_i] = sample;
+                    p->rtt_win_i = (p->rtt_win_i + 1) % 5;
+                    if (p->rtt_win_n < 5) p->rtt_win_n++;
+                    double a[5];
+                    int wn = p->rtt_win_n;
+                    for (int i = 0; i < wn; i++) a[i] = p->rtt_win[i];
+                    for (int i = 1; i < wn; i++) {
+                        double v = a[i];
+                        int j = i - 1;
+                        while (j >= 0 && a[j] > v) { a[j + 1] = a[j]; j--; }
+                        a[j + 1] = v;
+                    }
+                    double est = sample;
+                    if (wn >= 5) est = (a[1] + a[2] + a[3]) / 3.0;
+                    else if (wn >= 3) est = a[wn / 2];
+                    if (sample < p->rtt_lo) p->rtt_lo = sample;
+                    else p->rtt_lo += (est - p->rtt_lo) * 0.002;
+                    double d = est - p->rtt;
+                    double ad = fabs_d(sample - p->rtt);
+                    p->jit += (ad - p->jit) * 0.125;
+                    p->rtt += d * 0.125;
+                }
             }
         }
     }
@@ -730,12 +813,37 @@ void send_reject(const HdnetAddr& to, uint8_t why) {
     if (E.tx) E.tx->send(to, b, (size_t)n);
 }
 
+Peer* peer_by_ip(uint32_t ip, int* out_slot) {
+    /* IP-only dedup applies strictly to local Same Wi-Fi / Nearby links (never Online VLink virtual slot VIPs,
+     * and loopback 127.0.0.0/8 is exempt for multi-process local tests). */
+    if (!is_local_link() || ip == 0 || (ip >> 24) == 127) return NULL;
+    for (int i = 0; i < MAXP; i++)
+        if (E.pl[i].present && !is_me_player(i) && E.pl[i].addr.ip == ip) {
+            if (out_slot) *out_slot = i;
+            return &E.pl[i];
+        }
+    for (int i = 0; i < MAXS; i++)
+        if (E.sp[i].present && E.sp[i].addr.ip == ip) {
+            if (out_slot) *out_slot = 0x80 | i;
+            return &E.sp[i];
+        }
+    return NULL;
+}
+
 bool is_banned(const HdnetAddr& a) {
     uint8_t key[32];
     bool has = E.nbanned > 0 && E.tx && E.tx->peer_key(a, key);
+    bool local = is_local_link();
+    bool local_lan_ip = local && a.ip != 0 && (a.ip >> 24) != 127;
     for (int i = 0; i < E.nbanned; i++) {
-        if (E.banned[i].addr.ip == a.ip && E.banned[i].addr.port == a.port) return true;
         if (has && E.banned[i].has_key && !memcmp(E.banned[i].key, key, 32)) return true;
+        if (local) {
+            if (E.banned[i].addr.ip == a.ip && (E.banned[i].addr.port == a.port || local_lan_ip)) return true;
+        } else if (!E.banned[i].has_key && !has) {
+            /* Online VLink reuses fixed virtual slot VIPs across different players: never ban IP-wide
+             * or override a distinct link key on Online links. */
+            if (E.banned[i].addr.ip == a.ip && E.banned[i].addr.port == a.port) return true;
+        }
     }
     return false;
 }
@@ -754,6 +862,51 @@ void on_join(const HdnetAddr& from, const uint8_t* b, int n, uint64_t now) {
     bool spectator = role == 1;
     if (!spectator && E.state != HDNET_HOSTING) { send_reject(from, HDNET_END_FULL); return; }
     if (E.state == HDNET_ENDED || E.state == HDNET_IDLE) return;
+    /* LAN hardening: prevent a single non-loopback IP from occupying multiple slots via different UDP source ports.
+     * Allow legitimate reconnect from the same IP (matching link key or stale >= 2 s) by replacing its slot in-place. */
+    int same_ip_slot = -1;
+    Peer* same_ip = peer_by_ip(from.ip, &same_ip_slot);
+    if (same_ip) {
+        uint8_t k_new[32], k_old[32];
+        bool same_key = E.tx && E.tx->peer_key(from, k_new) && E.tx->peer_key(same_ip->addr, k_old) &&
+                        memcmp(k_new, k_old, 32) == 0;
+        bool stale = same_ip->last_rx != 0 && now >= same_ip->last_rx && (now - same_ip->last_rx >= 2000000ull);
+        if ((same_key || stale) && same_ip->spectator == spectator) {
+            sanitize_peer_name(name, sizeof name, raw, spectator ? -1 : same_ip_slot);
+            reset_peer(same_ip);
+            same_ip->present = true; same_ip->spectator = spectator; same_ip->joined = true;
+            same_ip->addr = from;
+            memcpy(same_ip->name, name, HDNET_NAME_MAX);
+            same_ip->last_rx = now;
+            hdnet_log("hdnet: %s %d reconnected from same IP (replaced slot in-place)", spectator ? "spectator" : "player", same_ip_slot & 0x7f);
+            uint8_t w[3 + HDNET_NAME_MAX + 5];
+            w[0] = (uint8_t)same_ip_slot; w[1] = (uint8_t)E.max_players; w[2] = (uint8_t)E.max_spec;
+            memcpy(w + 3, E.my_name, HDNET_NAME_MAX);
+            w[3 + HDNET_NAME_MAX + 0] = E.session_rules.ucf;
+            w[3 + HDNET_NAME_MAX + 1] = E.session_rules.wide;
+            w[3 + HDNET_NAME_MAX + 2] = 1;
+            w[3 + HDNET_NAME_MAX + 3] = 1;
+            w[3 + HDNET_NAME_MAX + 4] = E.session_rules.match_flags;
+            rel_send(same_ip, R_WELCOME, w, (int)sizeof w);
+            if (!spectator) broadcast_roster();
+            if (spectator && (E.state == HDNET_READY || E.state == HDNET_RUNNING || E.state == HDNET_RECONNECTING)) {
+                uint8_t s[RELMAX];
+                wr32(s, E.seed);
+                s[4] = E.round;
+                int k = 5 + roster_put(s + 5);
+                s[k++] = E.session_rules.ucf;
+                s[k++] = E.session_rules.wide;
+                s[k++] = 1;
+                s[k++] = 1;
+                s[k++] = E.session_rules.match_flags;
+                rel_send(same_ip, R_START, s, k);
+            }
+            return;
+        }
+        hdnet_log("hdnet: rejected duplicate join from same IP");
+        send_reject(from, HDNET_END_FULL);
+        return;
+    }
     Peer* p = NULL;
     int slot = -1;
     if (spectator) {
@@ -1367,7 +1520,8 @@ bool stall_ui(uint64_t t0, uint64_t now) {
 /* Wait (bounded) until every input of frame f is here. False: the session ended while waiting. */
 bool wait_frame(int32_t f) {
     uint64_t t0 = now_us();
-    uint64_t last_send = 0;
+    uint64_t last_send = t0;
+    int fast_resends = 0;
     bool waited = false;
     uint64_t limit = (uint64_t)(E.cfg.reconnect_ms ? E.cfg.reconnect_ms : 30000) * 1000ull;
     for (;;) {
@@ -1383,8 +1537,12 @@ bool wait_frame(int32_t f) {
         if (missing < 0) break;
         uint64_t now = now_us();
         if (!waited) { waited = true; E.st.stalls++; }
-        if (now - last_send > 8000) {
+        /* Fast 4 ms resend during initial stall burst (capped at 6 per frame to avoid flooding),
+         * then back off to 16 ms (50 ms during long reconnects). */
+        uint64_t resend_iv = (fast_resends < 6) ? 4000ull : ((now - t0 < 500000ull) ? 16000ull : 50000ull);
+        if (now - last_send >= resend_iv) {
             last_send = now;
+            if (fast_resends < 6) fast_resends++;
             if (E.spec) send_specack();
             else send_inputs();
         }
@@ -1417,7 +1575,7 @@ bool wait_frame(int32_t f) {
             return false;
         }
         stall_ui(t0, now);
-        hdnet_sleep_us(400);
+        hdnet_sleep_us(250);
     }
     if (waited) {
         uint64_t now = now_us();
@@ -1425,34 +1583,85 @@ bool wait_frame(int32_t f) {
         E.st.stall_ms += ms;
         if (ms > E.st.max_stall_ms) E.st.max_stall_ms = ms;
         if (ms > 500) E.last_stall_end = now;
+        if (ms >= 8) {
+            E.stall_triggered = true;
+            E.last_real_stall_frame = f;
+            if (E.stall_window_start < 0 || f - E.stall_window_start > 60) {
+                E.stall_window_start = f;
+                E.stall_window_count = 1;
+            } else {
+                E.stall_window_count++;
+            }
+        }
     }
     return true;
 }
 
-bool pad_idle(const HdPad& p) {
-    return p.button == 0 && p.sx == 0 && p.sy == 0 && p.cx == 0 && p.cy == 0 && p.lt == 0 && p.rt == 0;
-}
-
 void adapt_delay(const HdPad& cur) {
-    int want;
+    (void)cur;
+    enum { DELAY_UP_FRAMES = 16, DELAY_DOWN_FRAMES = 105, DELAY_STALL_COOLDOWN = 60, DELAY_BACKOFF_CLEAN_FRAMES = 600 };
     int s = E.cfg.delay;
-    if (s > 0) want = setting_to_delay(s);
-    else want = auto_delay();
-    if (want > E.delay) {
-        E.delay = want;
+    if (s > 0) {
+        int want = setting_to_delay(s);
+        E.stall_triggered = false;
+        E.delay_up = 0;
         E.delay_stable = 0;
-        hdnet_log("hdnet: input delay up to %d (rtt %.0f ms, jitter %.1f ms)", E.delay, worst_rtt(), worst_jit());
+        E.delay_down_backoff = 0;
+        if (want != E.delay) {
+            int prev = E.delay;
+            E.delay = want;
+            hdnet_log("hdnet: manual input delay %s to %d", want > prev ? "up" : "down", E.delay);
+            event(HDNET_EV_DELAY, E.delay);
+            if (E.delay_hist_n < 8) E.delay_hist[E.delay_hist_n++] = (E.frame << 4) | E.delay;
+        }
+        return;
+    }
+    /* Reset step-down backoff after a clean 10 s (600-frame) stall-free stretch. */
+    if (E.delay_down_backoff > 0 &&
+        (E.last_real_stall_frame < 0 || E.frame - E.last_real_stall_frame >= DELAY_BACKOFF_CLEAN_FRAMES)) {
+        E.delay_down_backoff = 0;
+    }
+    int want = auto_delay();
+    bool stalled = E.stall_triggered;
+    E.stall_triggered = false;
+    if (stalled && ((want > E.delay) || (E.stall_window_count >= 2 && E.delay < 6))) {
+        E.delay++;
+        E.delay_up = 0;
+        E.delay_stable = 0;
+        if (E.delay_down_backoff < 2) E.delay_down_backoff++;
+        if (want <= E.delay) E.stall_window_count = 0;
+        hdnet_log("hdnet: input delay up to %d (stall, rtt %.0f ms, jitter %.1f ms)", E.delay, worst_rtt(), worst_jit());
         event(HDNET_EV_DELAY, E.delay);
         if (E.delay_hist_n < 8) E.delay_hist[E.delay_hist_n++] = (E.frame << 4) | E.delay;
+        return;
+    }
+    if (want > E.delay) {
+        E.delay_stable = 0;
+        if (++E.delay_up >= DELAY_UP_FRAMES) {
+            E.delay++;
+            E.delay_up = 0;
+            hdnet_log("hdnet: input delay up to %d (rtt %.0f ms, jitter %.1f ms)", E.delay, worst_rtt(), worst_jit());
+            event(HDNET_EV_DELAY, E.delay);
+            if (E.delay_hist_n < 8) E.delay_hist[E.delay_hist_n++] = (E.frame << 4) | E.delay;
+        }
     } else if (want < E.delay) {
-        if (++E.delay_stable >= (s > 0 ? 1 : 300) && pad_idle(cur)) {
+        E.delay_up = 0;
+        bool cool = E.last_real_stall_frame < 0 || (E.frame - E.last_real_stall_frame >= DELAY_STALL_COOLDOWN);
+        int down_frames = DELAY_DOWN_FRAMES << E.delay_down_backoff; /* 105 -> 210 -> 420 */
+        if (cool && ++E.delay_stable >= down_frames) {
+            /* Stepping down by 1 never mutates self.ring[0..E.written]: frame (f + E.delay) was
+             * already written on the prior tick, so the write loop naturally skips 1 tick while
+             * keeping self.ring contiguous and wire-identical across all peers. */
             E.delay--;
             E.delay_stable = 0;
             hdnet_log("hdnet: input delay down to %d", E.delay);
             event(HDNET_EV_DELAY, E.delay);
             if (E.delay_hist_n < 8) E.delay_hist[E.delay_hist_n++] = (E.frame << 4) | E.delay;
         }
-    } else E.delay_stable = 0;
+    } else {
+        E.delay_up = 0;
+        E.delay_stable = 0;
+    }
 }
 
 void reset_peer(Peer* p) { new (p) Peer(); }
@@ -1466,8 +1675,13 @@ void reset_session() {
     stream_reset();
     memset(&E.st, 0, sizeof E.st);
     E.delay_hist_n = 0;
-    E.delay = 3;
+    E.delay = is_local_link() ? 1 : 2;
+    E.delay_up = 0;
     E.delay_stable = 0;
+    E.stall_triggered = false;
+    E.last_real_stall_frame = -1;
+    E.stall_window_start = -1;
+    E.stall_window_count = 0;
     free(E.hist); E.hist = NULL; E.hist_cap = 0; E.hist_np = 0; E.hist_mask = 0;
     E.stall_cb_at = 0; E.last_stall_end = 0;
     hdnet_rules_default(&E.session_rules);
@@ -1495,6 +1709,12 @@ extern "C" {
 int hdnet_init(const HdnetConfig* cfg, const HdnetCallbacks* cb) {
     if (E.up) hdnet_shutdown();
     E.cfg = *cfg;
+    E.cfg.delay = setting_to_delay(E.cfg.delay);
+    if (E.cfg.delay == 0) {
+        const char* env_d = HDNET_DEVENV("HDNET_DELAY");
+        if (env_d && env_d[0]) E.cfg.delay = setting_to_delay(atoi(env_d));
+        else if (g_manual_delay >= 0) E.cfg.delay = g_manual_delay;
+    }
     if (cb) E.cb = *cb; else memset(&E.cb, 0, sizeof E.cb);
     memset(E.my_name, 0, sizeof E.my_name);
     snprintf(E.my_name, sizeof E.my_name, "%s", cfg->name && cfg->name[0] ? cfg->name : "Player");
@@ -1510,6 +1730,7 @@ int hdnet_init(const HdnetConfig* cfg, const HdnetCallbacks* cb) {
     reset_session();
     E.state = HDNET_IDLE;
     E.up = true;
+    update_lockstep_flag();
     hdnet_log("hdnet: up on %s port %u (fingerprint %08x)", E.tx->name(), E.port, cfg->fingerprint);
     return 0;
 }
@@ -1520,6 +1741,7 @@ void hdnet_shutdown(void) {
     if (E.tx) { E.tx->close(); delete E.tx; E.tx = NULL; }
     free(E.hist); E.hist = NULL; E.hist_cap = 0;
     E.up = false;
+    update_lockstep_flag();
 }
 
 void hdnet_poll(void) {
@@ -1531,9 +1753,11 @@ int hdnet_host(void) {
     if (!E.up) return -1;
     reset_session();
     E.nbanned = 0;
+    E.ban_next = 0;
     E.host = true; E.me = 0;
     E.session = random_session();
     E.state = HDNET_HOSTING;
+    update_lockstep_flag();
     E.pl[0].present = true;
     snprintf(E.pl[0].name, HDNET_NAME_MAX, "%s", E.my_name);
     E.pl[0].addr.ip = 0; E.pl[0].addr.port = E.port;
@@ -1552,6 +1776,7 @@ int hdnet_join_slot(const HdnetAddr* host, int as_spectator, int want_slot) {
     E.host_addr = *host;
     E.pl[0].addr = *host;
     E.state = HDNET_JOINING;
+    update_lockstep_flag();
     E.join_started = now_us();
     E.pl[0].join_sent = 0;
     event(HDNET_EV_STATE, (int)E.state);
@@ -1599,7 +1824,13 @@ int hdnet_begin(void) {
     }
     /* initial delay from what the lobby measured */
     E.delay = E.cfg.delay > 0 ? setting_to_delay(E.cfg.delay) : auto_delay();
+    E.delay_up = 0;
     E.delay_stable = 0;
+    E.delay_down_backoff = 0;
+    E.stall_triggered = false;
+    E.last_real_stall_frame = -1;
+    E.stall_window_start = -1;
+    E.stall_window_count = 0;
     HdPad neutral;
     memset(&neutral, 0, sizeof neutral);
     Peer& self = E.pl[E.me];
@@ -1656,7 +1887,9 @@ void hdnet_kick(int slot) {
     if (!p || !p->present) return;
     rel_send(p, R_KICK, NULL, 0);
     rel_flush(p, now_us());
-    Engine::Banned& ban = E.banned[E.nbanned < 8 ? E.nbanned++ : 7];
+    Engine::Banned& ban = E.banned[E.ban_next];
+    E.ban_next = (E.ban_next + 1) % Engine::MAX_BANNED;
+    if (E.nbanned < Engine::MAX_BANNED) E.nbanned++;
     ban.addr = p->addr;
     ban.has_key = E.tx && E.tx->peer_key(p->addr, ban.key);
     p->present = false;
@@ -1668,6 +1901,7 @@ void hdnet_reset(void) {
     if (!E.up) return;
     reset_session();
     E.state = HDNET_IDLE;
+    update_lockstep_flag();
 }
 
 HdnetState hdnet_state(void) { return E.state; }
@@ -1724,7 +1958,21 @@ void hdnet_stats(HdnetStats* o) {
     *o = s;
 }
 
-void hdnet_set_delay(int setting) { E.cfg.delay = setting; }
+void hdnet_set_manual_delay(int frames) {
+    int d = setting_to_delay(frames);
+    g_manual_delay = d;
+    E.cfg.delay = d;
+    E.delay_up = 0;
+    E.delay_stable = 0;
+    E.delay_down_backoff = 0;
+}
+
+int hdnet_get_manual_delay(void) {
+    if (E.up) return E.cfg.delay;
+    return g_manual_delay >= 0 ? g_manual_delay : 0;
+}
+
+void hdnet_set_delay(int setting) { hdnet_set_manual_delay(setting); }
 
 int hdnet_chat_phrase(int id) {
     if (!E.up || id < 0 || id >= HDNET_PHRASE_COUNT) return -1;
@@ -1830,7 +2078,7 @@ int hdnet_core_get_session_rules(HdnetRules* out) {
 
 
 /* ---- game-facing per-tick API ------------------------------------------------------------------------------------------- */
-bool hdnet_lockstep(void) { return E.up && lockstep_on(); }
+bool hdnet_lockstep(void) { return __atomic_load_n(&E.lockstep_active, __ATOMIC_ACQUIRE) != 0; }
 
 bool hdnet_tick_begin(const HdPad* local, HdPad out[4], uint8_t present[4]) {
     HdPad neutral;
@@ -1931,10 +2179,26 @@ bool hdnet_scene_hold(void) {
 uint64_t hdnet_pace_adjust_ns(void) {
     if (!hdnet_lockstep() || E.spec) return 0;
     double lead = lead_max();
-    if (lead <= 0.6) return 0;
-    double ns = (lead - 0.5) * 1.0e6;
-    if (ns > 2.0e6) ns = 2.0e6;
+    if (lead <= 0.5) return 0;
+    double ns = (lead - 0.4) * 1.2e6;
+    if (ns > 2.5e6) ns = 2.5e6;
     return (uint64_t)ns;
+}
+
+int32_t hdnet_pace_adjust_signed_us(void) {
+    if (!hdnet_lockstep() || E.spec) return 0;
+    double lead = lead_max();
+    if (lead > 0.5) {
+        double us = (lead - 0.4) * 1200.0;
+        if (us > 2500.0) us = 2500.0;
+        return (int32_t)us;
+    }
+    if (lead < -0.5) {
+        double us = (-lead - 0.4) * 1000.0;
+        if (us > 1500.0) us = 1500.0;
+        return -(int32_t)us;
+    }
+    return 0;
 }
 
 bool hdnet_app_send(uint8_t type, const void* payload, int len) {

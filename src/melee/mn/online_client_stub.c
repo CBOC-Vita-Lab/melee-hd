@@ -334,6 +334,7 @@ WEAK void oc_register(const char* name)
 }
 WEAK void oc_rename(const char* name) { init(); scopy(acct.name, 16, name); op_kind = 0; later(&op_state, LATENCY); }
 WEAK void oc_set_relay_only(bool on) { init(); acct.relay_only = on; }
+WEAK int oc_input_delay(void) { init(); return acct.input_delay; }
 WEAK void oc_set_input_delay(int d) { init(); acct.input_delay = d; }
 WEAK void oc_set_ping_hud(bool on) { init(); acct.ping_hud = on; }
 WEAK void oc_set_replays(bool on) { init(); acct.replays = on; }

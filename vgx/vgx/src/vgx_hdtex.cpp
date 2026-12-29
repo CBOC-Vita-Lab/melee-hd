@@ -63,19 +63,23 @@ namespace {
 
 constexpr uint8_t kDxt1 = 1, kDxt5 = 3;
 enum : uint8_t { kNew = 0, kQueued, kReady, kDisk, kFailed }; // a record's state
+enum : uint8_t { kFlagLoaded = 1u, kFlagUseAlt = 2u };        // per-record conversion flags (g_recFlags)
+constexpr uint32_t kNoAlt = 0xFFFFFFFFu;
 
 struct Rec {
     uint64_t hash, tlut;   // Dolphin's XXH64 of the level-0 texels and of the palette (0 without)
     uint32_t path;         // into g_paths, relative to the root
+    uint32_t altPath;      // sibling .png offset into g_paths when .dds shadowed a .png (kNoAlt if none)
     uint16_t w, h;         // the original texture's size
     uint8_t fmt;           // its GX format (the number in the name)
     uint8_t mips;          // the name carries _m (the sampler had a mip filter)
     uint8_t wild;          // 0 exact, 1 palette wildcard (_$_ after the texture hash), 2 texture wildcard (_$_ in place of it)
+    uint8_t isDds;         // 1 for .dds, 0 for .png
 };
 struct Blob {
     uint16_t w = 0, h = 0;
     uint8_t format = kDxt1, levels = 0;
-    img::Buf data; // all levels, level 0 first, down to 1x1
+    img::Buf data; // levels starting at level 0, down to 1x1 (or <= 4x4 for direct DDS)
 };
 
 void (*g_log)(const char*, ...) = nullptr;
@@ -90,6 +94,7 @@ std::vector<Rec>& g_recs = *new std::vector<Rec>; // sorted by Less()
 std::vector<char>& g_paths = *new std::vector<char>;
 std::vector<uint64_t>& g_shapes = *new std::vector<uint64_t>; // sorted ShapeKey()s: the filter in front of the hash
 std::atomic<uint8_t>* g_state = nullptr;
+std::atomic<uint8_t>* g_recFlags = nullptr; // kFlagLoaded / kFlagUseAlt per record
 std::vector<std::shared_ptr<Blob>>& g_blob = *new std::vector<std::shared_ptr<Blob>>; // (g_mtx)
 std::vector<uint64_t>& g_stamp = *new std::vector<uint64_t>;             // (g_mtx) use counter of a held blob
 std::vector<uint8_t>& g_cacheOk = *new std::vector<uint8_t>;            // (g_mtx) a valid cache file exists
@@ -117,6 +122,8 @@ inline uint64_t ShapeKey(uint32_t fmt, uint32_t w, uint32_t h) { return (static_
 inline uint64_t NowNs() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(port::SteadyNow().time_since_epoch()).count());
 }
+inline const char* PathOf(const Rec& r) { return &g_paths[r.path]; }
+inline const char* AltPathOf(const Rec& r) { return r.altPath != kNoAlt ? &g_paths[r.altPath] : nullptr; }
 inline bool Less(const Rec& a, const Rec& b) {
     if (a.wild != b.wild) return a.wild < b.wild;
     if (a.hash != b.hash) return a.hash < b.hash;
@@ -126,8 +133,18 @@ inline bool Less(const Rec& a, const Rec& b) {
     if (a.h != b.h) return a.h < b.h;
     return a.mips < b.mips;
 }
+inline bool SortLess(const Rec& a, const Rec& b) {
+    if (a.wild != b.wild) return a.wild < b.wild;
+    if (a.hash != b.hash) return a.hash < b.hash;
+    if (a.tlut != b.tlut) return a.tlut < b.tlut;
+    if (a.fmt != b.fmt) return a.fmt < b.fmt;
+    if (a.w != b.w) return a.w < b.w;
+    if (a.h != b.h) return a.h < b.h;
+    if (a.mips != b.mips) return a.mips < b.mips;
+    if (a.isDds != b.isDds) return a.isDds > b.isDds; // prefer .dds over .png when both exist for the same key
+    return std::strcmp(PathOf(a), PathOf(b)) < 0;      // deterministic tie-break across directory scan orders
+}
 inline bool SameKey(const Rec& a, const Rec& b) { return a.wild == b.wild && a.hash == b.hash && a.tlut == b.tlut && a.fmt == b.fmt && a.w == b.w && a.h == b.h && a.mips == b.mips; }
-inline const char* PathOf(const Rec& r) { return &g_paths[r.path]; }
 
 // A log line: the platform's log file when the host gave a logger, else the basic log, else stderr.
 void Basic(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -253,8 +270,8 @@ void Scan(const std::string& rel, int depth, uint64_t& files, uint64_t& skipped)
         ++files;
         Rec r{};
         names::Name nm;
-        if (names::IsMipFile(name) || !names::Parse(name, nm)) { ++skipped; return; } // (<stem>_mipN.png are mip levels of <stem>.png, found when it is converted)
-        r.hash = nm.hash; r.tlut = nm.tlut; r.w = nm.w; r.h = nm.h; r.fmt = nm.fmt; r.mips = nm.mips; r.wild = nm.wild;
+        if (names::IsMipFile(name) || !names::Parse(name, nm)) { ++skipped; return; } // (<stem>_mipN.png/.dds are mip levels of <stem>.png/.dds)
+        r.hash = nm.hash; r.tlut = nm.tlut; r.altPath = kNoAlt; r.w = nm.w; r.h = nm.h; r.fmt = nm.fmt; r.mips = nm.mips; r.wild = nm.wild; r.isDds = nm.isDds;
         if (g_recs.size() >= 200000) return;
         const std::string full = rel.empty() ? std::string(name) : rel + "/" + name;
         r.path = static_cast<uint32_t>(g_paths.size());
@@ -438,23 +455,201 @@ void Fail(uint32_t idx, const Rec& r, const char* why, Why kind) {
 void Convert(uint32_t idx) {
     const Rec& r = g_recs[idx];
     const uint64_t t0 = NowNs();
-    const std::string srcPath = g_root + "/" + PathOf(r);
+    const std::string cpath = CachePath(r);
+    bool usePngPath = !r.isDds || ((g_recFlags[idx].load(std::memory_order_acquire) & kFlagUseAlt) != 0u);
+    const char* relPath = (r.isDds && usePngPath && r.altPath != kNoAlt) ? AltPathOf(r) : PathOf(r);
+
+    if (!usePngPath) {
+        // Header-first .dds path: read only the <= 148-byte header, then fseek/fread only the needed mip bytes.
+        const std::string ddsPath = g_root + "/" + PathOf(r);
+        FInfo fi;
+        if (!StatPath(ddsPath.c_str(), fi) || fi.dir) { Fail(idx, r, "cannot be found on the card", kWhyIo); return; }
+        if (fi.size == 0u || fi.size > img::kMaxDdsFileBytes) {
+            char msg[160];
+            if (fi.size == 0u) std::snprintf(msg, sizeof msg, "is empty");
+            else std::snprintf(msg, sizeof msg, "is too large (more than %u MiB)", static_cast<unsigned>(img::kMaxDdsFileBytes >> 20));
+            Fail(idx, r, msg, fi.size > img::kMaxDdsFileBytes ? kWhyBig : kWhyIo);
+            return;
+        }
+        FILE* f = std::fopen(ddsPath.c_str(), "rb");
+        if (!f) { Fail(idx, r, "cannot be opened", kWhyIo); return; }
+        uint8_t hdr[148];
+        const size_t hdrGot = std::fread(hdr, 1, sizeof hdr, f);
+        img::DdsInfo dds;
+        const img::Status st = img::ParseDdsHeader(hdr, hdrGot, fi.size, dds);
+        if (st != img::Status::Ok) {
+            std::fclose(f);
+            if ((st == img::Status::Unsupported || st == img::Status::BadData) && r.altPath != kNoAlt) {
+                g_recFlags[idx].fetch_or(kFlagUseAlt, std::memory_order_release);
+                if (g_logLeft > 0) {
+                    --g_logLeft;
+                    Basic("hdtex: %s (%s): falling back to sibling %s", PathOf(r), img::StatusName(st), AltPathOf(r));
+                }
+                usePngPath = true;
+                relPath = AltPathOf(r);
+            } else {
+                Fail(idx, r, img::StatusName(st), st == img::Status::TooBig ? kWhyBig : (st == img::Status::NoMem ? kWhyIo : kWhyBad));
+                return;
+            }
+        } else {
+            const bool requireFullChain = !backend::GetCaps().mipClamp;
+            img::DdsDirectPlan plan;
+            if (img::PlanDdsDirect(dds, g_maxDim, plan, requireFullChain)) {
+                // Zero-recompression fast path: skip ReadCache(), fseek directly to plan.offset, fread ONLY plan.bytes.
+                auto b = std::make_shared<Blob>();
+                b->w = static_cast<uint16_t>(plan.w);
+                b->h = static_cast<uint16_t>(plan.h);
+                b->format = plan.isDxt5 ? kDxt5 : kDxt1;
+                b->levels = static_cast<uint8_t>(plan.levels);
+                if (!b->data.Alloc(plan.bytes)) {
+                    std::fclose(f);
+                    Fail(idx, r, "does not fit in memory (texture)", kWhyIo);
+                    return;
+                }
+                const bool readOk = std::fseek(f, static_cast<long>(plan.offset), SEEK_SET) == 0 &&
+                                    std::fread(b->data.p, 1, plan.bytes, f) == plan.bytes;
+                if (!readOk) {
+                    std::fclose(f);
+                    Fail(idx, r, "could not be read to the end", kWhyIo);
+                    return;
+                }
+                // DX10 alphaMode == 3 (explicit opaque DXT1): if any block uses c0 <= c1 with index 3 (transparent black
+                // on UBC1_ABGR / S3TC DXT1a), fall back to decode (forcing alpha = 255) -> MakeBlob() -> .hdc cache.
+                if (dds.format == img::DdsFormat::Dxt1 && dds.alphaMode == 3u &&
+                    img::Dxt1HasTransparentIndex(b->data.p, plan.bytes)) {
+                    b.reset();
+                } else {
+                    std::fclose(f);
+                    const uint64_t ns = NowNs() - t0;
+                    const bool firstLoad = (g_recFlags[idx].fetch_or(kFlagLoaded, std::memory_order_acq_rel) & kFlagLoaded) == 0u;
+                    if (firstLoad) {
+                        if (plan.baseLevel > 0) g_downscaled.fetch_add(1, std::memory_order_relaxed);
+                        g_converted.fetch_add(1, std::memory_order_relaxed);
+                        g_convertNs.fetch_add(ns, std::memory_order_relaxed);
+                        if (ns > g_convertMaxNs.load(std::memory_order_relaxed)) g_convertMaxNs.store(ns, std::memory_order_relaxed);
+                    } else {
+                        g_fromCache.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (g_logLeft > 0) {
+                        --g_logLeft;
+                        Basic("hdtex: %s %ux%u%s -> %ux%u %s, %u levels, %u KiB, direct DDS%s in %.1f ms",
+                              PathOf(r), dds.w, dds.h, plan.baseLevel > 0 ? " (top mips skipped)" : "", b->w, b->h,
+                              b->format == kDxt5 ? "DXT5" : "DXT1", b->levels, static_cast<unsigned>(b->data.n >> 10),
+                              firstLoad ? "" : " (reloaded)", ns / 1e6);
+                    }
+                    HoldBlob(idx, std::move(b), false);
+                    return;
+                }
+            }
+            // Fallback path (mip-less > 4x4, non-PoT, oversized without usable mips, DXT3, uncompressed RGBA8/BGRA8,
+            // non-mipClamp partial chain, or DX10 opaque DXT1 with punch-through index 3): check .hdc cache first,
+            // else fseek/fread ONLY the selected mip level, decode to RGBA8, free lvlBuf, then MakeBlob() + .hdc cache.
+            if (!g_cache.empty()) {
+                if (std::shared_ptr<Blob> cb = ReadCache(cpath, fi)) {
+                    std::fclose(f);
+                    const uint64_t ns = NowNs() - t0;
+                    HoldBlob(idx, std::move(cb), true);
+                    g_fromCache.fetch_add(1, std::memory_order_relaxed);
+                    if (g_logLeft > 0) { --g_logLeft; Basic("hdtex: %s read from the cache in %.1f ms", PathOf(r), ns / 1e6); }
+                    return;
+                }
+            }
+            uint32_t decLevel = 0;
+            while (decLevel + 1u < dds.mipCount &&
+                   (static_cast<uint64_t>(dds.mips[decLevel].w) * dds.mips[decLevel].h > g_maxPixels ||
+                    ((dds.mips[decLevel].w > g_maxDim || dds.mips[decLevel].h > g_maxDim) &&
+                     (dds.mips[decLevel + 1u].w >= g_maxDim || dds.mips[decLevel + 1u].h >= g_maxDim)))) {
+                ++decLevel;
+            }
+            const img::DdsMip& dm = dds.mips[decLevel];
+            if (static_cast<uint64_t>(dm.w) * dm.h > g_maxPixels) {
+                std::fclose(f);
+                Fail(idx, r, "image too large (over GXV_HDTEX_SRCMAX megapixels without usable mipmaps)", kWhyBig);
+                return;
+            }
+            img::Buf lvlBuf;
+            if (!lvlBuf.Alloc(dm.size)) {
+                std::fclose(f);
+                Fail(idx, r, "does not fit in memory (DDS level)", kWhyIo);
+                return;
+            }
+            const bool readOk = std::fseek(f, static_cast<long>(dm.offset), SEEK_SET) == 0 &&
+                                std::fread(lvlBuf.p, 1, dm.size, f) == dm.size;
+            std::fclose(f);
+            if (!readOk) {
+                Fail(idx, r, "could not be read to the end", kWhyIo);
+                return;
+            }
+            img::Image im;
+            im.w = dm.w;
+            im.h = dm.h;
+            if (!im.rgba.Alloc(static_cast<size_t>(dm.w) * dm.h * 4u)) {
+                Fail(idx, r, "does not fit in memory (DDS decode)", kWhyIo);
+                return;
+            }
+            if (dds.format == img::DdsFormat::Dxt1 || dds.format == img::DdsFormat::Dxt5) {
+                texcomp::DecodeDxt(lvlBuf.p, dm.w, dm.h, dds.format == img::DdsFormat::Dxt5, im.rgba.p);
+                if (dds.format == img::DdsFormat::Dxt1 && dds.alphaMode == 3u) {
+                    const size_t px = static_cast<size_t>(dm.w) * dm.h;
+                    for (size_t i = 0; i < px; ++i) im.rgba.p[i * 4u + 3u] = 255u;
+                }
+            } else if (dds.format == img::DdsFormat::Dxt3) {
+                img::DecodeDxt3(lvlBuf.p, dm.w, dm.h, im.rgba.p);
+            } else if (!img::UnpackDdsRgba(dds.format, lvlBuf.p, dm.w, dm.h, im.rgba.p)) {
+                Fail(idx, r, "unsupported DDS format", kWhyBad);
+                return;
+            }
+            lvlBuf.Reset();
+            auto b = std::make_shared<Blob>();
+            if (const char* e = MakeBlob(im, *b, std::string(), std::string(), decLevel > 0)) { Fail(idx, r, e, kWhyIo); return; }
+            im.rgba.Reset();
+            bool wrote = false;
+            if (!g_cache.empty()) {
+                MakeDirs(g_cache);
+                wrote = WriteCache(cpath, fi, *b);
+                if (wrote) g_cacheWrites.fetch_add(1, std::memory_order_relaxed);
+            }
+            const uint64_t ns = NowNs() - t0;
+            const bool firstLoad = (g_recFlags[idx].fetch_or(kFlagLoaded, std::memory_order_acq_rel) & kFlagLoaded) == 0u;
+            if (firstLoad) {
+                if (decLevel > 0) g_downscaled.fetch_add(1, std::memory_order_relaxed);
+                g_converted.fetch_add(1, std::memory_order_relaxed);
+                g_convertNs.fetch_add(ns, std::memory_order_relaxed);
+                if (ns > g_convertMaxNs.load(std::memory_order_relaxed)) g_convertMaxNs.store(ns, std::memory_order_relaxed);
+            } else {
+                g_fromCache.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (g_logLeft > 0) {
+                --g_logLeft;
+                Basic("hdtex: %s %ux%u%s -> %ux%u %s, %u levels, %u KiB, converted from DDS in %.1f ms%s",
+                      PathOf(r), dds.w, dds.h, decLevel > 0 ? " (top mips skipped)" : "", b->w, b->h,
+                      b->format == kDxt5 ? "DXT5" : "DXT1", b->levels, static_cast<unsigned>(b->data.n >> 10), ns / 1e6,
+                      wrote ? ", cached" : (g_cache.empty() ? "" : ", cache not written"));
+            }
+            HoldBlob(idx, std::move(b), wrote);
+            return;
+        }
+    }
+
+    const std::string srcPath = g_root + "/" + relPath;
     FInfo fi;
     if (!StatPath(srcPath.c_str(), fi) || fi.dir) { Fail(idx, r, "cannot be found on the card", kWhyIo); return; }
-    const std::string cpath = CachePath(r);
-    if (std::shared_ptr<Blob> b = ReadCache(cpath, fi)) {
-        const uint64_t ns = NowNs() - t0;
-        HoldBlob(idx, std::move(b), true);
-        g_fromCache.fetch_add(1, std::memory_order_relaxed);
-        if (g_logLeft > 0) { --g_logLeft; Basic("hdtex: %s read from the cache in %.1f ms", PathOf(r), ns / 1e6); }
-        return;
+    if (!g_cache.empty()) {
+        if (std::shared_ptr<Blob> b = ReadCache(cpath, fi)) {
+            const uint64_t ns = NowNs() - t0;
+            HoldBlob(idx, std::move(b), true);
+            g_fromCache.fetch_add(1, std::memory_order_relaxed);
+            if (g_logLeft > 0) { --g_logLeft; Basic("hdtex: %s read from the cache in %.1f ms", relPath, ns / 1e6); }
+            return;
+        }
     }
     img::Buf file;
     const char* why = nullptr;
     if (!ReadFile(srcPath, kMaxFileBytes, file, &why)) {
         char msg[160];
         const bool big = fi.size > kMaxFileBytes;
-        std::snprintf(msg, sizeof msg, "%s%s", why, big ? " (more than 32 MiB)" : "");
+        if (big) std::snprintf(msg, sizeof msg, "%s (more than %u MiB)", why, static_cast<unsigned>(kMaxFileBytes >> 20));
+        else std::snprintf(msg, sizeof msg, "%s", why);
         Fail(idx, r, msg, big ? kWhyBig : kWhyIo);
         return;
     }
@@ -471,7 +666,6 @@ void Convert(uint32_t idx) {
         Fail(idx, r, msg, st == img::Status::TooBig ? kWhyBig : (st == img::Status::NoMem ? kWhyIo : kWhyBad));
         return;
     }
-    if (factor > 1) g_downscaled.fetch_add(1, std::memory_order_relaxed);
     const uint32_t sw = im.w * factor, sh = im.h * factor; // (the source's size, up to the last partial box)
     auto b = std::make_shared<Blob>();
     const size_t dot = srcPath.size() > 4 ? srcPath.size() - 4 : 0;
@@ -484,12 +678,18 @@ void Convert(uint32_t idx) {
         if (wrote) g_cacheWrites.fetch_add(1, std::memory_order_relaxed);
     }
     const uint64_t ns = NowNs() - t0;
-    g_converted.fetch_add(1, std::memory_order_relaxed);
-    g_convertNs.fetch_add(ns, std::memory_order_relaxed);
-    if (ns > g_convertMaxNs.load(std::memory_order_relaxed)) g_convertMaxNs.store(ns, std::memory_order_relaxed);
+    const bool firstLoad = (g_recFlags[idx].fetch_or(kFlagLoaded, std::memory_order_acq_rel) & kFlagLoaded) == 0u;
+    if (firstLoad) {
+        if (factor > 1) g_downscaled.fetch_add(1, std::memory_order_relaxed);
+        g_converted.fetch_add(1, std::memory_order_relaxed);
+        g_convertNs.fetch_add(ns, std::memory_order_relaxed);
+        if (ns > g_convertMaxNs.load(std::memory_order_relaxed)) g_convertMaxNs.store(ns, std::memory_order_relaxed);
+    } else {
+        g_fromCache.fetch_add(1, std::memory_order_relaxed);
+    }
     if (g_logLeft > 0) {
         --g_logLeft;
-        Basic("hdtex: %s %ux%u%s -> %ux%u %s, %u levels, %u KiB, converted in %.1f ms%s", PathOf(r), sw, sh, factor > 1 ? " (reduced while decoded)" : "", b->w, b->h,
+        Basic("hdtex: %s %ux%u%s -> %ux%u %s, %u levels, %u KiB, converted in %.1f ms%s", relPath, sw, sh, factor > 1 ? " (reduced while decoded)" : "", b->w, b->h,
               b->format == kDxt5 ? "DXT5" : "DXT1", b->levels, static_cast<unsigned>(b->data.n >> 10), ns / 1e6,
               wrote ? ", cached" : (g_cache.empty() ? "" : ", cache not written"));
     }
@@ -579,7 +779,7 @@ void NoteName(uint64_t hash, uint64_t tlut, const TexReplaceQuery& q, bool found
     if (!g_namesSeen.insert(k).second) return;
     --g_namesLeft;
     const std::string name = names::Make(q.width, q.height, q.hasMips, hash, tlut, names::IsPaletted(q.fmt), q.fmt);
-    Basic("hdtex: want %s.png%s", name.c_str(), found ? " (in the pack)" : "");
+    Basic("hdtex: want %s.png/.dds%s", name.c_str(), found ? " (in the pack)" : "");
 }
 
 bool Replace(const TexReplaceQuery& q, TexUpload& up) {
@@ -665,6 +865,54 @@ bool Replace(const TexReplaceQuery& q, TexUpload& up) {
 
 bool Ready(uint32_t id) { return id >= 1 && id <= g_recs.size() && g_state[id - 1].load(std::memory_order_acquire) == kReady; }
 
+struct RootPick {
+    bool foundPack = false;
+    bool hadExistingDir = false;
+    std::string firstEmptyRoot;
+    uint64_t files = 0, skipped = 0;
+    uint64_t firstEmptyFiles = 0, firstEmptySkipped = 0;
+};
+
+// Scans candidate pack roots in priority order. Accepts the first existing directory that contains at least one
+// Dolphin-named texture; remembers the first existing empty/non-matching directory so an empty ux0: folder never
+// hides a populated uma0: folder, while still preserving GXV_HDTEX_NAMES dump mode and the empty-pack log message.
+RootPick PickAndScanRoot(const std::vector<std::string>& roots) {
+    RootPick pick;
+    g_root.clear();
+    g_recs.clear();
+    g_paths.clear();
+    for (const std::string& c : roots) {
+        FInfo fi;
+        if (!StatPath(c.c_str(), fi) || !fi.dir) continue;
+        g_root = c;
+        g_recs.clear();
+        g_paths.clear();
+        uint64_t curFiles = 0, curSkipped = 0;
+        Scan(std::string(), 0, curFiles, curSkipped);
+        if (!g_recs.empty()) {
+            pick.foundPack = true;
+            pick.files = curFiles;
+            pick.skipped = curSkipped;
+            return pick;
+        }
+        if (!pick.hadExistingDir) {
+            pick.hadExistingDir = true;
+            pick.firstEmptyRoot = c;
+            pick.firstEmptyFiles = curFiles;
+            pick.firstEmptySkipped = curSkipped;
+        }
+        g_root.clear();
+        g_recs.clear();
+        g_paths.clear();
+    }
+    if (pick.hadExistingDir) {
+        g_root = pick.firstEmptyRoot;
+        pick.files = pick.firstEmptyFiles;
+        pick.skipped = pick.firstEmptySkipped;
+    }
+    return pick;
+}
+
 } // namespace
 
 void Install(void (*log)(const char* fmt, ...)) {
@@ -676,20 +924,29 @@ void Install(void (*log)(const char* fmt, ...)) {
     g_sync = EnvInt("GXV_HDTEX_SYNC", 0) != 0;
     const uint64_t t0 = NowNs();
     std::vector<std::string> roots;
-    if (const char* e = std::getenv("GXV_HDTEX_PATH"); e && *e) roots.emplace_back(e);
+    if (const char* e = std::getenv("GXV_HDTEX_PATH"); e && *e) {
+        roots.emplace_back(e);
+        if (const char* fb = std::getenv("GXV_HDTEX_PATH_FALLBACK"); fb && *fb)
+            roots.emplace_back(fb);
+    }
 #ifdef __vita__
     else { roots.emplace_back("ux0:data/melee-hd/textures"); roots.emplace_back("uma0:data/melee-hd/textures"); }
 #endif
     for (std::string& s : roots) while (s.size() > 1 && s.back() == '/') s.pop_back();
-    bool found = false;
-    for (const std::string& c : roots) {
-        FInfo fi;
-        if (StatPath(c.c_str(), fi) && fi.dir) { g_root = c; found = true; break; }
-    }
+    if (roots.size() == 2 && roots[0] == roots[1]) roots.pop_back();
+    const RootPick pick = PickAndScanRoot(roots);
+    const bool found = pick.foundPack || pick.hadExistingDir;
     if (!found && !g_names) {
         if (!roots.empty()) Basic("hdtex: no texture pack folder (%s): the game's own textures. A Dolphin HD pack goes in ux0:data/melee-hd/textures", roots[0].c_str());
         g_mode = 0;
         return;
+    }
+    if (pick.foundPack && pick.hadExistingDir) {
+        if (pick.firstEmptyFiles == 0)
+            Boot("hdtex: %s is empty; using %s", pick.firstEmptyRoot.c_str(), g_root.c_str());
+        else
+            Boot("hdtex: %s holds no Dolphin texture names (%llu files); using %s", pick.firstEmptyRoot.c_str(),
+                 static_cast<unsigned long long>(pick.firstEmptyFiles), g_root.c_str());
     }
     if (const char* e = std::getenv("GXV_HDTEX_CACHE"); e && *e) g_cache = e;
 #ifdef __vita__
@@ -708,19 +965,34 @@ void Install(void (*log)(const char* fmt, ...)) {
     g_maxPixels = static_cast<uint64_t>(std::max<long>(1, EnvInt("GXV_HDTEX_SRCMAX", 16))) * 1000000ull + 777216ull;
     g_maxStreamPixels = static_cast<uint64_t>(std::min<long>(268, std::max<long>(0, EnvInt("GXV_HDTEX_SRCFIT", 268)))) * 1000000ull + 435456ull; // (268: 16384 x 16384)
 #endif
-    g_maxDim = static_cast<uint32_t>(std::min<long>(4096, std::max<long>(4, EnvInt("GXV_HDTEX_MAXDIM", 2048))));
+#ifdef __vita__
+    constexpr long kMaxDimCap = 2048; // Vita SGX543 swizzled DXT cap (gxm_tex.cpp)
+#else
+    constexpr long kMaxDimCap = 4096;
+#endif
+    g_maxDim = static_cast<uint32_t>(std::min<long>(kMaxDimCap, std::max<long>(4, EnvInt("GXV_HDTEX_MAXDIM", 2048))));
     g_mipFilter = EnvInt("GXV_HDTEX_TRILINEAR", 0) ? FILT_LIN_MIP_LIN : FILT_LIN_MIP_NEAR;
     g_logLeft = EnvInt("GXV_HDTEX_LOG", 64);
-    uint64_t files = 0, skipped = 0;
-    if (found) Scan(std::string(), 0, files, skipped);
-    std::sort(g_recs.begin(), g_recs.end(), Less);
-    // (two files of one texture, e.g. in two folders: the first stays)
-    g_recs.erase(std::unique(g_recs.begin(), g_recs.end(), [](const Rec& a, const Rec& b) { return SameKey(a, b) && a.mips == b.mips; }), g_recs.end());
+    const uint64_t files = pick.files, skipped = pick.skipped;
+    std::sort(g_recs.begin(), g_recs.end(), SortLess);
+    // Deduplicate identical keys: .dds wins over .png, remembering the first sibling .png in altPath for automatic
+    // fallback if the .dds turns out to be unsupported (e.g. BC7) or damaged.
+    size_t out = 0;
+    for (size_t i = 0; i < g_recs.size(); ++i) {
+        if (out > 0 && SameKey(g_recs[out - 1], g_recs[i])) {
+            if (g_recs[out - 1].isDds && !g_recs[i].isDds && g_recs[out - 1].altPath == kNoAlt)
+                g_recs[out - 1].altPath = g_recs[i].path;
+            continue;
+        }
+        g_recs[out++] = g_recs[i];
+    }
+    g_recs.resize(out);
+    g_shapes.clear();
     for (const Rec& r : g_recs) g_shapes.push_back(ShapeKey(r.fmt, r.w, r.h));
     std::sort(g_shapes.begin(), g_shapes.end());
     g_shapes.erase(std::unique(g_shapes.begin(), g_shapes.end()), g_shapes.end());
     if (g_recs.empty() && !g_names) {
-        Basic("hdtex: %s holds no Dolphin texture names (tex1_<w>x<h>_<hash>_<fmt>.png; %llu files, %llu not matching): the game's own textures", g_root.c_str(),
+        Basic("hdtex: %s holds no Dolphin texture names (tex1_<w>x<h>_<hash>_<fmt>.png/.dds; %llu files, %llu not matching): the game's own textures", g_root.c_str(),
               static_cast<unsigned long long>(files), static_cast<unsigned long long>(skipped));
         g_mode = 0;
         g_recs.clear();
@@ -729,17 +1001,22 @@ void Install(void (*log)(const char* fmt, ...)) {
     }
     const size_t n = g_recs.size();
     g_state = new std::atomic<uint8_t>[n ? n : 1];
-    for (size_t i = 0; i < n; ++i) g_state[i].store(kNew, std::memory_order_relaxed);
+    g_recFlags = new std::atomic<uint8_t>[n ? n : 1];
+    for (size_t i = 0; i < n; ++i) {
+        g_state[i].store(kNew, std::memory_order_relaxed);
+        g_recFlags[i].store(0, std::memory_order_relaxed);
+    }
     g_blob.assign(n, nullptr);
     g_stamp.assign(n, 0);
     g_cacheOk.assign(n, 0);
     SetTextureReplaceHook(&Replace, g_mipFilter, &Ready);
     Boot("hdtex: pack %s: %llu textures of %llu shapes (%llu files, %llu not Dolphin names), listed in %.1f ms; cache %s; GPU budget %llu KiB, memory %llu KiB, up to %ux%u, "
-         "source decoded whole up to %.1f megapixels, reduced while decoded up to %.1f, files up to %llu MiB%s%s%s",
+         "source decoded whole up to %.1f megapixels, reduced while decoded up to %.1f, files up to %llu MiB PNG / %llu MiB DDS%s%s%s",
          g_root.empty() ? "(none)" : g_root.c_str(), static_cast<unsigned long long>(n), static_cast<unsigned long long>(g_shapes.size()), static_cast<unsigned long long>(files),
          static_cast<unsigned long long>(skipped), (NowNs() - t0) / 1e6, g_cache.empty() ? "off" : g_cache.c_str(), static_cast<unsigned long long>(g_budget >> 10),
          static_cast<unsigned long long>(g_ramBudget >> 10), g_maxDim, g_maxDim, g_maxPixels / 1e6, g_maxStreamPixels / 1e6,
-         static_cast<unsigned long long>(kMaxFileBytes >> 20), g_mode == 2 ? "; DRY RUN (GXV_HDTEX=2): originals uploaded" : "",
+         static_cast<unsigned long long>(kMaxFileBytes >> 20), static_cast<unsigned long long>(img::kMaxDdsFileBytes >> 20),
+         g_mode == 2 ? "; DRY RUN (GXV_HDTEX=2): originals uploaded" : "",
          g_sync ? "; SYNC (GXV_HDTEX_SYNC)" : "", g_names ? "; NAMES (GXV_HDTEX_NAMES)" : "");
 }
 

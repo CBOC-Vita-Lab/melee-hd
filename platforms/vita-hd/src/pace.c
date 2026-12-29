@@ -28,17 +28,20 @@
 #endif
 
 /* ---- Frame Rate (options.frame_rate: 0 Auto, 1 = 60, 2 = 30) ------------------------------------------------------------------------
- * Auto is 60 only when the console can hold it: the fourth core proven usable (CapUnlocker; vita_cores.cpp's probe) AND the ARM core measured
- * at an overclock (>= MELEE_FPS_AUTO_MIN_MHZ).  Otherwise 30: every second refresh shows a picture that carries two game ticks, so the game runs
- * at the same speed and the front end / back end get two refreshes per picture (a stock 444 MHz, three-core console cannot keep 60 in a 4-player
- * match: FoD 4P ran 38-44 fps at 498 MHz on three cores, and the 60 path then slowed the GAME down, because the sim waits for the renderer).
+ * Auto runs at 60 FPS whenever the ARM core is at least MELEE_FPS_AUTO_MIN_MHZ (420 MHz, covering stock 444 MHz as well as 500 MHz OC).
+ * On 500 MHz + 4-core OC consoles (core3 && mhz >= MELEE_FPS_OC_MIN_MHZ), matches stay unconditionally at 60 (stock_tier == 0).
+ * On stock 444 MHz / 3-core consoles (stock_tier == 1), light matches (1v1/2P/light 4P) hold 60 FPS while genuinely overloaded 4P matches
+ * smoothly step down via adaptive cadence (menu_cadence.h, wider match hysteresis) to an even 30 pictures a second carrying 2 game ticks each
+ * (full 60 Hz game speed), resetting to 60 FPS on the next scene.  Underclocked consoles (< 420 MHz) stay at a steady 30.
  * Decided once at boot by a helper thread ~1.5 s in (after clocks.c's deferred clock request), again after each resume from sleep (the
  * fourth core can be lost there and the clock reset); logged at boot level.  The page's setting applies at the next delivery (restart-free). */
-#define MELEE_FPS_AUTO_MIN_MHZ 470u   /* 500 MHz measures 495-498, stock 444 measures ~442; clocks.c treats >= 470 as "a profile is in place" too */
+#define MELEE_FPS_AUTO_MIN_MHZ 420u   /* stock 444 MHz measures ~442; below 420 (e.g. 333 MHz power-save) stays 30 */
+#define MELEE_FPS_OC_MIN_MHZ   470u   /* 500 MHz measures 495-498; clocks.c treats >= 470 as "a profile is in place" too */
 extern int melee_cores_fourth_usable(void);   /* vita_cores.cpp */
 extern uint32_t melee_vita_resume_epoch(void) __attribute__((weak));     /* clocks.c */
 extern uint32_t melee_vita_app_resume_epoch(void) __attribute__((weak)); /* clocks.c: system resume + PS-button APP_RESUME */
 static volatile int s_fps_auto_hz;            /* 0 = not decided yet (60 meanwhile), 60 or 30 */
+static volatile int s_fps_stock_tier;         /* 1 when !core3 || mhz < MELEE_FPS_OC_MIN_MHZ (stock 444/3-core adaptive 60) */
 static volatile int s_fps_forced = -1;        /* test builds: config.txt MELEE_FRAME_RATE=auto|60|30 (-1 = settings.bin) */
 static volatile unsigned s_gate_gaps[5];      /* display callback: refreshes between pictures (0: 1, 1: 2, 2: 3, 3: 4+, 4: waits the gate made) */
 static volatile unsigned s_gate_lost;         /* pictures set in the same refresh as the one before (that one is never seen) */
@@ -81,7 +84,9 @@ static void fps_decide(const char* when, int upgrade_only)
     int core3 = melee_cores_fourth_usable();
     unsigned mhz = fps_measure_mhz();
     const char* forced = "";
-    int hz;
+    int hz, stock_tier;
+    const int prev_hz = __atomic_load_n(&s_fps_auto_hz, __ATOMIC_ACQUIRE);
+    const int prev_stock = __atomic_load_n(&s_fps_stock_tier, __ATOMIC_ACQUIRE);
 #ifndef MELEE_VITA_RELEASE
     /* test builds: MELEE_FPS_AUTO_TEST=3core444 | 3core500 | 4core444 | 4core500 replaces what Auto sees (PSVshell keeps the owner's console at 500) */
     {
@@ -93,15 +98,22 @@ static void fps_decide(const char* when, int upgrade_only)
         }
     }
 #endif
-    hz = (core3 && mhz >= MELEE_FPS_AUTO_MIN_MHZ) ? 60 : 30;
-    if (upgrade_only && hz != 60) return;   /* a boot re-check only ever upgrades 30 -> 60 (a late 60 -> 30 flip would be a surprise; resume re-decides both ways) */
-    if (hz != s_fps_auto_hz || when[0] == 'b')
+    stock_tier = (!core3 || mhz < MELEE_FPS_OC_MIN_MHZ) ? 1 : 0;
+    hz = (mhz >= MELEE_FPS_AUTO_MIN_MHZ) ? 60 : 30;
+    const int upgraded_hz = (prev_hz == 30 && hz == 60);
+    const int upgraded_tier = (prev_stock && !stock_tier);
+    if (upgrade_only && !upgraded_hz && !(hz == 60 && upgraded_tier)) return;
+    if (hz != prev_hz || stock_tier != prev_stock || when[0] == 'b')
         melee_vita_log_boot("[FPS] Auto frame rate %s: %d (fourth core %s, ARM core %u MHz%s%s)%s; setting: %s", when, hz, core3 ? "usable" : "not usable", mhz,
-                            mhz >= MELEE_FPS_AUTO_MIN_MHZ ? "" : ", not overclocked", forced,
-                            hz == 60 ? "" : ": 30 pictures a second, 2 game ticks each (game speed unchanged)",
+                            mhz >= MELEE_FPS_OC_MIN_MHZ ? "" : ", not overclocked", forced,
+                            hz == 60 ? (stock_tier ? ": stock 444/3-core adaptive 60" : "") :
+                                       ": 30 pictures a second, 2 game ticks each (game speed unchanged)",
                             s_fps_forced >= 0 ? "config.txt MELEE_FRAME_RATE" :
                             melee_options_get()->frame_rate == 1 ? "60" : melee_options_get()->frame_rate == 2 ? "30" : "Auto");
+    __atomic_store_n(&s_fps_stock_tier, stock_tier, __ATOMIC_RELEASE);
     __atomic_store_n(&s_fps_auto_hz, hz, __ATOMIC_RELEASE);
+    if (upgraded_hz || upgraded_tier)
+        melee_pace_reset_menu30();
 }
 
 extern void melee_vita_pad_latch(void) __attribute__((weak));   /* pad.c: Frame Rate 30 input latch */
@@ -129,17 +141,20 @@ static int fps_thread(SceSize args, void* argp)
     }
     epoch0 = pace_resume_epoch();
     fps_decide("at boot", 0);
-    /* The first answer can be 30 only because the clock request or the fourth core had not settled 1.5 s in (loading is busy): look again at ~6 s
-     * and ~20 s after boot.  Upgrades 30 -> 60 only; skipped when a resume already re-decided. */
+    /* The first answer can be 30 or stock adaptive 60 only because the clock request or the fourth core had not settled 1.5 s in (loading is busy):
+     * look again at ~6 s and ~20 s after boot.  Upgrades only; skipped when a resume already re-decided or full OC 60 is already active. */
     {
         static const uint64_t recheck_us[2] = { 6000000u, 20000000u };
         static const char* const recheck_name[2] = { "at boot (recheck 6 s)", "at boot (recheck 20 s)" };
         int k;
         for (k = 0; k < 2; ++k) {
             const uint64_t now = sceKernelGetProcessTimeWide();
-            if (__atomic_load_n(&s_fps_auto_hz, __ATOMIC_ACQUIRE) != 30) break;
+            if (__atomic_load_n(&s_fps_auto_hz, __ATOMIC_ACQUIRE) == 60 &&
+                !__atomic_load_n(&s_fps_stock_tier, __ATOMIC_ACQUIRE)) break;
             if (now < recheck_us[k]) sceKernelDelayThread((SceUInt) (recheck_us[k] - now));
-            if (pace_resume_epoch() != epoch0 || __atomic_load_n(&s_fps_auto_hz, __ATOMIC_ACQUIRE) != 30) break;
+            if (pace_resume_epoch() != epoch0 ||
+                (__atomic_load_n(&s_fps_auto_hz, __ATOMIC_ACQUIRE) == 60 &&
+                 !__atomic_load_n(&s_fps_stock_tier, __ATOMIC_ACQUIRE))) break;
             fps_decide(recheck_name[k], 1);
         }
     }
@@ -183,8 +198,9 @@ static void fps_start(void)
 
 int melee_pace_auto_hz(void) { const int hz = __atomic_load_n(&s_fps_auto_hz, __ATOMIC_ACQUIRE); return hz ? hz : 60; }
 
-/* menu30 (menu_cadence.h): outside a match, a screen that cannot hold 60 shows at an even 30 for the rest of its scene (Auto only; never online,
- * never inside HD Settings or Online Hub).  The scene loop says which scene runs (melee_pace_scene, any thread); the display callback measures and decides. */
+/* menu30 (menu_cadence.h): screens (and stock 444/3-core overloaded 4P matches) that cannot hold 60 show at an even 30 for the rest of
+ * the scene (Auto only; never online, never inside HD Settings or Online Hub, never forced 60/30, and never OC 500 MHz + 4-core matches).
+ * The scene loop says which scene runs (melee_pace_scene, any thread); the display callback measures and decides. */
 extern int hdnet_pace_owns_ticks(void) __attribute__((weak));
 extern int hdnet_hub_keep_awake(void) __attribute__((weak));
 extern int hdnet_hub_state(void) __attribute__((weak));
@@ -274,6 +290,8 @@ void melee_pace_display_gate(void)
         const uint32_t rep = pace_resume_epoch();
         const uint32_t seq = __atomic_load_n(&s_menu30_seq, __ATOMIC_ACQUIRE);
         const uint32_t rseq = __atomic_load_n(&s_menu30_reset_seq, __ATOMIC_ACQUIRE);
+        const int fr = s_fps_forced >= 0 ? s_fps_forced : melee_options_get()->frame_rate;
+        const int auto_30 = __atomic_load_n(&s_fps_auto_hz, __ATOMIC_ACQUIRE) == 30;
         if (rep != s_menu30_resume_epoch) {
             s_menu30_resume_epoch = rep;
             melee_menu30_reset(&s_menu30);
@@ -289,17 +307,24 @@ void melee_pace_display_gate(void)
             melee_menu30_reset(&s_menu30);
             __atomic_store_n(&s_menu30_cap, 0, __ATOMIC_RELEASE);
         }
-        if (menu30_suppressed()) {
+        if (menu30_suppressed() || fr != 0 || auto_30) {
             melee_menu30_reset(&s_menu30);
             __atomic_store_n(&s_menu30_cap, 0, __ATOMIC_RELEASE);
-        } else if (melee_menu30_picture(&s_menu30, vc) &&
-                   seq == __atomic_load_n(&s_menu30_seq, __ATOMIC_ACQUIRE) &&
-                   rseq == __atomic_load_n(&s_menu30_reset_seq, __ATOMIC_ACQUIRE) &&
-                   !menu30_suppressed()) {
-            __atomic_store_n(&s_menu30_cap, 1, __ATOMIC_RELEASE);
-            latch_wake();
-            melee_vita_log_info("[PACE] menu30: this screen missed %u of %u refreshes: shown at an even 30 until the next scene (scene %u, %u capped so far)",
-                                s_menu30.win_slow, s_menu30.win_pics, s_menu30.scenes, s_menu30.scenes_capped);
+        } else {
+            const int allow_match = __atomic_load_n(&s_fps_stock_tier, __ATOMIC_ACQUIRE) != 0;
+            if (s_menu30.in_match && !allow_match && s_menu30.capped) {
+                melee_menu30_reset(&s_menu30);
+                __atomic_store_n(&s_menu30_cap, 0, __ATOMIC_RELEASE);
+            } else if (melee_menu30_picture_ex(&s_menu30, vc, allow_match) &&
+                       seq == __atomic_load_n(&s_menu30_seq, __ATOMIC_ACQUIRE) &&
+                       rseq == __atomic_load_n(&s_menu30_reset_seq, __ATOMIC_ACQUIRE) &&
+                       !menu30_suppressed()) {
+                __atomic_store_n(&s_menu30_cap, 1, __ATOMIC_RELEASE);
+                latch_wake();
+                melee_vita_log_info("[PACE] menu30: this %s missed %u of %u refreshes: shown at an even 30 until the next scene (scene %u, %u capped so far)",
+                                    s_menu30.in_match ? "match" : "screen",
+                                    s_menu30.win_slow, s_menu30.win_pics, s_menu30.scenes, s_menu30.scenes_capped);
+            }
         }
     }
 }
@@ -315,6 +340,7 @@ static struct { const void* key; MeleePace pace; } s_clock[MAX_CLOCKS]; /* one p
 static int s_ready;
 static MeleeDisplayClock s_display;   /* the hardware refresh count, kept going by wall time while the panel is off (vita_pace_core.h) */
 static int s_present_synced;
+static int64_t s_net_pace_accum_us;
 
 /* ---- keep-awake glue (policy: vita_keep_awake.h) ---------------------------------------------------------------------------------- */
 extern uint32_t melee_vita_pad_raw_buttons_held_port(int port) __attribute__((weak));
@@ -500,6 +526,7 @@ void melee_pace_init_runtime(void)
     memset(s_clock, 0, sizeof(s_clock));
     melee_dclock_init(&s_display);
     (void) melee_dclock_update(&s_display, read_hw_vcount(0u), sceKernelGetProcessTimeWide());
+    s_net_pace_accum_us = 0;
     s_ready = 1;
 }
 
@@ -591,6 +618,8 @@ static int s_autoq_turn_active = 0;
  * (the lockstep tick waits for confirmed remote inputs and the engine's own time sync stalls the console that is ahead); it takes one sample and
  * re-anchors, like options.frame_skip = 0.  Weak: builds without hdnet pace as before. */
 extern int hdnet_pace_owns_ticks(void) __attribute__((weak));
+extern uint64_t pc_net_pace_adjust_ns(void) __attribute__((weak));
+extern int32_t pc_net_pace_adjust_signed_us(void) __attribute__((weak));
 
 int melee_pace_samples_due(const void* alarm)
 {
@@ -655,6 +684,49 @@ void melee_pace_wait_refresh(void)
             melee_vita_platform_poll();
         }
     }
+}
+
+/* Netplay time-sync pacing (v1.2): called from VIWaitForRetrace() right after the hardware refresh increments, before
+ * alarms deliver the next tick.  Zero effect offline.  When a network match is active, accumulates pc_net_pace_adjust_ns()
+ * (clamped safely to [-1500, +2500] us per frame) purely as a fractional credit and yields 1 full hardware refresh
+ * whenever credit reaches MELEE_PACE_REFRESH_US.  Keeping VIWaitForRetrace pinned tightly to hardware vblanks (no standing
+ * post-vblank sleep offset) ensures the display clock anchor continuously refreshes even past MELEE_PACE_ANCHOR_MAX_REFRESHES
+ * (>10 s) while eliminating clock-drift stalls at both 60 Hz and 30 Hz without breaking display cadence or menu30. */
+uint32_t melee_pace_net_timesync(uint32_t vc)
+{
+    const int net_owns = (hdnet_pace_owns_ticks && hdnet_pace_owns_ticks()) ? 1 : 0;
+    int64_t adj_us = 0;
+    if (!net_owns) {
+        s_net_pace_accum_us = 0;
+        return vc;
+    }
+    if (pc_net_pace_adjust_ns != NULL) {
+        uint64_t ns = pc_net_pace_adjust_ns();
+        adj_us = (int64_t) (ns / 1000ull);
+    }
+    if (adj_us == 0 && pc_net_pace_adjust_signed_us != NULL) {
+        adj_us = (int64_t) pc_net_pace_adjust_signed_us();
+    }
+    if (adj_us > 2500) adj_us = 2500;
+    if (adj_us < -1500) adj_us = -1500;
+
+    s_net_pace_accum_us += adj_us;
+    if (s_net_pace_accum_us < 0) s_net_pace_accum_us = 0;
+    if (s_net_pace_accum_us > (int64_t) (2u * MELEE_PACE_REFRESH_US))
+        s_net_pace_accum_us = (int64_t) (2u * MELEE_PACE_REFRESH_US);
+
+    if (s_net_pace_accum_us >= (int64_t) MELEE_PACE_REFRESH_US) {
+        int i;
+        s_net_pace_accum_us -= (int64_t) MELEE_PACE_REFRESH_US;
+        melee_pace_wait_refresh();
+        vc = melee_pace_refresh_count();
+        for (i = 0; i < MAX_CLOCKS; ++i) {
+            if (s_clock[i].key != NULL && s_clock[i].pace.started && (int32_t) (vc - s_clock[i].pace.last_vc) > 1) {
+                s_clock[i].pace.last_vc += 1u;
+            }
+        }
+    }
+    return vc;
 }
 
 int melee_pace_is_30hz(void) { return __atomic_load_n(&s_clock[0].pace.div, __ATOMIC_ACQUIRE) >= 2 ? 1 : 0; }

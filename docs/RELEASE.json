@@ -1,32 +1,33 @@
 {
   "schemaVersion": 2,
-  "releaseId": "melee-v1.1",
-  "version": "1.1",
-  "date": "2026-12-27",
+  "releaseId": "melee-v1.2",
+  "version": "1.2",
+  "date": "2026-12-29",
   "titleId": "MLHD00001",
-  "appVer": "01.10",
+  "appVer": "01.20",
   "package": {
     "path": "Melee-HD-Vita.vpk",
-    "sha256": "59ac17b497fa0559107f0089346d832e3ac415cf4d0b95a58dfa70f2be6ae04b",
-    "runtimeSha256": "536392d25c3660220b97b562b476810bdff70c9828f34f30ebd8fa353888b836"
+    "sha256": "e7899c0c862984f8a3c523d83c10db456233eeaeb839533fd5c6592acdb48a46",
+    "runtimeSha256": "ebf5df062c51b2ce2c2757e3386f0872f40e5ce7a8589c5c43b5cee49e06f14b"
   },
   "shaderPack": {
-    "path": "app0:shaderpack/melee-hd.vsp",
-    "programs": 3651,
+    "path": "app0:shaderpack/melee-hd.gxp",
+    "programs": 3659,
     "shaderGen": 3,
     "textWord": "d35f6a56cdb05b0a",
-    "sha256": "cdf02eeeaad2e3cc56b03a8c683ba1596ae56955aacb72745190e74736f983eb"
+    "abiWord": "47140797",
+    "sha256": "301e7635102ad313abccceaa3b3e1ca1cdc2d0d8c8f44643bd38611a4d635096"
   },
   "source": {
-    "revision": "v1.1",
-    "commit": "v1.1",
+    "revision": "v1.2",
+    "commit": "v1.2",
     "manifest": "docs/SOURCE-MANIFEST.json"
   },
   "buildOptions": {
-    "driver": "platforms/vita-hd/build-hd (Ninja + container link), TC_PLAYER=1 (MELEE_VITA_RELEASE)",
-    "gameCompiler": "VitaSDK GCC 15.2.0, -O2/-O3 groups with GCC PGO profiles",
-    "rendererCompiler": "Clang 18.1.3 ThinLTO (vgx + gx glue) with Clang IR PGO profile",
-    "vitaGL": "upstream vitaGL plus dependencies/vitagl/patches (tools/build_vita_deps.sh)"
+    "driver": "platforms/vita-hd/build-hd (Ninja + container link), HD_BACKEND=gxm, TC_PLAYER=1 (MELEE_VITA_RELEASE)",
+    "gameCompiler": "VitaSDK GCC 15.2.0, -O2/-O3 groups with fresh v1.2 on-Vita GCC PGO profile (1103 .gcda files)",
+    "rendererCompiler": "Clang 18.1.3 ThinLTO (vgx + direct-GXM + gx glue) with fresh v1.2 on-Vita Clang IR PGO profile (2936 functions) + hot_order.ld (1790/1790 matched, 0 inversions)",
+    "graphicsBackend": "Custom Direct-sceGxm engine (platforms/vita-hd/gxm + gxm_extras; 0 vitaGL symbols)"
   },
   "toolchain": {
     "clang": "18.1.3",
@@ -37,8 +38,8 @@
     "destination": "ux0:data/melee-hd/GALE01.iso or ux0:data/melee-hd/game"
   },
   "verification": {
-    "hostTests": "all host tests passed (run again on the release commit)",
-    "physicalVita": "on a PS Vita (PSVshell 500 MHz profile, CapUnlocker) on 27 December 2026: a test build of this code went by taps alone from the main menu through the Versus character select (own fighter, a computer player) and the stage select into a match, at Frame Rate 60 and 30, and from a one-player character select into its mode; items (capsule, crate, barrel, egg, party ball and others) were picked up and thrown; a Same Wi-Fi match against the released 1.0, simulated on a desktop, ran into a second match with the checksums of 10,304 shared frames equal on both sides; the release build itself was installed and started on a card with saves from an earlier build and left them unchanged. The 29-stage speed run was made with 1.0, whose game and renderer code this version keeps",
+    "hostTests": "all host and Linux CI tests passed (run_tests.sh including launch_guard lr-bypass & hdset_pstv_restore_test, run_pair_tests.sh ASan+UBSan including hdsvc_acct_test & 7-case hdset_delay_test, Codex standalone check-cold & check-hdsettings reproducers, hdtex_names & 6-case uma0 fallback ASan+UBSan, test_gxm_pack.py 13/13, test_release*.py 16/16, melee-online-server 364/364)",
+    "physicalVita": "on a PS Vita on 29 December 2026: verified full native 960x544 2x MSAA Direct-sceGxm rendering across Battlefield, Final Destination, Pokemon Stadium, Kongo Jungle, and Fountain of Dreams (4P + Items Very High, 0.0 ms direct display, U8_R shadow passes, MP4 HSR/discard elimination) on both overclocked 4-core (493-498 MHz ARM / 222 MHz GPU: 59.7-60.0 fps) and genuine un-overclocked stock 444 MHz / 3-core hardware (442 MHz measured ARM / 222 MHz GPU, GXV_CORE3=0 GXV_KUBRIDGE=0, Auto FPS: BF 59.8-59.9, FD 59.7-60.0, PS 59.9-60.0, Kongo 59.6-60.1, FoD 58.0-60.0 fps, 0 step-downs to 30 fps), live mods/ junk-filter + stage classification + MELEE_MODS=0 bypass, fresh dual-compiler PGO capture, full 3,659-shader true-FP16 melee-hd.gxp precompilation (ABI 47140797, 3650/3650 text coverage), zero-cache cold boot from app0:shaderpack/melee-hd.gxp (0 runtime shader compiles, 0 crashes), and existing user saves verified byte-for-byte unchanged",
     "desktopInstaller": false
   },
   "publicReleaseAccepted": true

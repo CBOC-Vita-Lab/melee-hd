@@ -111,9 +111,12 @@ struct SigRoom {
     // times the host role moved ("host_epoch"). The star topology is centred on hostSlot.
     int hostSlot;
     uint32_t hostEpoch;
+    // Melee HD 1.2: matchId returned by POST /v1/rooms/{code}/started (or room views) so hdsvc can skip mid-match K_ROOM_PEEK TLS bursts.
+    char matchId[64];
     SigRoom() : mySlot(-1), version(0), punchAtMs(0), steerRelay(false), hostSlot(0), hostEpoch(0) {
         steerReason[0] = 0;
         invite[0] = 0;
+        matchId[0] = 0;
     }
 };
 

@@ -15,6 +15,10 @@
 #include <hsd_native.h>
 #include <port/melee_ab.h>
 
+/* Direct-GXM compiles vita_cores.cpp with -DMELEE_HD_BACKEND_GXM=1 even when game_c omits it;
+ * query both the compile-time macro and the weak platform helper so 3-core Direct-GXM unlocks MELEE_DPREP reliably. */
+extern int melee_cores_dprep_allow_3core(void) __attribute__((weak));
+
 #ifndef MELEE_DPREP_DEFAULT
 #define MELEE_DPREP_DEFAULT 1
 #endif
@@ -264,14 +268,21 @@ void hsd_dprep_begin(void)
 {
     unsigned c, r, k;
     uint32_t bytes;
+    int allow_3core;
 
     g_hsd_dprep_on = 0;
     if (melee_ab_changed(&s_ab_seen)) {
         dprep_read_mode();
     }
     /* On a console without the fourth core (asked every picture: a resume may take it away or give it back) the worker would share the renderer's
-     * cores: only when asked for (3). */
-    if (s_mode == HSD_DPREP_OFF || s_views_fn == NULL || !hsd_native_p2_active() || (s_mode != HSD_DPREP_FORCE && !core3_anim_on_own_core())) {
+     * cores: on Direct-GXM Core 1 (vgx-back) has ample headroom so MELEE_DPREP runs on 3-core too; on GL only when asked for (3). */
+#ifdef MELEE_HD_BACKEND_GXM
+    allow_3core = 1;
+#else
+    allow_3core = (melee_cores_dprep_allow_3core != NULL && melee_cores_dprep_allow_3core() != 0);
+#endif
+    if (s_mode == HSD_DPREP_OFF || s_views_fn == NULL || !hsd_native_p2_active() ||
+        (s_mode != HSD_DPREP_FORCE && !allow_3core && !core3_anim_on_own_core())) {
         return;
     }
     dprep_log();

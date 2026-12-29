@@ -1,6 +1,10 @@
 // OnlineNet: see np_online.h.
 #include "np_online.h"
+#include "np_upnp.h"
+#include "np_natpmp.h"
+#include "../vlink_rx_ring.h"
 
+#include <atomic>
 #include <pthread.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -9,6 +13,7 @@
 
 #if defined(NP_TARGET_VITA)
 #include <psp2/kernel/cpu.h>
+#include <psp2/kernel/error.h>
 #include <psp2/kernel/threadmgr.h>
 #endif
 
@@ -71,6 +76,47 @@ struct OnlineNet::TurnResolve {
     TurnResolve() : done(0), n(0) { memset(ip, 0, sizeof ip); memset(port, 0, sizeof port); memset(host, 0, sizeof host); }
 };
 
+// Dedicated I/O worker state + mutex protecting OnlineNet across Core 0 and the I/O worker thread.
+struct OnlineNet::IoState {
+    VLinkIo::Mutex mu;
+    std::atomic<bool> run{false};
+    std::atomic<bool> threadRunning{false};
+    uint32_t pollMs = 2;
+#if defined(NP_TARGET_VITA)
+    SceUID thread = -1;
+#else
+    pthread_t thread{};
+#endif
+};
+
+// Asynchronous UPnP IGD + NAT-PMP/PCP port mapping raced on session startup (non-blocking, stepped on the I/O thread).
+struct OnlineNet::PortMapper {
+    Upnp upnp;
+    NatPmp pmp;
+    bool upnpOn = false;
+    bool pmpOn = false;
+    int winner = 0;   // 0 = none yet, 1 = UPnP, 2 = NAT-PMP/PCP
+    uint64_t nextStepAt = 0;
+    Addr published;
+};
+
+// Callbacks deferred until after io_->mu is released so onLost -> VLink::SetLost / OnLinkLost never inverts lock order.
+struct OnlineNet::DeferredCallbacks {
+    void (*onLost)(void*, const char*) = 0;
+    void* onLostCtx = 0;
+    bool callLost = false;
+    char lostWhy[96] = {};
+    void (*onNotice)(void*, const char*) = 0;
+    void* onNoticeCtx = 0;
+    bool callNotice = false;
+    char noticeText[96] = {};
+    void (*onPeerLost)(void*, int, const char*) = 0;
+    void* onPeerLostCtx = 0;
+    int nPeerLost = 0;
+    int peerLostSlot[kMaxSlots] = {};
+    char peerLostWhy[kMaxSlots][64] = {};
+};
+
 namespace {
 // "turn:host:port?transport=udp" -> host, port (3478 by default)
 bool ParseTurnUrl(const char* url, char* host, size_t cap, uint16_t* port) {
@@ -91,8 +137,8 @@ bool ParseTurnUrl(const char* url, char* host, size_t cap, uint16_t* port) {
 }  // namespace
 
 OnlineNet::OnlineNet()
-    : udp_(0), ownUdp_(false), signal_(0), phase_(OFF), mySlot_(-1), myVip_(0), gen_(0), host_(false), started_(false), published_(false),
-      stunStarted_(false), stunFallbackTried_(false), rebuild_(false), refreshing_(false), startedSent_(false), closedHandled_(false), signalLost_(false), memberGone_(false), lastPublishAt_(0), stagePhase_(OFF), stageAt_(0), rebuildDeadline_(0), reopenAt_(0), reopenDelayMs_(0), nextStats_(0), roomVersion_(0), startedAt_(0), lastTick_(0),
+    : io_(new IoState), portMap_(0), udp_(0), ownUdp_(false), signal_(0), phase_(OFF), mySlot_(-1), myVip_(0), gen_(0), host_(false), started_(false), published_(false),
+      stunStarted_(false), stunFallbackTried_(false), rebuild_(false), refreshing_(false), startedSent_(false), closedHandled_(false), signalLost_(false), memberGone_(false), lastPublishAt_(0), stagePhase_(OFF), stageAt_(0), rebuildDeadline_(0), reopenAt_(0), nextStats_(0), reopenDelayMs_(0), roomVersion_(0), startedAt_(0), lastTick_(0),
       nextSignalPoll_(0), resolver_(0), relayStage_(RL_OFF), relayWanted_(false), rotating_(false), relayEnabled_(false), skipDirect_(false), swapPending_(false), credRetries_(0), relayStageAt_(0),
       credsAt_(0), usageSent_(0), swapAt_(0), rotateRetryAt_(0), haveCreds_(false), turnResolve_(0), nRelayServers_(0), relayGenSeen_(0), relayWaitDeadline_(0), nStunAddrs_(0) {
     relayWhy_[0] = relayError_[0] = 0;
@@ -118,7 +164,205 @@ OnlineNet::OnlineNet()
     invite_[0] = name_[0] = error_[0] = 0;
 }
 
-OnlineNet::~OnlineNet() { Stop(); }
+OnlineNet::~OnlineNet() {
+    Stop();
+    delete io_;
+    io_ = 0;
+}
+
+bool OnlineNet::IoThreadRunning() const { return io_ && io_->threadRunning.load(std::memory_order_acquire); }
+
+void OnlineNet::StartIoWorker() {
+    if (!io_ || io_->threadRunning.load(std::memory_order_acquire)) return;
+    uint32_t pollMs = cfg_.ioPollMs;
+    if (pollMs < 1) pollMs = 1;
+    if (pollMs > 10) pollMs = 10;
+    io_->pollMs = pollMs;
+    io_->run.store(true, std::memory_order_release);
+    io_->threadRunning.store(true, std::memory_order_release);
+#if defined(NP_TARGET_VITA)
+    io_->thread = sceKernelCreateThread("mlh_onl_io", [](SceSize args, void* argp) -> int {
+            OnlineNet* self = nullptr;
+            if (args >= sizeof self && argp) memcpy(&self, argp, sizeof self);
+            while (self && self->io_->run.load(std::memory_order_acquire)) {
+                self->Tick();
+                if (!self->io_->run.load(std::memory_order_acquire)) break;
+                sceKernelDelayThread(self->io_->pollMs * 1000u);
+            }
+            return 0;
+        }, 0x90, 64 * 1024, 0, SCE_KERNEL_CPU_MASK_USER_2, nullptr);
+    if (io_->thread < 0) {
+        NPN_LOG("online I/O thread create failed 0x%08X: using Core 0 polling\n", unsigned(io_->thread));
+        io_->thread = -1;
+        io_->run.store(false, std::memory_order_release);
+        io_->threadRunning.store(false, std::memory_order_release);
+        return;
+    }
+    OnlineNet* self = this;
+    const int rc = sceKernelStartThread(io_->thread, sizeof self, &self);
+    if (rc < 0) {
+        NPN_LOG("online I/O thread start failed 0x%08X: using Core 0 polling\n", unsigned(rc));
+        io_->run.store(false, std::memory_order_release);
+        io_->threadRunning.store(false, std::memory_order_release);
+        sceKernelDeleteThread(io_->thread);
+        io_->thread = -1;
+        return;
+    }
+    NPN_LOG("online I/O worker started (core 2, prio 0x90, 64 KiB stack, %u ms cadence)\n", unsigned(pollMs));
+#else
+    const int rc = pthread_create(&io_->thread, nullptr, [](void* arg) -> void* {
+            OnlineNet* self = static_cast<OnlineNet*>(arg);
+            while (self->io_->run.load(std::memory_order_acquire)) {
+                self->Tick();
+                if (!self->io_->run.load(std::memory_order_acquire)) break;
+                usleep(self->io_->pollMs * 1000u);
+            }
+            return 0;
+        }, this);
+    if (rc != 0) {
+        NPN_LOG("online I/O thread create failed (%d): using caller polling\n", rc);
+        io_->run.store(false, std::memory_order_release);
+        io_->threadRunning.store(false, std::memory_order_release);
+        return;
+    }
+    NPN_LOG("online I/O worker started (%u ms cadence)\n", unsigned(pollMs));
+#endif
+}
+
+void OnlineNet::StopIoWorker() {
+    if (!io_ || !io_->threadRunning.load(std::memory_order_acquire)) return;
+    io_->run.store(false, std::memory_order_release);
+#if defined(NP_TARGET_VITA)
+    for (;;) {
+        SceUInt slice = 500000;   // wait until worker exits before deleting thread / freeing io_ or this
+        const int wrc = sceKernelWaitThreadEnd(io_->thread, nullptr, &slice);
+        if (wrc >= 0 || uint32_t(wrc) != uint32_t(SCE_KERNEL_ERROR_WAIT_TIMEOUT)) break;
+    }
+    sceKernelDeleteThread(io_->thread);
+    io_->thread = -1;
+#else
+    pthread_join(io_->thread, nullptr);
+#endif
+    io_->threadRunning.store(false, std::memory_order_release);
+    NPN_LOG("online I/O worker stopped\n");
+}
+
+void OnlineNet::StartPortMapLocked() {
+    StopPortMapLocked();
+    if (!cfg_.portMap || cfg_.relayOnly || !udp_ || !udp_->IsOpen()) return;
+    const uint16_t localPort = udp_->LocalPort();
+    const uint32_t localIp = udp_->LocalIp();
+    const uint32_t gwIp = udp_->GatewayIp();
+    if (!localPort) return;
+    const char* upnpEnv = getenv("MLH_NET_UPNP");
+    const char* pmpEnv = getenv("MLH_NET_NATPMP");
+    const bool wantUpnp = !(upnpEnv && upnpEnv[0] == '0');
+    const bool wantPmp = !(pmpEnv && pmpEnv[0] == '0');
+    if (!wantUpnp && !wantPmp) return;
+    PortMapper* pm = new PortMapper;
+    const uint64_t now = env_.Now();
+    if (wantUpnp) {
+        UpnpConfig uc;
+        uc.internalPort = localPort;
+        uc.internalIp = localIp;
+        uc.externalPort = localPort;
+        uc.gatewayIp = gwIp;
+        uc.description = "Melee HD";
+        uc.searchMs = 2500;
+        uc.httpMs = 2500;
+        if (const char* t = getenv("MLH_NET_UPNP_SSDP")) ParseAddr(t, 1900, &uc.ssdpTarget);
+        pm->upnpOn = pm->upnp.Start(uc, now);
+    }
+    if (wantPmp) {
+        NatPmpConfig pc;
+        pc.internalPort = localPort;
+        pc.internalIp = localIp;
+        pc.externalPort = localPort;
+        if (gwIp) pc.gateway = Addr(gwIp, 0);
+        pc.probeMs = 2500;
+        pc.mapMs = 2000;
+        if (const char* t = getenv("MLH_NET_NATPMP_GW")) ParseAddr(t, 0, &pc.gateway);
+        pm->pmpOn = pm->pmp.Start(pc, now);
+    }
+    if (!pm->upnpOn && !pm->pmpOn) {
+        delete pm;
+        return;
+    }
+    pm->nextStepAt = now;
+    portMap_ = pm;
+    NPN_LOG("port mapping started asynchronously for local UDP %u (UPnP=%d, NAT-PMP/PCP=%d)\n",
+            unsigned(localPort), pm->upnpOn ? 1 : 0, pm->pmpOn ? 1 : 0);
+}
+
+void OnlineNet::StepPortMapLocked(uint64_t now) {
+    if (!portMap_) return;
+    if (now < portMap_->nextStepAt) return;
+    portMap_->nextStepAt = now + 25;
+    PortMapper& pm = *portMap_;
+    if (pm.upnpOn && !pm.upnp.Finished()) pm.upnp.Step(now);
+    if (pm.pmpOn && !pm.pmp.Finished()) pm.pmp.Step(now);
+    if (!pm.winner) {
+        const bool upnpOk = pm.upnpOn && pm.upnp.GetState() == Upnp::MAPPED && pm.upnp.ExternalIp() && pm.upnp.ExternalPort() && !pm.upnp.ExternalIsPrivate();
+        const bool pmpOk = pm.pmpOn && pm.pmp.GetState() == NatPmp::MAPPED && pm.pmp.ExternalIp() && pm.pmp.ExternalPort() && !pm.pmp.ExternalIsPrivate();
+        if (upnpOk) {
+            pm.winner = 1;
+            if (pm.pmpOn && !pm.pmp.Finished()) pm.pmp.Remove(now);
+            pm.published = Addr(pm.upnp.ExternalIp(), pm.upnp.ExternalPort());
+            NPN_LOG("UPnP mapped public %s -> local UDP %u\n", AddrLog(pm.published), unsigned(pm.upnp.InternalPort()));
+            SetMappedCandidateLocked(pm.published);
+        } else if (pmpOk) {
+            pm.winner = 2;
+            if (pm.upnpOn && !pm.upnp.Finished()) pm.upnp.Remove(now);
+            pm.published = Addr(pm.pmp.ExternalIp(), pm.pmp.ExternalPort());
+            NPN_LOG("NAT-PMP/PCP mapped public %s -> local UDP %u\n", AddrLog(pm.published), unsigned(pm.pmp.InternalPort()));
+            SetMappedCandidateLocked(pm.published);
+        }
+    } else {
+        Addr cur;
+        if (pm.winner == 1 && (pm.upnp.GetState() == Upnp::MAPPED || pm.upnp.GetState() == Upnp::RENEWING) && !pm.upnp.ExternalIsPrivate())
+            cur = Addr(pm.upnp.ExternalIp(), pm.upnp.ExternalPort());
+        else if (pm.winner == 2 && (pm.pmp.GetState() == NatPmp::MAPPED || pm.pmp.GetState() == NatPmp::RENEWING) && !pm.pmp.ExternalIsPrivate())
+            cur = Addr(pm.pmp.ExternalIp(), pm.pmp.ExternalPort());
+        if (cur != pm.published) {
+            pm.published = cur;
+            SetMappedCandidateLocked(cur);
+        }
+    }
+    const bool upnpDone = !pm.upnpOn || pm.upnp.Finished();
+    const bool pmpDone = !pm.pmpOn || pm.pmp.Finished();
+    if (upnpDone && pmpDone && !pm.winner) {
+        StopPortMapLocked();
+    }
+}
+
+void OnlineNet::StopPortMapLocked() {
+    if (!portMap_) return;
+    const uint64_t now = env_.now ? env_.Now() : SteadyNowMs(0);
+    if (portMap_->pmpOn && portMap_->pmp.ExternalPort()) {
+        portMap_->pmp.Remove(now);
+        portMap_->pmp.Step(now);
+    }
+    // If UPnP holds a mapping (including lease-0 permanent rules on some routers), run a brief bounded
+    // DeletePortMapping drain (up to 250 ms) before aborting so routers do not leak permanent port rules.
+    if (portMap_->upnpOn && (portMap_->winner == 1 || portMap_->upnp.ExternalPort() != 0)) {
+        const uint64_t deadline = now + 250;
+        portMap_->upnp.Remove(now);
+        while (!portMap_->upnp.Finished()) {
+            const uint64_t cur = env_.now ? env_.Now() : SteadyNowMs(0);
+            portMap_->upnp.Step(cur);
+            if (portMap_->upnp.Finished() || cur >= deadline) break;
+#if defined(NP_TARGET_VITA)
+            sceKernelDelayThread(10000);
+#else
+            usleep(10000);
+#endif
+        }
+    }
+    portMap_->pmp.Abort();
+    portMap_->upnp.Abort();
+    delete portMap_;
+    portMap_ = 0;
+}
 
 void OnlineNet::Fail(const char* why) {
     CopyStr(error_, sizeof error_, why);
@@ -127,7 +371,10 @@ void OnlineNet::Fail(const char* why) {
 }
 
 bool OnlineNet::Start(const OnlineConfig& config, const char* invite, const char* playerName) {
-    if (started_) Stop();
+    Stop();
+    bool startWorker = false;
+    {
+    VLinkIo::LockGuard lk(io_->mu);
     cfg_ = config;
     env_ = cfg_.env;
     relayEnabled_ = cfg_.relayEnabled || cfg_.relayOnly;
@@ -144,11 +391,14 @@ bool OnlineNet::Start(const OnlineConfig& config, const char* invite, const char
     relayGenSeen_ = 0;
     relayWaitDeadline_ = 0;
     memset(relayKey_, 0, sizeof relayKey_);
-    if (!env_.now) { env_.now = SteadyNowMs; env_.nowCtx = 0; }
+    if (!env_.now) { env_.now = SteadyNowMs; env_.nowUs = SteadyNowUs; env_.nowCtx = 0; }
     if (!env_.random) { env_.random = SystemRandom; env_.randomCtx = 0; }
     udp_ = cfg_.udp;
     ownUdp_ = true;
-    if (!udp_) udp_ = CreatePlatformUdp();
+    if (!udp_) {
+        udp_ = CreatePlatformUdp();
+        if (udp_) udp_->EnableRxThread(true);   // dedicated socket RX thread on Vita (only for main gameplay socket)
+    }
     cfg_.udp = 0;
     if (cfg_.fault.Any()) {
         NPN_LOG("fault injection on: drop %.1f%% dup %.1f%% delay %u ms jitter %u ms\n", cfg_.fault.dropPct, cfg_.fault.dupPct, unsigned(cfg_.fault.delayMs),
@@ -190,6 +440,7 @@ bool OnlineNet::Start(const OnlineConfig& config, const char* invite, const char
     mySlot_ = -1;
     myVip_ = 0;
     roomVersion_ = 0;
+    mapped_ = Addr();
     memset(peerBegun_, 0, sizeof peerBegun_);
     memset(wasConnected_, 0, sizeof wasConnected_);
     memset(lostReported_, 0, sizeof lostReported_);
@@ -210,6 +461,7 @@ bool OnlineNet::Start(const OnlineConfig& config, const char* invite, const char
         return false;
     }
     if (udp_->LocalPort() != cfg_.port) NPN_LOG("port %u was busy: using %u\n", unsigned(cfg_.port), unsigned(udp_->LocalPort()));
+    StartPortMapLocked();
     // STUN servers: numeric ones at once, names on a worker thread (DNS blocks)
     nStunAddrs_ = 0;
     const char* list = cfg_.stun[0] ? cfg_.stun : kDefaultStunServers;
@@ -231,6 +483,9 @@ bool OnlineNet::Start(const OnlineConfig& config, const char* invite, const char
     // (the invite code is not logged: a saved bug report would carry a room code; mp_conn_online logs it as code=, which the report scrubber hides)
     NPN_LOG("online session started (%s), local port %u, %s topology\n", host_ ? "hosting" : "joining a room", unsigned(cfg_.port),
             cfg_.topology == TOPOLOGY_MESH ? "mesh" : "star");
+    startWorker = cfg_.ioThread;
+    }
+    if (startWorker) StartIoWorker();
     return true;
 }
 
@@ -363,6 +618,10 @@ void OnlineNet::CloseSocket() {
 }
 
 void OnlineNet::Stop() {
+    // Always join the I/O worker BEFORE touching sockets/signal/peers so no thread can touch destroyed state.
+    StopIoWorker();
+    VLinkIo::LockGuard lk(io_->mu);
+    StopPortMapLocked();
     if (!started_) {
         delete signal_;
         signal_ = 0;
@@ -384,19 +643,96 @@ void OnlineNet::Stop() {
     NPN_LOG("online session stopped\n");
 }
 
-uint32_t OnlineNet::MyVip() const { return myVip_; }
+void OnlineNet::SetLeaveSummary(const char* json) {
+    VLinkIo::LockGuard lk(io_->mu);
+    if (signal_) signal_->SetLeaveSummary(json);
+}
+
+OnlineNet::Phase OnlineNet::GetPhase() const {
+    VLinkIo::LockGuard lk(io_->mu);
+    return phase_;
+}
+
+uint32_t OnlineNet::MyVip() const {
+    VLinkIo::LockGuard lk(io_->mu);
+    return myVip_;
+}
+
+int OnlineNet::MySlot() const {
+    VLinkIo::LockGuard lk(io_->mu);
+    return mySlot_;
+}
 
 uint32_t OnlineNet::MemberVip(int slot) const {
+    VLinkIo::LockGuard lk(io_->mu);
     if (slot < 0 || slot >= kMaxSlots || slot == mySlot_ || !peerBegun_[slot] || !RoomUsable()) return 0;
     const SigMember& m = signal_->Room().members[slot];
     return m.present ? m.vip : 0;
+}
+
+bool OnlineNet::SlotInfo(int slot, uint32_t* vip, char* name, int cap, int* connected) const {
+    if (name && cap > 0) name[0] = 0;
+    if (connected) *connected = 0;
+    VLinkIo::LockGuard lk(io_->mu);
+    if (slot < 0 || slot >= kMaxSlots || !signal_ || signal_->GetStatus() != Signal::IN_ROOM) return false;
+    const SigMember& m = signal_->Room().members[slot];
+    if (!m.present) return false;
+    if (vip) *vip = m.vip;
+    if (name && cap > 0) snprintf(name, size_t(cap), "%s", m.name);
+    if (connected) *connected = (slot == mySlot_) ? 1 : (peerBegun_[slot] && peers_[slot].GetState() == Peer::CONNECTED ? 1 : 0);
+    return true;
+}
+
+int OnlineNet::CurrentHostSlot() const {
+    VLinkIo::LockGuard lk(io_->mu);
+    if (!signal_ || signal_->GetStatus() != Signal::IN_ROOM) return -1;
+    return signal_->Room().hostSlot;
+}
+
+bool OnlineNet::MemberCode(int slot, uint32_t* vip, char* out, int cap) const {
+    if (out && cap > 0) out[0] = 0;
+    VLinkIo::LockGuard lk(io_->mu);
+    if (!out || cap < 10 || slot < 0 || slot >= kMaxSlots || !signal_ || signal_->GetStatus() != Signal::IN_ROOM) return false;
+    const SigMember& m = signal_->Room().members[slot];
+    if (!m.present || !m.code[0] || m.slot != slot) return false;
+    if (!SigPlayerCode(m.code, out)) return false;
+    if (vip) *vip = m.vip;
+    return true;
+}
+
+bool OnlineNet::MemberLabel(int slot, uint32_t* vip, char* out, int cap) const {
+    if (out && cap > 0) out[0] = 0;
+    VLinkIo::LockGuard lk(io_->mu);
+    if (!out || cap < 16 || slot < 0 || slot >= kMaxSlots || !signal_ || signal_->GetStatus() != Signal::IN_ROOM) return false;
+    const SigMember& m = signal_->Room().members[slot];
+    if (!m.present || m.slot != slot || !m.nameDup || !m.label[0]) return false;
+    snprintf(out, size_t(cap), "%s", m.label);
+    if (vip) *vip = m.vip;
+    return true;
+}
+
+bool OnlineNet::MatchId(char* out, size_t cap) const {
+    if (out && cap > 0) out[0] = 0;
+    VLinkIo::LockGuard lk(io_->mu);
+    if (!out || cap == 0 || !RoomUsable()) return false;
+    const char* mid = signal_->Room().matchId;
+    if (!mid || !mid[0]) return false;
+    CopyStr(out, cap, mid);
+    return true;
+}
+
+Addr OnlineNet::MemberMapped(int slot) const {
+    VLinkIo::LockGuard lk(io_->mu);
+    if (slot < 0 || slot >= kMaxSlots || !RoomUsable()) return Addr();
+    return signal_->Room().members[slot].cands.mapped;
 }
 
 void OnlineNet::PumpSocket() {
     if (!udp_ || !udp_->IsOpen()) return;
     for (int budget = 0; budget < cfg_.maxPacketsPerPump; ++budget) {
         Addr from;
-        const int n = udp_->RecvFrom(&from, rxBuf_, sizeof rxBuf_);
+        uint64_t arrivalUs = 0;
+        const int n = udp_->RecvFromTimed(&from, rxBuf_, sizeof rxBuf_, &arrivalUs);
         if (n <= 0) break;
         const PacketClass c = Classify(rxBuf_, size_t(n));
         if (c == PKT_STUN) {
@@ -410,11 +746,11 @@ void OnlineNet::PumpSocket() {
                 // a Data indication: a member's datagram that arrived before its channel was bound
                 int slot = -1;
                 if (innerLen <= kMaxDatagram && Peer::PeekFromSlot(inner, innerLen, &slot) && slot >= 0 && slot < kMaxSlots && slot != mySlot_ && peerBegun_[slot])
-                    peers_[slot].OnPacket(from, inner, innerLen, true);
+                    peers_[slot].OnPacket(from, inner, innerLen, true, arrivalUs);
             }
         } else if ((c == PKT_PUNCH || c == PKT_DATA || c == PKT_CTRL) && n >= 2) {
             const int slot = rxBuf_[1];
-            if (slot < kMaxSlots && slot != mySlot_ && peerBegun_[slot]) peers_[slot].OnPacket(from, rxBuf_, size_t(n), false);
+            if (slot < kMaxSlots && slot != mySlot_ && peerBegun_[slot]) peers_[slot].OnPacket(from, rxBuf_, size_t(n), false, arrivalUs);
         } else if (c == PKT_CHANNEL && n >= 4 + 2) {
             const uint16_t chan = uint16_t(rxBuf_[0] << 8 | rxBuf_[1]);
             const size_t len = size_t(rxBuf_[2] << 8 | rxBuf_[3]);
@@ -425,13 +761,14 @@ void OnlineNet::PumpSocket() {
             int slot = -1;
             turn_.CountChannelRx();
             if (Peer::PeekFromSlot(inner, len, &slot) && slot >= 0 && slot < kMaxSlots && slot != mySlot_ && peerBegun_[slot] && peers_[slot].IsRelayChannel(from, chan))
-                peers_[slot].OnPacket(from, inner, len, true);
+                peers_[slot].OnPacket(from, inner, len, true, arrivalUs);
         }
     }
 }
 
 // Galaxy (netx) ------------------------------------------------------------------------------------------------------------------
 bool OnlineNet::LocalEndpoint(uint32_t* ip, uint16_t* port) const {
+    VLinkIo::LockGuard lk(io_->mu);
     if (!udp_ || !udp_->IsOpen()) return false;
     if (ip) *ip = udp_->LocalIp();
     if (port) *port = udp_->LocalPort();
@@ -439,6 +776,11 @@ bool OnlineNet::LocalEndpoint(uint32_t* ip, uint16_t* port) const {
 }
 
 void OnlineNet::SetMappedCandidate(const Addr& a) {
+    VLinkIo::LockGuard lk(io_->mu);
+    SetMappedCandidateLocked(a);
+}
+
+void OnlineNet::SetMappedCandidateLocked(const Addr& a) {
     if (a == mapped_) return;
     mapped_ = a;
     NPN_LOG("router-mapped candidate %s\n", a.IsZero() ? "withdrawn" : AddrLog(a));
@@ -559,7 +901,7 @@ void OnlineNet::RefreshCandidates(uint64_t now) {
     }
 }
 
-void OnlineNet::SyncMembers() {
+void OnlineNet::SyncMembers(DeferredCallbacks* cb) {
     if (!signal_ || signal_->GetStatus() != Signal::IN_ROOM) return;
     const SigRoom& room = signal_->Room();
     mySlot_ = room.mySlot;
@@ -587,7 +929,7 @@ void OnlineNet::SyncMembers() {
                 NPN_LOG("member %d left the room\n", s);
                 if (wasConnected_[s] && !lostReported_[s]) {
                     snprintf(memberGoneWhy_, sizeof memberGoneWhy_, "member %d left the room", s);
-                    ReportPeerLost(s, memberGoneWhy_);
+                    ReportPeerLost(s, memberGoneWhy_, cb);
                     memberGone_ = true;
                 }
                 peers_[s].SendClose();
@@ -679,7 +1021,27 @@ void OnlineNet::SyncMembers() {
 
 static const uint32_t kLocalStallMs = 1500;   // a gap between ticks longer than this is the local side's own stall
 
+void OnlineNet::FireCallbacks(const DeferredCallbacks& cb) {
+    for (int i = 0; i < cb.nPeerLost; ++i)
+        if (cb.onPeerLost) cb.onPeerLost(cb.onPeerLostCtx, cb.peerLostSlot[i], cb.peerLostWhy[i]);
+    if (cb.callNotice && cb.onNotice) cb.onNotice(cb.onNoticeCtx, cb.noticeText);
+    if (cb.callLost) {
+        if (cb.onLost) cb.onLost(cb.onLostCtx, cb.lostWhy);
+        VLinkIo::LockGuard lk(io_->mu);
+        if (started_ && !rebuild_ && phase_ != FAILED) OnLinkLostLocked(cb.lostWhy);
+    }
+}
+
 void OnlineNet::Tick() {
+    DeferredCallbacks cb;
+    {
+        VLinkIo::LockGuard lk(io_->mu);
+        TickLocked(&cb);
+    }
+    FireCallbacks(cb);
+}
+
+void OnlineNet::TickLocked(DeferredCallbacks* cb) {
     if (!started_ || phase_ == FAILED) return;
     // A long gap between two ticks is this console not running (the first frame of a scene can take many seconds), not the partner going quiet: both sides
     // stall like that when they enter the lobby together, and each would otherwise find the other silent for more than lostMs on its first tick afterwards.
@@ -698,13 +1060,14 @@ void OnlineNet::Tick() {
     stun_.Tick();
     if (!published_ && stunStarted_ && stun_.GetState() == StunClient::FAILED) TryStunFallback();
     lastTick_ = env_.Now();
+    StepPortMapLocked(lastTick_);
     if (signal_ && !signalLost_ && lastTick_ >= nextSignalPoll_) {
         nextSignalPoll_ = lastTick_ + cfg_.signalPollMs;
         signal_->Poll();
         if (signal_->GetStatus() == Signal::FAILED) {
             // The service is only needed to make a link, not to keep one. With a link up (a match under way) a refusal now (426 after a
             // release, a ban, the kill switch) must not end it: stop asking, tell the player, keep the sockets and peers running.
-            if (AnyLinkUp()) SignalingLost(signal_->Error());
+            if (AnyLinkUp()) SignalingLost(signal_->Error(), cb);
             else {
                 CopyStr(errorCode_, sizeof errorCode_, signal_->ErrorCode());   // Galaxy (fix3)
                 Fail(signal_->Error());
@@ -715,7 +1078,7 @@ void OnlineNet::Tick() {
     UpdateRelay(lastTick_);
     PublishIfReady();
     RefreshCandidates(lastTick_);
-    SyncMembers();
+    SyncMembers(cb);
     ServiceRelayPaths();
     bool anyLost = false;
     char why[64] = {0};
@@ -727,7 +1090,7 @@ void OnlineNet::Tick() {
         if ((st == Peer::LOST || st == Peer::CLOSED) && wasConnected_[s] && !lostReported_[s]) {
             anyLost = true;
             snprintf(why, sizeof why, st == Peer::CLOSED ? "member %d closed the online link" : "member %d is silent", s);
-            ReportPeerLost(s, why);   // Galaxy: every member's loss on its own (a host keeps its other guests)
+            ReportPeerLost(s, why, cb);   // Galaxy: every member's loss on its own (a host keeps its other guests)
         }
     }
     if (signal_ && !signalLost_) {   // svcfix2: which members this console heartbeats with directly (the signal reports it; a loss makes it ask at once)
@@ -757,8 +1120,10 @@ void OnlineNet::Tick() {
                 }
             } else {
                 NPN_LOG("%s\n", why);
-                if (cfg_.onLost) cfg_.onLost(cfg_.onLostCtx, why);
-                if (!rebuild_) OnLinkLost(why);
+                cb->onLost = cfg_.onLost;
+                cb->onLostCtx = cfg_.onLostCtx;
+                cb->callLost = true;
+                CopyStr(cb->lostWhy, sizeof cb->lostWhy, why);
             }
         }
     }
@@ -773,8 +1138,10 @@ void OnlineNet::Tick() {
             migrateDeadline_ = 0;
             lostHost_ = -1;
             NPN_LOG("host migration failed: %s (%s)\n", text, migrateWhy_);
-            if (cfg_.onLost) cfg_.onLost(cfg_.onLostCtx, text);
-            if (!rebuild_) OnLinkLost(text);
+            cb->onLost = cfg_.onLost;
+            cb->onLostCtx = cfg_.onLostCtx;
+            cb->callLost = true;
+            CopyStr(cb->lostWhy, sizeof cb->lostWhy, text);
         }
     }
     UpdatePhase();
@@ -893,18 +1260,21 @@ void OnlineNet::CheckLimits(uint64_t now) {
 }
 
 int OnlineNet::WorstRttMs() const {
+    VLinkIo::LockGuard lk(io_->mu);
     int worst = -1;
     for (int s = 0; s < kMaxSlots; ++s)
         if (s != mySlot_ && peerBegun_[s] && peers_[s].Connected() && peers_[s].RttMs() > worst) worst = peers_[s].RttMs();
     return worst;
 }
 int OnlineNet::WorstJitterMs() const {
+    VLinkIo::LockGuard lk(io_->mu);
     int worst = -1;
     for (int s = 0; s < kMaxSlots; ++s)
         if (s != mySlot_ && peerBegun_[s] && peers_[s].Connected() && peers_[s].JitterMs() > worst) worst = peers_[s].JitterMs();
     return worst;
 }
 int OnlineNet::WorstLossPermille() const {
+    VLinkIo::LockGuard lk(io_->mu);
     int worst = -1;
     for (int s = 0; s < kMaxSlots; ++s)
         if (s != mySlot_ && peerBegun_[s] && peers_[s].Connected() && peers_[s].LossPermille() > worst) worst = peers_[s].LossPermille();
@@ -953,12 +1323,18 @@ bool OnlineNet::MigrationPossible() const {
 }
 
 // Galaxy: one call per member whose connected path ended (before the room-wide onLost, which follows only when no member is connected any more).
-void OnlineNet::ReportPeerLost(int slot, const char* why) {
+void OnlineNet::ReportPeerLost(int slot, const char* why, DeferredCallbacks* cb) {
     if (slot < 0 || slot >= kMaxSlots || lostReported_[slot]) return;
     lostReported_[slot] = true;
     if (slot == hostSlot_ || slot == prevHostSlot_) lostHost_ = slot;   // (host migration: this was the star's centre)
     NPN_LOG("member %d lost: %s\n", slot, why ? why : "?");
-    if (cfg_.onPeerLost) cfg_.onPeerLost(cfg_.onPeerLostCtx, slot, why ? why : "");
+    if (cfg_.onPeerLost && cb && cb->nPeerLost < kMaxSlots) {
+        cb->onPeerLost = cfg_.onPeerLost;
+        cb->onPeerLostCtx = cfg_.onPeerLostCtx;
+        cb->peerLostSlot[cb->nPeerLost] = slot;
+        CopyStr(cb->peerLostWhy[cb->nPeerLost], sizeof cb->peerLostWhy[0], why ? why : "");
+        ++cb->nPeerLost;
+    }
 }
 
 bool OnlineNet::AnyLinkUp() const {
@@ -967,14 +1343,19 @@ bool OnlineNet::AnyLinkUp() const {
     return false;
 }
 
-void OnlineNet::SignalingLost(const char* why) {
+void OnlineNet::SignalingLost(const char* why, DeferredCallbacks* cb) {
     signalLost_ = true;
     char text[96];
     snprintf(text, sizeof text, "%s The match goes on.", why && *why ? why : "The online service cannot be reached.");
     if (strlen(text) >= sizeof text - 1) CopyStr(text, sizeof text, "The online service cannot be used any more. The match goes on.");
     CopyStr(warning_, sizeof warning_, text);
     NPN_LOG("signaling failed while a link is up (%s): polling stops, the match goes on\n", why ? why : "?");
-    if (cfg_.onNotice) cfg_.onNotice(cfg_.onNoticeCtx, warning_);
+    if (cfg_.onNotice && cb) {
+        cb->onNotice = cfg_.onNotice;
+        cb->onNoticeCtx = cfg_.onNoticeCtx;
+        cb->callNotice = true;
+        CopyStr(cb->noticeText, sizeof cb->noticeText, warning_);
+    }
 }
 
 bool OnlineNet::RoomUsable() const {
@@ -1028,6 +1409,11 @@ bool OnlineNet::WaitingForRelayPath() {
 }
 
 void OnlineNet::OnLinkLost(const char* why) {
+    VLinkIo::LockGuard lk(io_->mu);
+    OnLinkLostLocked(why);
+}
+
+void OnlineNet::OnLinkLostLocked(const char* why) {
     if (!started_ || rebuild_ || phase_ == FAILED) return;
     NPN_LOG("link lost (%s): closing it\n", why ? why : "?");
     {
@@ -1046,6 +1432,7 @@ void OnlineNet::OnLinkLost(const char* why) {
         peers_[s].SendClose();
         lostReported_[s] = true;
     }
+    StopPortMapLocked();
     ReleaseRelay();     // best effort: the socket is about to go; an allocation that stays is released on the next Allocate (437)
     CloseSocket();      // the stale socket: its address and NAT mapping are not trusted any more
     if (signalLost_) {
@@ -1061,6 +1448,7 @@ void OnlineNet::OnLinkLost(const char* why) {
 }
 
 void OnlineNet::OnLinkStart() {
+    VLinkIo::LockGuard lk(io_->mu);
     if (!started_ || !rebuild_ || phase_ == FAILED) return;
     // Wi-Fi may still be down when the game's session layer starts its link (it polls LOST every frame): a failed Open() stays LOST and is retried with a
     // backoff (0.5 s doubling to 4 s), not a permanent FAILED. The deadline of the whole rebuild runs from the first try, so a Wi-Fi that never comes back
@@ -1084,6 +1472,8 @@ void OnlineNet::OnLinkStart() {
     migrateDeadline_ = 0;
     lostHost_ = -1;
     published_ = false;
+    mapped_ = Addr();
+    StartPortMapLocked();
     memset(peerBegun_, 0, sizeof peerBegun_);   // every member punches afresh once our new candidates are out
     memset(relayKey_, 0, sizeof relayKey_);
     relayWaitDeadline_ = 0;
@@ -1095,6 +1485,7 @@ void OnlineNet::OnLinkStart() {
 }
 
 int OnlineNet::SendFrame(int slot, const void* data, size_t len) {
+    VLinkIo::LockGuard lk(io_->mu);
     if (!started_ || rebuild_) return -1;
     if (len > kMaxFrame) return -1;
     if (slot >= 0) {
@@ -1107,24 +1498,34 @@ int OnlineNet::SendFrame(int slot, const void* data, size_t len) {
 }
 
 int OnlineNet::RecvFrame(int* slot, void* buffer, size_t capacity) {
-    if (!started_) return 0;
-    // The link calls this up to 256 times per pump: the frames already queued go first; the full Tick (timers, signaling) runs at most every
-    // 4 ms, in between only the socket is drained.
-    for (int pass = 0; pass < 2; ++pass) {
-        for (int s = 0; s < kMaxSlots; ++s) {
-            if (s == mySlot_ || !peerBegun_[s]) continue;
-            const int n = peers_[s].PopFrame(buffer, capacity);
-            if (n > 0) {
-                *slot = s;
-                return n;
+    DeferredCallbacks cb;
+    int result = 0;
+    {
+        VLinkIo::LockGuard lk(io_->mu);
+        if (!started_) return 0;
+        // When the dedicated I/O worker thread is running (2-4 ms cadence), Core 0 ONLY pops already-decrypted frames
+        // from the peer queues — zero socket syscalls and no 4 ms Tick() throttle on Core 0.
+        const bool threaded = io_->threadRunning.load(std::memory_order_acquire);
+        const int passes = threaded ? 1 : 2;
+        for (int pass = 0; pass < passes; ++pass) {
+            for (int s = 0; s < kMaxSlots; ++s) {
+                if (s == mySlot_ || !peerBegun_[s]) continue;
+                const int n = peers_[s].PopFrame(buffer, capacity);
+                if (n > 0) {
+                    *slot = s;
+                    result = n;
+                    break;
+                }
+            }
+            if (result > 0) break;
+            if (!threaded && pass == 0) {
+                if (SinceMs(env_.Now(), lastTick_) >= 4) TickLocked(&cb);
+                else PumpSocket();
             }
         }
-        if (pass == 0) {
-            if (SinceMs(env_.Now(), lastTick_) >= 4) Tick();
-            else PumpSocket();
-        }
     }
-    return 0;
+    FireCallbacks(cb);
+    return result;
 }
 
 // ---- the relay (TURN) path --------------------------------------------------------------------------------------------------------
@@ -1273,6 +1674,9 @@ void OnlineNet::UpdateRelay(uint64_t now) {
             if (cfg_.honorSteer && m.steerRelay) { why = m.steerReason[0] ? m.steerReason : "advised by the online service"; break; }
             if (!m.cands.relay.IsZero()) why = "the other player uses the relay";
             else if (published_ && m.cands.valid && !PunchPossible(mine_.nat, m.cands.nat)) why = "both NATs are symmetric";
+            else if (published_ && m.cands.valid && (mine_.nat == NAT_SYMMETRIC || m.cands.nat == NAT_SYMMETRIC) &&
+                     peerBegun_[s] && peers_[s].GetState() == Peer::PUNCHING && SinceMs(now, peers_[s].StartedAtMs()) >= 600)
+                why = "symmetric NAT fallback";
             else if (peerBegun_[s] && peers_[s].GetState() == Peer::NEEDS_RELAY) why = "no direct path";
         }
         if (why) {
@@ -1429,12 +1833,14 @@ void OnlineNet::ServiceRelayPaths() {
 }
 
 void OnlineNet::BindRelay(int slot, const Addr& relayServer, uint16_t channel) {
+    VLinkIo::LockGuard lk(io_->mu);
     if (slot < 0 || slot >= kMaxSlots || slot == mySlot_ || !peerBegun_[slot]) return;
     peers_[slot].AddCandidate(Candidate(relayServer, CAND_RELAY, channel));
     if (!peers_[slot].Restart()) Fail(RandomFailureSentence());
 }
 
 void OnlineNet::GetInfo(OnlineInfo* info) const {
+    VLinkIo::LockGuard lk(io_->mu);
     memset(info, 0, sizeof *info);
     info->relayState = relayStage_ == RL_READY ? 2 : (relayStage_ == RL_FAILED ? 3 : (relayStage_ == RL_OFF ? 0 : 1));
     if (relayStage_ == RL_FAILED) CopyStr(info->relayText, sizeof info->relayText, relayError_);

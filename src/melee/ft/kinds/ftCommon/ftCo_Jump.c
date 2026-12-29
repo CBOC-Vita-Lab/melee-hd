@@ -3,6 +3,7 @@
 #include <melee/ft/forward.h>
 
 #include "forward.h"
+#include "ftCo_0A01.h"
 #include "ftCo_AirCatch.h"
 #include "ftCo_Attack100.h"
 #include "ftCo_AttackAir.h"
@@ -26,11 +27,31 @@
 #include <melee/ft/inlines.h>
 #include <melee/ft/kinds/ftPeach/ftpeachfloat.h>
 #include <melee/ft/types.h>
+#ifdef TARGET_PC
+#include <pc/hdset.h>
+
+__attribute__((weak)) int pc_hdset_get_tap_jump(void)
+{
+    return 1;
+}
+
+static inline bool ft_tap_jump_allowed(Fighter* fp)
+{
+    return ftCo_IsCpuControlled(fp) || pc_hdset_get_tap_jump() != 0;
+}
+#else
+static inline bool ft_tap_jump_allowed(Fighter* fp)
+{
+    (void) fp;
+    return true;
+}
+#endif
 
 ftCo_JumpInput ftCo_Jump_GetInput(Fighter_GObj* gobj)
 {
     Fighter* fp = GET_FIGHTER(gobj);
-    if ((fp->input.lstick[0].y >= p_ftCommonData->tap_jump_threshold) &&
+    if (ft_tap_jump_allowed(fp) &&
+        (fp->input.lstick[0].y >= p_ftCommonData->tap_jump_threshold) &&
         (fp->active_timer.lstick.y < p_ftCommonData->tap_jump_window))
     {
         return JumpInput_LStick;
@@ -67,7 +88,8 @@ bool fn_800CAF78(Fighter_GObj* gobj)
         return ftCo_800C5A50(gobj);
     }
 
-    if ((fp->input.lstick[0].y >=
+    if (ft_tap_jump_allowed(fp) &&
+        (fp->input.lstick[0].y >=
          p_ftCommonData->relaxed_tap_jump_threshold) &&
         (fp->active_timer.lstick.y < p_ftCommonData->tap_jump_window))
     {

@@ -35,6 +35,8 @@ static const char* const k_safe[][2] = {
     { "GXV_BE_PREP", "0" }, { "MELEE_DPREP", "0" }, { "MELEE_MATRK", "0" }, { "GXV_PREWARM", "0" }, { "GXV_FOGCUT", "1" },
     /* 1.0: draws kept from picture to picture, the tables behind them in drawing order */
     { "GXV_FE_FAST", "0" }, { "GXV_FE_ORDER", "0" },
+    /* 1.2: drop-in mods/ and overlay/ folder bypass so corrupt mods never trap the console */
+    { "MELEE_MODS", "0" },
 };
 
 int melee_launch_guard_previous(void)
@@ -89,16 +91,26 @@ int melee_launch_guard_begin(int lr_held)
     }
     if (s_mode == MELEE_LAUNCH_SAFE) {
         for (i = 0; i < sizeof k_safe / sizeof k_safe[0]; ++i) {
-            /* Only the player's config.txt keeps a key.  The environment does not: melee_vgx_defaults() has already put its own values there
-             * (GXV_ASYNC_SHADERS=1 among them), and Safe Start has to win over those. */
-            char* list = melee_cfg_in_file(k_safe[i][0]) ? kept : applied;
+            /* Only the player's config.txt keeps a key during automatic Safe Start.  The environment does not:
+             * melee_vgx_defaults() has already put its own values there (GXV_ASYNC_SHADERS=1 among them), and Safe Start
+             * has to win over those.  When the player explicitly holds L+R at boot (emergency Safe Start), MELEE_MODS and
+             * GXV_HDTEX are ALWAYS bypassed in memory (config.txt on disk is never rewritten) so a broken mod or HD
+             * texture pack cannot trap the console. */
+            const int force_bypass = lr_held != 0 &&
+                                     (strcmp(k_safe[i][0], "MELEE_MODS") == 0 || strcmp(k_safe[i][0], "GXV_HDTEX") == 0);
+            char* list = (!force_bypass && melee_cfg_in_file(k_safe[i][0])) ? kept : applied;
             const size_t have = strlen(list);
-            if (list == applied) setenv(k_safe[i][0], k_safe[i][1], 1);
+            if (list == applied) {
+                if (force_bypass) melee_cfg_set(k_safe[i][0], k_safe[i][1]);
+                setenv(k_safe[i][0], k_safe[i][1], 1);
+            }
             if (have + 1u < sizeof applied)
                 snprintf(list + have, sizeof applied - have, "%s%s", have ? " " : "", k_safe[i][0]);
         }
-        snprintf(s_detail, sizeof s_detail, "%s; off this time: HD textures, fourth core, kubridge, overclock (444 MHz) and more",
-                 cfg_safe == 1 ? "MELEE_SAFE_START=1 in config.txt" : lr_held ? "L+R held at start" : "the last start did not finish");
+        snprintf(s_detail, sizeof s_detail, "%s; off this time: HD textures, mods, fourth core, kubridge, overclock (444 MHz) and more",
+                 lr_held ? "L+R held at start (mods & HD textures bypassed)"
+                         : cfg_safe == 1 ? "MELEE_SAFE_START=1 in config.txt"
+                                         : "the last start did not finish");
     }
     melee_vita_log_boot("[guard] launch guard: previous unfinished starts %d, L+R %s, MELEE_SAFE_START %s -> %s%s%s%s%s", previous, lr_held ? "held" : "no",
                         cfg ? cfg : "unset",

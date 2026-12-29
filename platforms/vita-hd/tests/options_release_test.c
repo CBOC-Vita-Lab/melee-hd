@@ -17,6 +17,10 @@
 bool hdset_rumble_capable(void) { return false; }
 #include "../src/hdset.c"
 #include "../src/pc_stubs.c"
+static bool s_fake_net_active;
+static bool s_fake_net_det;
+bool pc_net_active(void) { return s_fake_net_active; }
+bool pc_net_deterministic(void) { return s_fake_net_det; }
 
 static int s_fail;
 #define CHECK(c, what) do { if (!(c)) { fprintf(stderr, "FAIL: %s (%s:%d)\n", what, __FILE__, __LINE__); ++s_fail; } } while (0)
@@ -28,32 +32,32 @@ static int env_reader(const char* key)
            !strcmp(key, "MELEE_SHADERPACK_OFF") || !strcmp(key, "MELEE_SHADERPACK_MERGE");
 }
 
-/* Write a legacy settings.bin of the given format version (1, 2 or 3) with camera_zoom == 0 (old reserved[0]). */
+/* Write an authentic legacy 40-byte settings.bin of format version 1, 2 or 3 (32-byte payload) with camera_zoom == 0. */
 static void write_legacy_settings(const char* root, uint32_t version, uint8_t msaa, uint8_t msaa_user, uint8_t perf_mode)
 {
-    struct { uint32_t magic, version; MeleeOptions opts; uint32_t check; } f;
+    struct { uint32_t magic, version; uint8_t opts[32]; uint32_t check; } f;
+    MeleeOptions tmp;
     char path[512];
-    const uint8_t* b;
     uint32_t h = 2166136261u;
     size_t i;
     FILE* out;
     memset(&f, 0, sizeof f);
-    melee_options_defaults(&f.opts);
-    f.opts.msaa = msaa;
-    f.opts.msaa_user = msaa_user;
-    f.opts.performance_mode = perf_mode;
-    f.opts.camera_zoom = 0;       /* pre-zoom settings.bin had reserved[0] == 0 */
+    melee_options_defaults(&tmp);
+    tmp.msaa = msaa;
+    tmp.msaa_user = msaa_user;
+    tmp.performance_mode = perf_mode;
+    tmp.camera_zoom = 0;       /* pre-zoom settings.bin had reserved[0] == 0 */
+    memcpy(f.opts, &tmp, 29);  /* offsets 0..28 were the v1..v3 fields; 29..31 were reserved[3] == 0 */
     f.magic = 0x3150444Du;
     f.version = version;
-    b = (const uint8_t*) &f.opts;
-    for (i = 0; i < sizeof(f.opts); ++i) h = (h ^ b[i]) * 16777619u;
+    for (i = 0; i < sizeof(f.opts); ++i) h = (h ^ f.opts[i]) * 16777619u;
     f.check = h ^ f.version;
     snprintf(path, sizeof path, "%s/settings.bin", root);
     out = fopen(path, "wb");
     if (out) { fwrite(&f, sizeof f, 1, out); fclose(out); }
 }
 
-/* Fork a clean process (before parent loads options) to verify v1/v3 settings.bin with reserved[0]==0 migrates camera_zoom -> 100. */
+/* Fork a clean process (before parent loads options) to verify v1/v3 settings.bin migrates camera_zoom -> 100 and all v4 fields to defaults. */
 static int check_legacy_migration_in_child(const char* root, uint32_t version)
 {
     pid_t pid;
@@ -65,7 +69,21 @@ static int check_legacy_migration_in_child(const char* root, uint32_t version)
         const MeleeOptions* o;
         melee_options_load();
         o = melee_options_get();
-        _exit(o->camera_zoom == 100 ? 0 : 1);
+        int ok = o->camera_zoom == 100 &&
+                 o->stick_curve == 0 &&
+                 o->cstick_deadzone == 4 &&
+                 o->cstick_reach == 5 &&
+                 o->stick_diag_notch == 0 &&
+                 o->trigger_mode == 0 &&
+                 o->trigger_hard_press == 175 &&
+                 o->rear_debounce == 2 &&
+                 o->extra_pads == 0 &&
+                 o->tap_jump == 1 &&
+                 o->rstick_mode == 0 &&
+                 o->net_delay == 0 &&
+                 o->low_lag_drain == 1 &&
+                 o->shield_jump_grab == 0;
+        _exit(ok ? 0 : 1);
     }
     if (pid < 0) return 0;
     if (waitpid(pid, &status, 0) != pid) return 0;
@@ -118,7 +136,7 @@ int main(int argc, char** argv)
     unsetenv("GXV_HDTEX"); unsetenv("GXV_CORE3"); unsetenv("GXV_VITA_CLOCKS"); unsetenv("GXV_CLOCK_KEEP");
     unsetenv("MELEE_SHADERPACK_OFF"); unsetenv("MELEE_SHADERPACK_MERGE"); unsetenv("GXV_RENDER_SIZE"); unsetenv("GXV_AUTOQ");
     unsetenv("GXV_MENU60"); unsetenv("GXV_FOGCUT");
-    CHECK(sizeof(MeleeOptions) == 32, "MeleeOptions on-disk layout stays 32 bytes");
+    CHECK(sizeof(MeleeOptions) == 48, "MeleeOptions v4 on-disk layout is 48 bytes");
     {   /* an upgrader's v1/v2/v3 settings.bin (beside config.txt = the test's MELEE_HD_ROOT), written before the first load */
         char root[400];
         char* slash;
@@ -252,6 +270,71 @@ int main(int argc, char** argv)
         CHECK(hdset_get(HDS_CAMERA_ZOOM) == 3 && melee_options_get()->camera_zoom == 100 && pc_get_camera_zoom() == 1.0f,
               "hdset_restore resets HDS_CAMERA_ZOOM to 100% (1.0f)");
         hdset_end();
+    }
+
+    /* v1.2 (settings.bin v4): sanitization, getters, net-lock determinism for tap_jump / rstick_mode, and on-disk round-trip */
+    {
+        MeleeOptions o;
+        melee_options_defaults(&o);
+        o.stick_curve = 9;
+        o.cstick_deadzone = 0;
+        o.cstick_reach = 99;
+        o.stick_diag_notch = 5;
+        o.trigger_mode = 7;
+        o.trigger_hard_press = 50;
+        o.rear_debounce = 9;
+        o.extra_pads = 4;
+        o.tap_jump = 3;
+        o.rstick_mode = 2;
+        o.net_delay = 9;
+        o.low_lag_drain = 5;
+        o.shield_jump_grab = 7;
+        melee_options_set(&o);
+        CHECK(melee_options_stick_curve() == 0, "stick_curve >3 sanitizes to 0");
+        CHECK(melee_options_cstick_deadzone() == 4, "cstick_deadzone 0 sanitizes to 4");
+        CHECK(melee_options_cstick_reach() == 5, "cstick_reach >10 sanitizes to 5");
+        CHECK(melee_options_stick_diag_notch() == 0, "stick_diag_notch >2 sanitizes to 0");
+        CHECK(melee_options_trigger_mode() == 0, "trigger_mode >2 sanitizes to 0");
+        CHECK(melee_options_trigger_hard_press() == 120, "trigger_hard_press <120 clamps to 120");
+        CHECK(melee_options_rear_debounce() == 3, "rear_debounce >3 clamps to 3");
+        CHECK(melee_options_extra_pads() == 0, "extra_pads >2 sanitizes to 0");
+        CHECK(melee_options_tap_jump() == 1, "tap_jump >1 sanitizes to 1");
+        CHECK(melee_options_rstick_mode() == 0, "rstick_mode >1 sanitizes to 0");
+        CHECK(melee_options_net_delay() == 6, "net_delay >6 clamps to 6");
+        CHECK(melee_options_low_lag_drain() == 1, "low_lag_drain >1 sanitizes to 1");
+        CHECK(melee_options_shield_jump_grab() == 0, "shield_jump_grab >2 sanitizes to 0");
+
+        /* Valid non-default v4 values + online net-lock & pc_net_active/deterministic defense-in-depth */
+        melee_options_defaults(&o);
+        o.stick_curve = 2;
+        o.cstick_deadzone = 6;
+        o.cstick_reach = 8;
+        o.stick_diag_notch = 2;
+        o.trigger_mode = 1;
+        o.trigger_hard_press = 155;
+        o.rear_debounce = 1;
+        o.extra_pads = 2;
+        o.tap_jump = 0;
+        o.rstick_mode = 1;
+        o.net_delay = 3;
+        o.low_lag_drain = 0;
+        o.shield_jump_grab = 2;
+        melee_options_set(&o);
+        CHECK(melee_options_stick_curve() == 2 && melee_options_cstick_deadzone() == 6 && melee_options_cstick_reach() == 8, "v4 stick getters");
+        CHECK(melee_options_stick_diag_notch() == 2 && melee_options_trigger_mode() == 1 && melee_options_trigger_hard_press() == 155, "v4 diag/trigger getters");
+        CHECK(melee_options_rear_debounce() == 1 && melee_options_extra_pads() == 2 && melee_options_net_delay() == 3 && melee_options_low_lag_drain() == 0 && melee_options_shield_jump_grab() == 2, "v4 rear/extra/net/sjg getters");
+        CHECK(melee_options_tap_jump() == 0 && melee_options_rstick_mode() == 1, "offline tap_jump=0, rstick_mode=1");
+        melee_options_net_lock(1, 1, 0, 1);
+        CHECK(melee_options_tap_jump() == 1 && melee_options_rstick_mode() == 0, "net-lock forces vanilla tap_jump=1, rstick_mode=0");
+        melee_options_net_unlock();
+        CHECK(melee_options_tap_jump() == 0 && melee_options_rstick_mode() == 1, "net-unlock restores local tap_jump/rstick_mode");
+        s_fake_net_active = true;
+        CHECK(melee_options_tap_jump() == 1 && melee_options_rstick_mode() == 0, "H4 pc_net_active forces vanilla tap_jump/rstick_mode");
+        s_fake_net_active = false;
+        s_fake_net_det = true;
+        CHECK(melee_options_tap_jump() == 1 && melee_options_rstick_mode() == 0, "H4 pc_net_deterministic forces vanilla tap_jump/rstick_mode");
+        s_fake_net_det = false;
+        CHECK(melee_options_tap_jump() == 0 && melee_options_rstick_mode() == 1, "offline restored after pc_net flags clear");
     }
     if (s_fail) { fprintf(stderr, "options_release_test: %d failure(s)\n", s_fail); return 1; }
     printf("options release config: %d documented switches OK\n", nkeys);

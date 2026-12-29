@@ -1748,7 +1748,15 @@ bool SameState(const Entry& e) {
     }
     for (uint32_t fm = e.fmtMask; fm; fm &= fm - 1) {
         const int f = __builtin_ctz(fm);
-        if (std::memcmp(e.vat[f], &g.vat[f][9], sizeof e.vat[f]) != 0) return false;
+        // (the row's 36 bytes compared in place: a memcmp call here was a few percent of the front end with SameState)
+        static_assert(sizeof e.vat[f] == 36);
+        uint64_t x[4], y[4];
+        uint32_t xt, yt;
+        std::memcpy(x, e.vat[f], 32);
+        std::memcpy(y, &g.vat[f][9], 32);
+        std::memcpy(&xt, reinterpret_cast<const uint8_t*>(e.vat[f]) + 32, 4);
+        std::memcpy(&yt, reinterpret_cast<const uint8_t*>(&g.vat[f][9]) + 32, 4);
+        if (((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3])) != 0 || xt != yt) return false;
     }
     return true;
 }

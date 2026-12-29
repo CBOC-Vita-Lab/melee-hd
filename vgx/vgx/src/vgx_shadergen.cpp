@@ -4481,7 +4481,7 @@ void GenerateVertexShader(const VsKey& k, ShaderSource& src) {
 
 
 // ---- pix23: FsValueEval (see vgx_shadergen.h) ------------------------------------------------------------------------------------------
-#if !defined(VGX_SLIM_MELEE) || !VGX_SLIM_MELEE
+#if VGX_PIX_PROOF
 namespace {
 struct PvRegs { Ab rgb, a; };
 // An input byte value v / 255 (a register, a konst colour): 0 and 255 are exact (255.0 / 255.0 is 1.0 in float and half), the rest is
@@ -4507,6 +4507,7 @@ inline Ab PvMix(const Ab& a, const Ab& b, const Ab& c) {
     if (c.zero() && a.zero()) return AbExact(0.0);
     if (c.one() && b.zero()) return AbExact(0.0);
     if (c.zero() && a.one()) return AbExact(1.0);
+    if (a.zero()) return c.one() ? b : AbMul(b, c); // (both forms are then the plain product; AbMix would only say "between 0 and b": every textured solid model's alpha)
     return AbMix(a, b, c);
 }
 inline Ab PvWiden(Ab v, double e) {
@@ -4540,10 +4541,12 @@ void FsValueEval(const FsKey& k, const FsValueIn& in, FsValueOut& out) {
         if (!in.texKnown[m]) return PvWiden(AbIn(0.0, 1.0), kFilterE);
         const int lo = in.texLo[m][ch], hi = in.texHi[m][ch];
         if (hi == 0) return zero; // (every texel 0: any weighted sum of them is 0)
+        if (lo == 255) return one; // (every texel 1.0: a weighted mean of equal values is that value)
         return PvWiden(AbIn(lo / 255.0, hi / 255.0), kFilterE);
     };
     auto RasComp = [&](int ch, int comp) -> Ab {
         if (in.rasZero[ch][comp]) return zero;
+        if (in.rasOne[ch][comp]) return one;
         return PvWiden(AbIn(in.rasLo[ch][comp], in.rasHi[ch][comp]), kVaryE);
     };
     PvRegs tex{one, one}, ras{zero, zero};

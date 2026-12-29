@@ -66,7 +66,7 @@ typedef struct OcAccount {
     char code[20]; /* connect code: KIRA#482 */
     int region;    /* bit: 1 JP 2 NA 4 EU 8 KR 16 OCE 32 SA */
     bool relay_only;
-    int input_delay; /* 0 auto, else 1 2 3 4 6 */
+    int input_delay; /* 0 auto, else 1..6 */
     bool ping_hud;   /* corner ping/delay readout in a match */
     bool replays;    /* record .slp replays */
     int64_t rename_allowed_ms; /* 0 = now */
@@ -75,6 +75,7 @@ const OcAccount* oc_account(void);
 void oc_register(const char* name); /* result: oc_op() */
 void oc_rename(const char* name);
 void oc_set_relay_only(bool on);
+int oc_input_delay(void); /* offline-safe saved delay: 0..6, or -1 if absent/unreadable */
 void oc_set_input_delay(int delay);
 void oc_set_ping_hud(bool on);
 void oc_set_replays(bool on);

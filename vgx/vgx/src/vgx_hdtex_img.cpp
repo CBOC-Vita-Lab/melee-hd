@@ -11,8 +11,8 @@ namespace vgx::hdtex::img {
 const char* StatusName(Status s) {
     switch (s) {
     case Status::Ok: return "ok";
-    case Status::BadData: return "damaged or not a PNG";
-    case Status::Unsupported: return "unsupported PNG variant";
+    case Status::BadData: return "damaged or invalid image";
+    case Status::Unsupported: return "unsupported image format";
     case Status::TooBig: return "image too large";
     case Status::NoMem: return "out of memory";
     }
@@ -718,6 +718,335 @@ bool Resize(const Image& s, uint32_t dw, uint32_t dh, Image& d) {
     d.w = dw;
     d.h = dh;
     return true;
+}
+
+// ------------------------------------------------------------------------------------------------------------------ DDS
+namespace {
+
+inline uint32_t Le32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+constexpr uint32_t FourCC(char a, char b, char c, char d) {
+    return static_cast<uint32_t>(static_cast<uint8_t>(a)) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
+}
+
+constexpr uint32_t kDdsMagic = FourCC('D', 'D', 'S', ' ');
+constexpr uint32_t kFourCcDxt1 = FourCC('D', 'X', 'T', '1');
+constexpr uint32_t kFourCcDxt3 = FourCC('D', 'X', 'T', '3');
+constexpr uint32_t kFourCcDxt5 = FourCC('D', 'X', 'T', '5');
+constexpr uint32_t kFourCcDx10 = FourCC('D', 'X', '1', '0');
+
+constexpr uint32_t kDdsdMipMapCount = 0x20000u;
+constexpr uint32_t kDdsdDepth = 0x800000u;
+constexpr uint32_t kDdpfAlphaPixels = 0x1u;
+constexpr uint32_t kDdpfFourCC = 0x4u;
+constexpr uint32_t kDdpfRgb = 0x40u;
+constexpr uint32_t kDdsCapsMipMap = 0x400000u;
+constexpr uint32_t kDdsCaps2CubeMap = 0x200u;
+constexpr uint32_t kDdsCaps2CubeMapFaces = 0xFC00u;
+constexpr uint32_t kDdsCaps2Volume = 0x200000u;
+constexpr uint32_t kD3d10DimTexture2D = 3u;
+constexpr uint32_t kD3d10MiscCube = 0x4u;
+
+uint32_t DdsMaxLevels(uint32_t w, uint32_t h) {
+    uint32_t n = 1;
+    while (w > 1u || h > 1u) {
+        w = w > 1u ? w >> 1 : 1u;
+        h = h > 1u ? h >> 1 : 1u;
+        ++n;
+    }
+    return n;
+}
+
+} // namespace
+
+Status ParseDdsHeader(const uint8_t* hdrBytesPtr, size_t hdrBytes, uint64_t fileSize, DdsInfo& out) {
+    out = DdsInfo{};
+    if (!hdrBytesPtr || hdrBytes < 128u || fileSize < 128u) return Status::BadData;
+    if (Le32(hdrBytesPtr) != kDdsMagic) return Status::BadData;
+    if (fileSize > kMaxDdsFileBytes) return Status::TooBig;
+
+    const uint8_t* const hdr = hdrBytesPtr + 4;
+    const uint32_t dwSize = Le32(hdr + 0);
+    const uint32_t dwFlags = Le32(hdr + 4);
+    const uint32_t h = Le32(hdr + 8);
+    const uint32_t w = Le32(hdr + 12);
+    const uint32_t dwDepth = Le32(hdr + 20);
+    const uint32_t dwMipMapCount = Le32(hdr + 24);
+    const uint32_t pfSize = Le32(hdr + 72);
+    const uint32_t pfFlags = Le32(hdr + 76);
+    const uint32_t pfFourCC = Le32(hdr + 80);
+    const uint32_t pfRgbBits = Le32(hdr + 84);
+    const uint32_t rMask = Le32(hdr + 88);
+    const uint32_t gMask = Le32(hdr + 92);
+    const uint32_t bMask = Le32(hdr + 96);
+    const uint32_t aMask = Le32(hdr + 100);
+    const uint32_t dwCaps = Le32(hdr + 104);
+    const uint32_t dwCaps2 = Le32(hdr + 108);
+
+    if (dwSize != 124u || pfSize != 32u) return Status::BadData;
+    if (w == 0u || h == 0u) return Status::BadData;
+    if (w > 16384u || h > 16384u) return Status::TooBig;
+    if ((dwCaps2 & (kDdsCaps2CubeMap | kDdsCaps2CubeMapFaces | kDdsCaps2Volume)) != 0u) return Status::Unsupported;
+    if ((dwFlags & kDdsdDepth) != 0u && dwDepth > 1u) return Status::Unsupported;
+
+    size_t dataOffset = 128u;
+    bool hasDx10 = false;
+    uint8_t alphaMode = 0u;
+    DdsFormat fmt = DdsFormat::Dxt1;
+
+    if ((pfFlags & kDdpfFourCC) != 0u) {
+        if (pfFourCC == kFourCcDxt1) {
+            fmt = DdsFormat::Dxt1;
+        } else if (pfFourCC == kFourCcDxt3) {
+            fmt = DdsFormat::Dxt3;
+        } else if (pfFourCC == kFourCcDxt5) {
+            fmt = DdsFormat::Dxt5;
+        } else if (pfFourCC == kFourCcDx10) {
+            if (hdrBytes < 148u || fileSize < 148u) return Status::BadData;
+            hasDx10 = true;
+            dataOffset = 148u;
+            const uint8_t* const dx10 = hdrBytesPtr + 128;
+            const uint32_t dxgiFormat = Le32(dx10 + 0);
+            const uint32_t resDim = Le32(dx10 + 4);
+            const uint32_t miscFlag = Le32(dx10 + 8);
+            const uint32_t arraySize = Le32(dx10 + 12);
+            const uint32_t miscFlags2 = Le32(dx10 + 16);
+            if (resDim != kD3d10DimTexture2D || (miscFlag & kD3d10MiscCube) != 0u) return Status::Unsupported;
+            if (arraySize == 0u) return Status::BadData;
+            if (arraySize > 1u) return Status::Unsupported;
+            alphaMode = static_cast<uint8_t>(miscFlags2 & 7u);
+            if (alphaMode == 2u) return Status::Unsupported; // premultiplied alpha not supported directly
+            switch (dxgiFormat) {
+            case 71: case 72: fmt = DdsFormat::Dxt1; break;   // BC1_UNORM / SRGB
+            case 74: case 75: fmt = DdsFormat::Dxt3; break;   // BC2_UNORM / SRGB
+            case 77: case 78: fmt = DdsFormat::Dxt5; break;   // BC3_UNORM / SRGB
+            case 28: case 29: fmt = DdsFormat::Rgba8; break;  // R8G8B8A8_UNORM / SRGB
+            case 87: case 91: fmt = DdsFormat::Bgra8; break;  // B8G8R8A8_UNORM / SRGB
+            case 88: case 93: fmt = DdsFormat::Bgrx8; break;  // B8G8R8X8_UNORM / SRGB
+            default: return Status::Unsupported;
+            }
+        } else {
+            return Status::Unsupported;
+        }
+    } else if ((pfFlags & kDdpfRgb) != 0u) {
+        const bool hasAlpha = (pfFlags & kDdpfAlphaPixels) != 0u;
+        const bool isRgbOrder = (rMask == 0x000000FFu && gMask == 0x0000FF00u && bMask == 0x00FF0000u);
+        const bool isBgrOrder = (rMask == 0x00FF0000u && gMask == 0x0000FF00u && bMask == 0x000000FFu);
+        if (pfRgbBits == 32u) {
+            if (isRgbOrder && hasAlpha && aMask == 0xFF000000u) fmt = DdsFormat::Rgba8;
+            else if (isBgrOrder && hasAlpha && aMask == 0xFF000000u) fmt = DdsFormat::Bgra8;
+            else if (isRgbOrder && (!hasAlpha || aMask == 0u)) fmt = DdsFormat::Rgbx8;
+            else if (isBgrOrder && (!hasAlpha || aMask == 0u)) fmt = DdsFormat::Bgrx8;
+            else return Status::Unsupported;
+        } else if (pfRgbBits == 24u) {
+            if (isRgbOrder && (!hasAlpha || aMask == 0u)) fmt = DdsFormat::Rgb8;
+            else if (isBgrOrder && (!hasAlpha || aMask == 0u)) fmt = DdsFormat::Bgr8;
+            else return Status::Unsupported;
+        } else {
+            return Status::Unsupported;
+        }
+    } else {
+        return Status::Unsupported;
+    }
+
+    const uint32_t maxLevels = DdsMaxLevels(w, h);
+    uint32_t mipCount = 1u;
+    if ((dwFlags & kDdsdMipMapCount) != 0u || (dwCaps & kDdsCapsMipMap) != 0u || hasDx10) {
+        if (dwMipMapCount > 0u) mipCount = dwMipMapCount;
+    }
+    if (mipCount > maxLevels || mipCount > kMaxDdsMips) return Status::BadData;
+
+    uint64_t off = dataOffset;
+    uint64_t totalBytes = 0u;
+    uint32_t lw = w, lh = h;
+    for (uint32_t i = 0; i < mipCount; ++i) {
+        uint64_t lvlBytes = 0u;
+        switch (fmt) {
+        case DdsFormat::Dxt1:
+            lvlBytes = static_cast<uint64_t>((lw + 3u) / 4u) * ((lh + 3u) / 4u) * 8ull;
+            break;
+        case DdsFormat::Dxt3:
+        case DdsFormat::Dxt5:
+            lvlBytes = static_cast<uint64_t>((lw + 3u) / 4u) * ((lh + 3u) / 4u) * 16ull;
+            break;
+        case DdsFormat::Rgba8:
+        case DdsFormat::Bgra8:
+        case DdsFormat::Rgbx8:
+        case DdsFormat::Bgrx8:
+            lvlBytes = static_cast<uint64_t>(lw) * lh * 4ull;
+            break;
+        case DdsFormat::Rgb8:
+        case DdsFormat::Bgr8:
+            lvlBytes = static_cast<uint64_t>(lw) * lh * 3ull;
+            break;
+        }
+        if (lvlBytes == 0u || lvlBytes > fileSize - off) return Status::BadData;
+        out.mips[i].offset = static_cast<size_t>(off);
+        out.mips[i].size = static_cast<size_t>(lvlBytes);
+        out.mips[i].w = lw;
+        out.mips[i].h = lh;
+        off += lvlBytes;
+        totalBytes += lvlBytes;
+        lw = lw > 1u ? lw >> 1 : 1u;
+        lh = lh > 1u ? lh >> 1 : 1u;
+    }
+
+    out.w = w;
+    out.h = h;
+    out.mipCount = mipCount;
+    out.format = fmt;
+    out.alphaMode = alphaMode;
+    out.dataOffset = dataOffset;
+    out.totalBytes = static_cast<size_t>(totalBytes);
+    return Status::Ok;
+}
+
+Status ParseDds(const uint8_t* data, size_t size, DdsInfo& out) {
+    return ParseDdsHeader(data, size, static_cast<uint64_t>(size), out);
+}
+
+bool PlanDdsDirect(const DdsInfo& info, uint32_t maxDim, DdsDirectPlan& plan, bool requireFullChain) {
+    plan = DdsDirectPlan{};
+    if (info.format != DdsFormat::Dxt1 && info.format != DdsFormat::Dxt5) return false;
+    if (info.mipCount == 0u || info.mipCount > kMaxDdsMips || info.w < 4u || info.h < 4u) return false;
+    if ((info.w & (info.w - 1u)) != 0u || (info.h & (info.h - 1u)) != 0u) return false;
+    if (maxDim < 4u) return false;
+
+    uint32_t base = 0u;
+    while (base < info.mipCount && (info.mips[base].w > maxDim || info.mips[base].h > maxDim)) ++base;
+    if (base >= info.mipCount) return false;
+
+    const DdsMip& top = info.mips[base];
+    if (top.w < 4u || top.h < 4u) return false;
+
+    const DdsMip& last = info.mips[info.mipCount - 1u];
+    if (requireFullChain) {
+        if (last.w != 1u || last.h != 1u) return false;
+    } else {
+        if (last.w > 4u && last.h > 4u) return false;
+    }
+    if (last.offset < top.offset || last.size > SIZE_MAX - last.offset) return false;
+
+    plan.baseLevel = base;
+    plan.w = top.w;
+    plan.h = top.h;
+    plan.levels = info.mipCount - base;
+    plan.offset = top.offset;
+    plan.bytes = (last.offset + last.size) - top.offset;
+    plan.isDxt5 = (info.format == DdsFormat::Dxt5);
+    return true;
+}
+
+bool Dxt1HasTransparentIndex(const uint8_t* data, size_t bytes) {
+    if (!data || bytes < 8u) return false;
+    const size_t blocks = bytes / 8u;
+    for (size_t i = 0; i < blocks; ++i) {
+        const uint8_t* b = data + i * 8u;
+        const uint16_t c0 = static_cast<uint16_t>(static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8));
+        const uint16_t c1 = static_cast<uint16_t>(static_cast<uint32_t>(b[2]) | (static_cast<uint32_t>(b[3]) << 8));
+        if (c0 <= c1) {
+            const uint32_t idx = Le32(b + 4);
+            if (((idx & (idx >> 1)) & 0x55555555u) != 0u) return true;
+        }
+    }
+    return false;
+}
+
+void DecodeDxt3(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* rgba) {
+    if (!src || !rgba || w == 0u || h == 0u || w > UINT32_MAX - 3u || h > UINT32_MAX - 3u) return;
+    if (static_cast<uint64_t>(w) * h > SIZE_MAX / 4u) return;
+    const uint32_t bw = (w + 3u) / 4u, bh = (h + 3u) / 4u;
+    for (uint32_t by = 0; by < bh; ++by) {
+        for (uint32_t bx = 0; bx < bw; ++bx) {
+            const uint8_t* b = src + (static_cast<size_t>(by) * bw + bx) * 16u;
+            const uint8_t* c = b + 8;
+            const uint32_t c0 = static_cast<uint32_t>(c[0]) | (static_cast<uint32_t>(c[1]) << 8);
+            const uint32_t c1 = static_cast<uint32_t>(c[2]) | (static_cast<uint32_t>(c[3]) << 8);
+            uint8_t pal[4][3];
+            const auto unpack = [](uint32_t v, uint8_t o[3]) {
+                const uint32_t r = (v >> 11) & 31u, g = (v >> 5) & 63u, bl = v & 31u;
+                o[0] = static_cast<uint8_t>((r << 3) | (r >> 2));
+                o[1] = static_cast<uint8_t>((g << 2) | (g >> 4));
+                o[2] = static_cast<uint8_t>((bl << 3) | (bl >> 2));
+            };
+            unpack(c0, pal[0]);
+            unpack(c1, pal[1]);
+            for (int k = 0; k < 3; ++k) {
+                pal[2][k] = static_cast<uint8_t>((2u * pal[0][k] + pal[1][k] + 1u) / 3u);
+                pal[3][k] = static_cast<uint8_t>((pal[0][k] + 2u * pal[1][k] + 1u) / 3u);
+            }
+            for (uint32_t y = 0; y < 4u; ++y) {
+                const uint32_t py = by * 4u + y;
+                if (py >= h) continue;
+                for (uint32_t x = 0; x < 4u; ++x) {
+                    const uint32_t px = bx * 4u + x;
+                    if (px >= w) continue;
+                    const uint32_t e = (c[4 + y] >> (x * 2u)) & 3u;
+                    const uint32_t a4 = (b[y * 2u + (x >> 1)] >> ((x & 1u) * 4u)) & 0xFu;
+                    uint8_t* o = rgba + (static_cast<size_t>(py) * w + px) * 4u;
+                    o[0] = pal[e][0];
+                    o[1] = pal[e][1];
+                    o[2] = pal[e][2];
+                    o[3] = static_cast<uint8_t>((a4 << 4) | a4);
+                }
+            }
+        }
+    }
+}
+
+bool UnpackDdsRgba(DdsFormat fmt, const uint8_t* src, uint32_t w, uint32_t h, uint8_t* rgba) {
+    if (!src || !rgba || w == 0u || h == 0u || static_cast<uint64_t>(w) * h > SIZE_MAX / 4u) return false;
+    const size_t n = static_cast<size_t>(w) * h;
+    switch (fmt) {
+    case DdsFormat::Rgba8:
+        std::memcpy(rgba, src, n * 4u);
+        return true;
+    case DdsFormat::Bgra8:
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t* s = src + i * 4u;
+            uint8_t* d = rgba + i * 4u;
+            d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = s[3];
+        }
+        return true;
+    case DdsFormat::Rgbx8:
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t* s = src + i * 4u;
+            uint8_t* d = rgba + i * 4u;
+            d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 255u;
+        }
+        return true;
+    case DdsFormat::Bgrx8:
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t* s = src + i * 4u;
+            uint8_t* d = rgba + i * 4u;
+            d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = 255u;
+        }
+        return true;
+    case DdsFormat::Rgb8:
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t* s = src + i * 3u;
+            uint8_t* d = rgba + i * 4u;
+            d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 255u;
+        }
+        return true;
+    case DdsFormat::Bgr8:
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t* s = src + i * 3u;
+            uint8_t* d = rgba + i * 4u;
+            d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = 255u;
+        }
+        return true;
+    case DdsFormat::Dxt1:
+    case DdsFormat::Dxt3:
+    case DdsFormat::Dxt5:
+        return false;
+    }
+    return false;
 }
 
 } // namespace vgx::hdtex::img

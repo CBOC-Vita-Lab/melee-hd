@@ -61,6 +61,13 @@ public:
     virtual int SendTo(const Addr& to, const void* data, size_t len) = 0;
     // One datagram: its length, 0 when nothing is waiting, <0 when the socket is broken.
     virtual int RecvFrom(Addr* from, void* buffer, size_t capacity) = 0;
+    // Optional arrival-timestamped receive (microseconds on monotonic clock; 0 when unavailable).
+    virtual int RecvFromTimed(Addr* from, void* buffer, size_t capacity, uint64_t* arrivalUs) {
+        if (arrivalUs) *arrivalUs = 0;
+        return RecvFrom(from, buffer, capacity);
+    }
+    // Opt-in dedicated socket RX worker thread (called before Open() for the main gameplay socket; left off for short-lived UPnP/NAT-PMP sockets).
+    virtual void EnableRxThread(bool on) { (void)on; }
     // This console's own address on the network it uses (the "local candidate"), 0 when unknown.
     virtual uint32_t LocalIp() = 0;
     // The default-route gateway's address (host order) where the platform can tell, else 0. UPnP prefers the SSDP answer that comes from it.
@@ -77,8 +84,10 @@ struct Env {
     void* nowCtx;
     bool (*random)(void* ctx, void* out, size_t n);   // false: the generator failed (the bytes are then NOT random: never use them)
     void* randomCtx;
-    Env() : udp(0), now(0), nowCtx(0), random(0), randomCtx(0) {}
+    uint64_t (*nowUs)(void* ctx);                 // optional microseconds monotonic clock (null = virtual-clock tests use Now() * 1000)
+    Env() : udp(0), now(0), nowCtx(0), random(0), randomCtx(0), nowUs(0) {}
     uint64_t Now() const { return now(nowCtx); }
+    uint64_t NowUs() const { return nowUs ? nowUs(nowCtx) : now(nowCtx) * 1000ull; }
     bool Random(void* out, size_t n) const { return random(randomCtx, out, n); }
 };
 // Platform UDP socket: POSIX on the desktop (MLH_NET_SIM=<ip:port> routes it through the NAT simulator of tools/net), sceNet on the Vita.
@@ -90,6 +99,7 @@ int ResolveIpv4(const char* host, uint32_t* out, int max);
 inline uint64_t SinceMs(uint64_t now, uint64_t then) { return now > then ? now - then : 0; }
 
 uint64_t SteadyNowMs(void*);                       // CLOCK_MONOTONIC / sceKernelGetProcessTimeWide
+uint64_t SteadyNowUs(void*);                       // CLOCK_MONOTONIC / sceKernelGetProcessTimeWide (microseconds)
 // getrandom / sceKernelGetRandomNumber (np_crypto.cpp). False when the generator failed: `out` is then zeroed and must not be used as a key,
 // nonce or transaction id. RandomFailureSentence() is what the player reads.
 bool SystemRandom(void*, void* out, size_t n);

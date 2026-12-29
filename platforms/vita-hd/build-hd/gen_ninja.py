@@ -11,6 +11,8 @@ GCC, GXX, AR = str(sdkb / "arm-vita-eabi-gcc"), str(sdkb / "arm-vita-eabi-g++"),
 extra_cfg = os.environ.get("HD_EXTRA", "")
 # ---- toolchain knobs (hd/toolchain). Defaults = the shipped flags; the recommended set is in toolchain.patch / p1-toolchain.md ----
 TC = lambda k, d="": os.environ.get(k, d)
+HD_BACKEND = TC("HD_BACKEND", "gxm")
+assert HD_BACKEND in ("gxm", "gl"), f"invalid HD_BACKEND={HD_BACKEND!r} (expected 'gxm' or 'gl')"
 TC_RELEASE = TC("TC_RELEASE", "1") == "1"         # -DNDEBUG on the GCC groups
 TC_PLAYER = TC("TC_PLAYER") == "1"           # + -DMELEE_VITA_RELEASE=1 (platform: logging compiled out) and, in vgx, PORT_RUNTIME_DIAGNOSTICS=0 PORT_LOGGING=0
 TC_NOTRAP = TC("TC_NOTRAP", "1") == "1"           # -fno-trapping-math on the GCC groups
@@ -18,7 +20,8 @@ TC_NOTS = TC("TC_NOTS", "1") in ("1", "all")      # -fno-threadsafe-statics on t
 TC_NOTS_ALL = TC("TC_NOTS", "1") == "all"
 # Only the back end / front end hot paths whose function-local statics are env-switch caches (idempotent init, audited in p1-toolchain.md); the TUs that start
 # threads or hold std::string / registration statics (vgx_fesplit, vgx_texcomp, vgx_autoq, gx_glue, version.cpp) keep the guards.
-NOTS_TUS = {"vgx_backend_gl.cpp", "vgx_draw.cpp", "vgx_shadergen.cpp", "vgx_texcache.cpp", "vgx_dlcache.cpp", "vgx_state.cpp",
+NOTS_TUS = {"vgx_backend_gl.cpp", "vgx_backend_gxm.cpp", "gxm_draw.cpp", "gxm_efb.cpp", "gxm_tex.cpp",
+            "vgx_draw.cpp", "vgx_shadergen.cpp", "vgx_texcache.cpp", "vgx_dlcache.cpp", "vgx_state.cpp",
             "vgx_hsdnative.cpp",
             "vgx_twocore_b_draw.cpp", "vgx_twocore_b_shadergen.cpp", "vgx_twocore_b_state.cpp", "vgx_twocore_b_dlcache.cpp"}
 TC_LTO = TC("TC_LTO") == "1"                 # GCC -flto=auto on the GCC groups (link flag is added by hd-link_tc.sh)
@@ -59,7 +62,7 @@ NOUNW = "-fno-unwind-tables -fno-asynchronous-unwind-tables"
 # (GXInitTlutObj never writes loadTlut0 bits 21-23); hd/cpufast zero-initialises that one declaration. With it, building these 13 TUs on the host with
 # -ftrivial-auto-var-init=pattern (0xFE fill) gives pictures AND gameplay state hashes identical to the zero-init build on stages 2/3/31/32, menu and css.
 # MELEE_NOINIT_OFF=1 in the environment turns it off again (A/B on the console).
-NOINIT_TUS = [] if os.environ.get("MELEE_NOINIT_OFF") == "1" else ["sysdolphin/baselib/" + n + ".c" for n in "tobj pobj psdisp displayfunc cobj texp skin_worker tev mobj dobj lobj state fog".split()]
+NOINIT_TUS = [] if os.environ.get("MELEE_NOINIT_OFF") == "1" else ["sysdolphin/baselib/" + n + ".c" for n in "tobj pobj psdisp displayfunc cobj texp skin_worker tev mobj dobj lobj state fog draw_prep".split()]
 # -O3 -fno-trapping-math for chosen game TUs (comma list of path suffixes, e.g. sysdolphin/baselib/fobj.c). Host proof: the 18 baselib render/math TUs
 # fobj spline mtx jobj pobj tobj displayfunc dobj mobj cobj lobj psdisp tev state fog texp aobj robj give identical pictures and state hashes, but +8% text
 # is the flags report's number for -O3 everywhere, so it is off by default (toolchain agent decides after a Vita A/B).
@@ -68,7 +71,7 @@ _DEFAULT_O3_TUS = (
     "sysdolphin/baselib/pobj.c,sysdolphin/baselib/tobj.c,sysdolphin/baselib/displayfunc.c,sysdolphin/baselib/dobj.c,"
     "sysdolphin/baselib/mobj.c,sysdolphin/baselib/cobj.c,sysdolphin/baselib/lobj.c,sysdolphin/baselib/psdisp.c,"
     "sysdolphin/baselib/tev.c,sysdolphin/baselib/state.c,sysdolphin/baselib/fog.c,sysdolphin/baselib/texp.c,"
-    "sysdolphin/baselib/aobj.c,sysdolphin/baselib/robj.c,"
+    "sysdolphin/baselib/aobj.c,sysdolphin/baselib/robj.c,sysdolphin/baselib/draw_prep.c,"
     "src/melee/ft/ftcoll.c,src/melee/mp/mpcoll.c,src/melee/lb/lbcollision.c,src/melee/lb/lb_00F9.c,"
     "src/melee/ft/ftparts.c,src/melee/ft/fighter.c,src/melee/gr/grstaticbake.c,"
     "src/melee/ft/ftmaterial.c,src/melee/ft/ftdrawcommon.c,src/melee/ft/ftanim.c,src/melee/ft/ftdynamics.c,"
@@ -96,11 +99,14 @@ game_c = (f"{GCC} -std=gnu11 {TC_OPT} {NOUNW} {ARCH} -ffunction-sections -fdata-
           f"-DTARGET_PC=1 -DTARGET_VITA=1 -DMELEE_PC=1 -DMELEE_PAD_STACK_NOP=1 -DPORT_GX=1 -D__assert=hd_game_assert {extra_cfg} {inc(GAME_INC)} -idirafter {INC_AFTER[0]} "
           f"-include {src}/platforms/vita-hd/game_compat/vita_compat.h -include {src}/src/pc/libm/pc_trig.h")
 
+backend_def = "-DMELEE_HD_BACKEND_GXM=1" if HD_BACKEND == "gxm" else ""
 plat_inc = [src / "platforms/vita-hd/src", src / "sdk-gx/include", src / "vgx/include", src / "extern/aurora/include", src / "src", src / "src/sdk_include", src / "src/sysdolphin/baselib"]  # last: skin_worker_ops.h, as in platforms/vita-hd/CMakeLists.txt
-plat_c = (f"{GCC} -DMELEE_HD_SDK_GX=1 -DPORT_RUNTIME_DIAGNOSTICS=0 -std=gnu11 -O2 {NOUNW} {ARCH} -ffunction-sections -fdata-sections -fsigned-char -fno-short-enums -fwrapv -fno-strict-aliasing {FP} "
+if HD_BACKEND == "gxm":
+    plat_inc.insert(1, src / "platforms/vita-hd/gxm")
+plat_c = (f"{GCC} -DMELEE_HD_SDK_GX=1 -DPORT_RUNTIME_DIAGNOSTICS=0 {backend_def} -std=gnu11 -O2 {NOUNW} {ARCH} -ffunction-sections -fdata-sections -fsigned-char -fno-short-enums -fwrapv -fno-strict-aliasing {FP} "
           f"-fexec-charset=CP932 -w -D_GNU_SOURCE -DTARGET_PC=1 -DTARGET_VITA=1 -DMELEE_PC=1 {extra_cfg} {inc(plat_inc)} "
           f"-include {src}/platforms/vita-hd/game_compat/vita_compat.h")
-plat_cxx = (f"{GXX} -std=gnu++17 -DPORT_RUNTIME_DIAGNOSTICS=0 -O2 {NOUNW} {ARCH} -ffunction-sections -fdata-sections -fsigned-char -fno-short-enums -fwrapv -fno-strict-aliasing {FP} "
+plat_cxx = (f"{GXX} -std=gnu++17 -DPORT_RUNTIME_DIAGNOSTICS=0 {backend_def} -O2 {NOUNW} {ARCH} -ffunction-sections -fdata-sections -fsigned-char -fno-short-enums -fwrapv -fno-strict-aliasing {FP} "
             f"-fno-exceptions -fno-rtti -w -D_GNU_SOURCE -DTARGET_PC=1 -DTARGET_VITA=1 -DMELEE_PC=1 {extra_cfg} {inc(plat_inc)}")
 
 sdk_inc = [src / "sdk-gx/include", src / "sdk/dolphin/include", src / "sdk/dolphin/src/dolphin/gx", src / "sdk/dolphin/src"]
@@ -124,14 +130,19 @@ cxx_sys = (f"-nostdinc++ -isystem {vsys}/include/c++/{GXXV} -isystem {vsys}/incl
 clang_common = ("-O3 -fomit-frame-pointer -fsigned-char -fno-strict-aliasing -fwrapv -ffp-contract=on -ffunction-sections -fdata-sections "
                 "-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-fast-math -fno-math-errno -fno-trapping-math -fms-extensions -ferror-limit=0 "
                 "-Xclang -no-enable-noundef-analysis -w")
-# HD_VGL_LIB (hd-link.sh: link another libvitaGL.a, e.g. /vdeps-L/lib/libvitaGL.a): its own include/ (vitaGL.h, vgl_build_id.h) comes first.
-_vgl_lib = TC("HD_VGL_LIB")
+# HD_VGL_LIB (HD_BACKEND=gl only: link another libvitaGL.a, e.g. /vdeps-L/lib/libvitaGL.a): its own include/ comes first.
+_vgl_lib = TC("HD_VGL_LIB") if HD_BACKEND == "gl" else ""
 _vgl_inc = [Path(_vgl_lib).parent.parent / "include"] if _vgl_lib and (Path(_vgl_lib).parent.parent / "include").is_dir() else []
-vgx_inc = [src / "vgx/vgx/vita/include"] + _vgl_inc + [vdeps / "include", src / "vgx/vgx/src", src / "vgx/vgx/third_party", src / "vgx/vgx/vita", src / "vgx/include"]
-vgx_cxx = (f"clang++ {vita_flags} {cxx_sys} -std=gnu++20 {clang_common} -fno-exceptions -fno-rtti -DNOMINMAX -D__VGX_VITA__ -DVGX_VITA_NO_GL_ROUTING "
+_gxm_inc = [src / "platforms/vita-hd/gxm", src / "platforms/vita-hd/gxm/shaderc", src / "platforms/vita-hd/gxm_extras"] if HD_BACKEND == "gxm" else []
+vgx_inc = _gxm_inc + [src / "vgx/vgx/vita/include"] + _vgl_inc + [vdeps / "include", src / "vgx/vgx/src", src / "vgx/vgx/third_party", src / "vgx/vgx/vita", src / "vgx/include"]
+vgx_cxx = (f"clang++ {vita_flags} {cxx_sys} -std=gnu++20 {clang_common} -fno-exceptions -fno-rtti -DNOMINMAX -D__VGX_VITA__ -DVGX_VITA_NO_GL_ROUTING {backend_def} "
            f"-DGXV_ABSIDX_DEFAULT=0 -DGXV_STRICT_DRAW_PROFILE=1 -DPORT_RUNTIME_DIAGNOSTICS=0 {'-DVGX_SLIM_MELEE=1 ' if VGX_SLIM_MELEE else ''}{extra_cfg} {inc(vgx_inc)}")
 glue_inc = vgx_inc + [src / "sdk-gx/include", src / "platforms/vita-hd/src"]
 glue_cxx = vgx_cxx + " " + inc([src / "sdk-gx/include", src / "platforms/vita-hd/src"])
+shaderc_inc = [src / "platforms/vita-hd/gxm/shaderc", src / "platforms/vita-hd/gxm/shaderc/preprocessor"]
+shaderc_c = (f"{GCC} -std=gnu11 -O3 {NOUNW} {ARCH} -ffunction-sections -fdata-sections -fsigned-char -fno-short-enums -fno-strict-aliasing {FP} -w {inc(shaderc_inc)}")
+# preprocessor.cpp / expression.cpp throw std::string on malformed GLSL directives: keep C++ exceptions & unwind tables enabled.
+shaderc_cxx = (f"{GXX} -std=gnu++17 -O3 {ARCH} -ffunction-sections -fdata-sections -fsigned-char -fno-short-enums -fno-strict-aliasing {FP} -fexceptions -w {inc(shaderc_inc)}")
 # GXV_FE_TWOCORE (vgx's second front-end instance, vgx_twocore_b*.cpp, each file #defines VGX_CLONE_B and compiles the front end again into namespace vgxb):
 # they are globbed into libvgx.a below like Galaxy's, but the player's side only references them weakly, so nothing pulled them out of the archive and the
 # console logged "fetwo: this build has no second instance". gx_glue.cpp (always linked) holds strong references when MELEE_FETWO is defined.
@@ -226,20 +237,37 @@ for g in sorted(glob.glob(str(pdir / "*.cpp"))):
     name = Path(g).name
     if name in skip or name.startswith("vgx_"): continue
     if name == "vgl_alloc_wrap.cpp":
+        if HD_BACKEND == "gxm": continue
         add("platform", g, plat_cxx + f" -I{src}/vgx/vgx/src")
     else:
         add("platform", g, plat_cxx)
-# vgx core (clang) + glue + host
+# vgx core (clang) + direct-GXM engine (when HD_BACKEND=gxm) + glue + host
 vs = sorted(glob.glob(str(src / "vgx/vgx/src/*.cpp")))
 for g in vs:
     if g.endswith("vgx_backend_null.cpp"): continue
+    if HD_BACKEND == "gxm" and g.endswith("vgx_backend_gl.cpp"): continue
     if not FETWO and Path(g).name.startswith("vgx_twocore_b"): continue
     add("vgx", g, vgx_cxx)
+if HD_BACKEND == "gxm":
+    gxmdir = src / "platforms/vita-hd/gxm"
+    for g in sorted(glob.glob(str(gxmdir / "*.cpp"))):
+        add("vgx", g, vgx_cxx)
+    add("vgx", str(src / "platforms/vita-hd/gxm_extras/ml_gxm_postfx.cpp"), vgx_cxx)
+    add("shaderc", str(gxmdir / "shaderc/glsl_utils.c"), shaderc_c)
+    for g in sorted(glob.glob(str(gxmdir / "shaderc/preprocessor/*.cpp"))):
+        add("shaderc", g, shaderc_cxx)
+else:
+    (out / "libshaderc.a").unlink(missing_ok=True)
 if FETWO:
     _b = sorted(Path(g).name for g in vs if Path(g).name.startswith("vgx_twocore_b"))
     assert len(_b) >= 8 and "vgx_twocore_b.cpp" in _b, f"GXV_FE_TWOCORE: the second instance's files are missing: {_b}"
 add("glue", str(src / "sdk-gx/port/gx_glue.cpp"), glue_cxx)
+_gl_only_hosts = {"vgx_host_vita_hd.cpp", "vgx_shaderpack_hd.cpp", "vgx_be_prep_host.cpp"}
+_gxm_only_hosts = {"vgx_host_gxm_hd.cpp"}
 for g in sorted(glob.glob(str(pdir / "vgx_*.cpp"))):
+    name = Path(g).name
+    if HD_BACKEND == "gxm" and name in _gl_only_hosts: continue
+    if HD_BACKEND == "gl" and name in _gxm_only_hosts: continue
     add("glue", g, glue_cxx)
 # On-Vita PGO runtime (ONLY compiled when TC_PGO=gen and/or TC_VGX_PGO=gen; never instrumented itself)
 pgo_dir = pdir / "pgo"
@@ -271,4 +299,4 @@ else:
         lines.append(f"build {out}/lib{g}.a: ar " + " ".join(map(str, objs)))
 lines.append("default " + " ".join(f"{out}/lib{g}.a" for g in groups))
 (out / "build.ninja").write_text("\n".join(lines) + "\n")
-print({g: len(o) for g, o in groups.items()}, "version", MELEE_VERSION, "TC_WARN", TC_WARN, "TC_NEON_MEMOPS", int(TC_NEON_MEMOPS))
+print({g: len(o) for g, o in groups.items()}, "backend", HD_BACKEND, "version", MELEE_VERSION, "TC_WARN", TC_WARN, "TC_NEON_MEMOPS", int(TC_NEON_MEMOPS))

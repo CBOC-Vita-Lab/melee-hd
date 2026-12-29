@@ -44,6 +44,7 @@
 #include <sysdolphin/baselib/sislib_font.h>
 #ifdef TARGET_PC
 #include "pc/net.h"
+extern int hdnet_game_slot_present(int slot) __attribute__((weak));
 #endif
 
 static u8 mnCharSel_804D50C8[4] = { 1, 2, 4, 8 };
@@ -2516,6 +2517,79 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
             buttons = HSD_PadCopyStatus[port].button;
             getStickDelta(port, &dx, &dy);
 
+#ifdef TARGET_PC
+            {
+                const int net_absent =
+                    pc_net_active() && hdnet_game_slot_present != NULL &&
+                    !hdnet_game_slot_present(cursor->x4);
+                if (HSD_PadCopyStatus[cursor->x4].err != 0 || net_absent) {
+                    if (cursor->x5 != 3 ||
+                        (pc_net_active() &&
+                         mnCharSel_803F0DFC.doors[cursor->x4].p_kind == 0))
+                    {
+                        const int closing_own_net_seat =
+                            pc_net_active() &&
+                            mnCharSel_803F0DFC.doors[cursor->x4].p_kind == 0;
+                        cursor->xC = (f32) ((15.0f * cursor->x4) - 31.0f);
+                        cursor->x10 = -21.5f;
+                        cursor->xA = 0;
+                        if (cursor->x5 == 1) {
+                            door = cursor->x6;
+                            if (door <= 3U) {
+                                cursor->x5 = 2;
+                                if (closing_own_net_seat &&
+                                    door == (int) cursor->x4)
+                                {
+                                    mnCharSel_804A0BD0[door]->x5 = 0;
+                                } else if (mnCharSel_8025FDEC(door & 0xFF) !=
+                                           0)
+                                {
+                                    mnCharSel_8025FB50(door & 0xFF, 1);
+                                }
+                            } else if (door <= 7U) {
+                                cpu_door = door - 4;
+                                mnCharSel_803F0DFC.doors[cpu_door]
+                                    .is_hold_cpu_slider = 0;
+                            }
+                        } else if (!closing_own_net_seat) {
+                            if (mnCharSel_803F0DFC.doors[cursor->x4]
+                                        .sel_icon >= 0x19U &&
+                                mnCharSel_803F0DFC.doors[cursor->x4].p_kind !=
+                                    3 &&
+                                mnCharSel_8025FDEC(cursor->x4) != 0)
+                            {
+                                mnCharSel_8025FB50(cursor->x4, 1);
+                            }
+                        }
+                        if (mnCharSel_803F0DFC.doors[cursor->x4].p_kind == 0) {
+                            /* a player who left a networked room: the seat closes (a pulled out controller leaves a computer player) */
+                            const u8 empty_kind = pc_net_active() ? 3 : 1;
+                            mnCharSel_803F0DFC.doors[cursor->x4].p_kind =
+                                empty_kind;
+                            mnCharSel_804D6CB0->vs.start.players[cursor->x4]
+                                .slot_type = empty_kind;
+                            mnCharSel_804D6CB0->vs.start.players[cursor->x4]
+                                .nametag = 0x78;
+                            mnCharSel_803F0E8C[cursor->x4].data->use_tag = 0;
+                            if (empty_kind == 3) {
+                                mnCharSel_804A0BD0[cursor->x4]->x5 = 0;
+                                mnCharSel_803F0DFC.doors[cursor->x4]
+                                    .selected_since_load = 0;
+                            }
+                        }
+                        mnCharSel_8025DB34(cursor->x4);
+                        if (mnCharSel_803F0E8C[cursor->x4].data->state != 0) {
+                            mnCharSel_803F0E8C[cursor->x4].data->state = 4;
+                        }
+                        mnCharSel_803F0DFC.doors[cursor->x4]
+                            .is_hold_handicap_slider = 0;
+                    }
+                    cursor->x5 = 3;
+                    HSD_JObjSetFlagsAll(jobj, JOBJ_HIDDEN);
+                    return;
+                }
+            }
+#else
             if (HSD_PadCopyStatus[cursor->x4].err != 0) {
                 if (cursor->x5 != 3) {
                     cursor->xC = (f32) ((15.0f * cursor->x4) - 31.0f);
@@ -2543,12 +2617,7 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
                         }
                     }
                     if (mnCharSel_803F0DFC.doors[cursor->x4].p_kind == 0) {
-#ifdef TARGET_PC
-                        /* a player who left a networked room: the seat closes (a pulled out controller leaves a computer player) */
-                        const u8 empty_kind = pc_net_active() ? 3 : 1;
-#else
                         const u8 empty_kind = 1;
-#endif
                         mnCharSel_803F0DFC.doors[cursor->x4].p_kind = empty_kind;
                         mnCharSel_804D6CB0->vs.start.players[cursor->x4]
                             .slot_type = empty_kind;
@@ -2567,6 +2636,7 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
                 HSD_JObjSetFlagsAll(jobj, JOBJ_HIDDEN);
                 return;
             }
+#endif
 
             if (cursor->x5 == 3) {
                 cursor->x5 = 2;
@@ -3087,9 +3157,17 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
                                                             break;
                                                         case 4:
                                                             if (HSD_PadCopyStatus
-                                                                    [(u8) door]
-                                                                        .err !=
-                                                                0)
+                                                                        [(u8) door]
+                                                                            .err !=
+                                                                    0
+#ifdef TARGET_PC
+                                                                || (pc_net_active() &&
+                                                                    hdnet_game_slot_present !=
+                                                                        NULL &&
+                                                                    !hdnet_game_slot_present(
+                                                                        door))
+#endif
+                                                            )
                                                             {
                                                                 mnCharSel_803F0DFC
                                                                     .doors
@@ -3124,11 +3202,19 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
                                                             [door]
                                                                 .data
                                                                 ->use_tag = 0;
-                                                        if (mnCharSel_803F0DFC
-                                                                    .doors
-                                                                        [door]
-                                                                    .selected_since_load ==
-                                                                0 &&
+                                                        if ((mnCharSel_803F0DFC
+                                                                     .doors
+                                                                         [door]
+                                                                     .selected_since_load ==
+                                                                 0
+#ifdef TARGET_PC
+                                                             || mnCharSel_803F0DFC
+                                                                        .doors
+                                                                            [door]
+                                                                        .sel_icon >=
+                                                                    0x19U
+#endif
+                                                             ) &&
                                                             (s32) cursor->x4 !=
                                                                 door)
                                                         {

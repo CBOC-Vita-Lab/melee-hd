@@ -26,7 +26,8 @@ void MakeNonce(uint8_t nonce[24], int slot, uint32_t seq) {
 
 Peer::Peer()
     : env_(0), state_(IDLE), peerHelloKnown_(false), myConfirmed_(false), peerConfirmed_(false), keysReady_(false), sendSeq_(0), rxAny_(false),
-      rxTop_(0), rxBits_(0), startedAt_(0), nextProbe_(0), connectedAt_(0), lastRx_(0), lastTx_(0), confirmedAt_(0), localDeadline_(0), rxSinceCredit_(false),
+      rxTop_(0), rxBits_(0), startedAt_(0), nextProbe_(0), connectedAt_(0), lastRx_(0), lastTx_(0), confirmedAt_(0), localDeadline_(0),
+      upgradeUntil_(0), nextUpgradeProbe_(0), nextDirectKa_(0), directProbeTagUs_(0), directProbeSentMs_(0), rxSinceCredit_(false),
       pathChosen_(false), stale_(false), closeSent_(false), rttValid_(false), srttUs_(0), rttVarUs_(0), minRttUs_(0), nextPing_(0), rxCount_(0), rxFirstSeq_(0), nRetired_(0), retiredNext_(0) {
     memset(retired_, 0, sizeof retired_);
     memset(hello_, 0, sizeof hello_);
@@ -93,6 +94,12 @@ void Peer::EnterPunching() {
     stale_ = false;
     confirmed_.clear();
     localDeadline_ = 0;
+    upgradeUntil_ = 0;
+    nextUpgradeProbe_ = 0;
+    nextDirectKa_ = 0;
+    directProbeAddr_ = Addr();
+    directProbeTagUs_ = 0;
+    directProbeSentMs_ = 0;
     closeSent_ = false;
 }
 
@@ -170,6 +177,13 @@ void Peer::AddCandidate(const Candidate& c) {
     for (size_t i = 0; i < dynCands_.size(); ++i)
         if (dynCands_[i].addr == c.addr && dynCands_[i].kind == c.kind && dynCands_[i].channel == c.channel) return;
     dynCands_.push_back(c);
+    // If a direct/UPnP-mapped candidate arrives while we are connected over TURN, immediately race direct punching to upgrade off the relay.
+    if (state_ == CONNECTED && path_.kind == CAND_RELAY && c.kind != CAND_RELAY && env_ && PunchPossible(p_.myNat, p_.peerNat)) {
+        const uint64_t now = env_->Now();
+        upgradeUntil_ = now + p_.cfg.timeoutMs;
+        nextUpgradeProbe_ = now;
+        nextDirectKa_ = now + 500;
+    }
 }
 
 void Peer::SendRaw(const Candidate& to, const uint8_t* pkt, size_t len) {
@@ -219,6 +233,53 @@ void Peer::ProbeRound() {
     for (size_t i = 0; i < learned_.size(); ++i) {
         const Learned& l = learned_[i];
         SendPunch(l.relay ? Candidate(l.addr, CAND_RELAY, l.channel) : Candidate(l.addr, IsPrivateIp(l.addr.ip) ? CAND_LOCAL : CAND_PUBLIC), false);
+    }
+}
+
+bool Peer::HasDirectCandidate() const {
+    const int total = p_.nCands + int(dynCands_.size());
+    for (int i = 0; i < total; ++i) {
+        const Candidate& c = i < p_.nCands ? p_.cands[i] : dynCands_[size_t(i - p_.nCands)];
+        if (c.kind == CAND_RELAY) continue;
+        if (c.kind == CAND_LOCAL && !p_.tryLocal) continue;
+        if (c.addr == p_.myLocal) continue;
+        return true;
+    }
+    for (size_t i = 0; i < learned_.size(); ++i)
+        if (!learned_[i].relay) return true;
+    return false;
+}
+
+void Peer::SendDirectPing(const Candidate& to, uint64_t now) {
+    if (!keysReady_ || state_ != CONNECTED || to.kind == CAND_RELAY) return;
+    uint64_t tagUs = env_->NowUs();
+    if (tagUs == 0 || tagUs == directProbeTagUs_) tagUs = directProbeTagUs_ + 1;
+    directProbeAddr_ = to.addr;
+    directProbeTagUs_ = tagUs;
+    directProbeSentMs_ = now;
+    uint8_t ping[9];
+    ping[0] = kCtrlPing;
+    for (int i = 0; i < 8; ++i) ping[1 + i] = uint8_t(tagUs >> (56 - 8 * i));
+    if (SendSecureTo(to, kTypeCtrl, ping, sizeof ping)) ++stats_.pingsSent;
+}
+
+void Peer::ProbeDirect(bool sendDirectPing) {
+    const uint64_t now = env_->Now();
+    const int total = p_.nCands + int(dynCands_.size());
+    for (int i = 0; i < total; ++i) {
+        const Candidate& c = i < p_.nCands ? p_.cands[i] : dynCands_[size_t(i - p_.nCands)];
+        if (c.kind == CAND_RELAY) continue;
+        if (c.kind == CAND_LOCAL && !p_.tryLocal) continue;
+        if (c.addr == p_.myLocal) continue;
+        SendPunch(c, false);
+        if (sendDirectPing) SendDirectPing(c, now);
+    }
+    for (size_t i = 0; i < learned_.size(); ++i) {
+        const Learned& l = learned_[i];
+        if (l.relay) continue;
+        const Candidate c(l.addr, IsPrivateIp(l.addr.ip) ? CAND_LOCAL : CAND_PUBLIC);
+        SendPunch(c, false);
+        if (sendDirectPing) SendDirectPing(c, now);
     }
 }
 
@@ -302,13 +363,13 @@ void Peer::Enqueue(const uint8_t* data, size_t len) {
     rx_.push_back(std::vector<uint8_t>(data, data + len));
 }
 
-bool Peer::OnPacket(const Addr& from, const uint8_t* d, size_t n, bool viaRelay) {
+bool Peer::OnPacket(const Addr& from, const uint8_t* d, size_t n, bool viaRelay, uint64_t arrivalUs) {
     if (!env_ || state_ == IDLE || n < 2) return false;
     if (viaRelay) stats_.relayRx += n + 4;
     switch (d[0]) {
     case kTypePunch: return OnPunch(from, d, n, viaRelay);
     case kTypeData:
-    case kTypeCtrl: return OnSecure(from, d, n, viaRelay);
+    case kTypeCtrl: return OnSecure(from, d, n, viaRelay, arrivalUs);
     default: return false;
     }
 }
@@ -321,15 +382,32 @@ bool Peer::OnPunch(const Addr& from, const uint8_t* d, size_t n, bool viaRelay) 
     if (!MacEqual(mac, d + 24)) { ++stats_.dropAuth; return false; }
     ++stats_.punchRecv;
     const uint64_t now = env_->Now();
+    const uint8_t flags = d[3];
+    const uint8_t* hello = d + 4;
+    const uint8_t* echo = d + 12;
+    const Candidate via = CandidateFor(from, viaRelay);
+    // Direct P2P upgrade discovery while connected via TURN relay:
+    // NEVER mutate path_ inside OnPunch (PUNCH is not AEAD-encrypted and cannot prevent source-IP spoofing
+    // or prove bidirectional symmetric+cone reachability). Only learn the source, answer probes, and fire a
+    // rate-limited AEAD kCtrlPing to `via`; path_ migrates ONLY in OnSecure() on a matching direct AEAD kCtrlPong.
+    if (state_ == CONNECTED && path_.kind == CAND_RELAY && !viaRelay && peerHelloKnown_ &&
+        upgradeUntil_ && now < upgradeUntil_ && PunchPossible(p_.myNat, p_.peerNat)) {
+        if (memcmp(hello, peerHello_, 8) != 0) {
+            ++stats_.punchStale;
+            return false;
+        }
+        LearnSource(from, false, 0, now);
+        if (!(flags & kFlagAck)) SendPunch(via, true);
+        if (memcmp(echo, hello_, 8) == 0 && (SinceMs(now, directProbeSentMs_) >= 100 || directProbeAddr_ != via.addr)) {
+            SendDirectPing(via, now);
+        }
+        return true;
+    }
     if (state_ == CONNECTED && SinceMs(now, lastRx_) < p_.cfg.lostMs &&
         (from != path_.addr || viaRelay != (path_.kind == CAND_RELAY))) {
         ++stats_.punchStale;
         return false;
     }
-    const uint8_t flags = d[3];
-    const uint8_t* hello = d + 4;
-    const uint8_t* echo = d + 12;
-    const Candidate via = CandidateFor(from, viaRelay);
 
     if (!peerHelloKnown_ || memcmp(peerHello_, hello, 8) != 0) {
         // The other side's hello changed (or is new to us). A punch carries a valid MAC, but the MAC alone proves nothing about freshness: an old
@@ -435,6 +513,18 @@ void Peer::Connect() {
     lastRx_ = connectedAt_;
     rxSinceCredit_ = true;
     nextProbe_ = connectedAt_;
+    directProbeAddr_ = Addr();
+    directProbeTagUs_ = 0;
+    directProbeSentMs_ = 0;
+    if (path_.kind == CAND_RELAY && PunchPossible(p_.myNat, p_.peerNat) && HasDirectCandidate()) {
+        upgradeUntil_ = connectedAt_ + p_.cfg.timeoutMs;
+        nextUpgradeProbe_ = connectedAt_ + (p_.cfg.fastIntervalMs > 0 ? p_.cfg.fastIntervalMs : p_.cfg.intervalMs);
+        nextDirectKa_ = connectedAt_ + 500;
+    } else {
+        upgradeUntil_ = 0;
+        nextUpgradeProbe_ = 0;
+        nextDirectKa_ = 0;
+    }
     NPN_LOG("peer %d: connected via %s %s after %u ms\n", p_.peerSlot, path_.kind == CAND_LOCAL ? "local" : (path_.kind == CAND_RELAY ? "relay" : "public"),
             AddrLog(path_.addr), unsigned(connectedAt_ - startedAt_));
 }
@@ -456,7 +546,9 @@ void Peer::Tick() {
         if (state_ != PUNCHING) return;
         if (now >= nextProbe_) {
             ProbeRound();
-            nextProbe_ = now + p_.cfg.intervalMs;
+            const bool fast = p_.cfg.fastIntervalMs > 0 && p_.cfg.fastIntervalMs < p_.cfg.intervalMs &&
+                              SinceMs(now, startedAt_) < p_.cfg.fastDurationMs;
+            nextProbe_ = now + (fast ? p_.cfg.fastIntervalMs : p_.cfg.intervalMs);
         }
         const bool symmetric = p_.myNat == NAT_SYMMETRIC || p_.peerNat == NAT_SYMMETRIC;
         const bool hopeless = !PunchPossible(p_.myNat, p_.peerNat) || (p_.cfg.symmetricRelay && symmetric);
@@ -474,6 +566,15 @@ void Peer::Tick() {
     if (!peerConfirmed_ && SinceMs(now, connectedAt_) < p_.cfg.lingerMs && now >= nextProbe_) {
         SendPunch(path_, false);
         nextProbe_ = now + kLingerProbeMs;
+    }
+    // While connected over TURN relay with a punchable NAT pair, keep racing direct probes in parallel to upgrade off TURN.
+    if (path_.kind == CAND_RELAY && upgradeUntil_ && now < upgradeUntil_ && now >= nextUpgradeProbe_ && HasDirectCandidate()) {
+        const bool sendKa = (now >= nextDirectKa_);
+        if (sendKa) nextDirectKa_ = now + 500;
+        ProbeDirect(sendKa);
+        const bool fast = p_.cfg.fastIntervalMs > 0 && p_.cfg.fastIntervalMs < p_.cfg.intervalMs &&
+                          SinceMs(now, connectedAt_) < p_.cfg.fastDurationMs;
+        nextUpgradeProbe_ = now + (fast ? p_.cfg.fastIntervalMs : p_.cfg.intervalMs);
     }
     const uint64_t silent = SinceMs(now, lastRx_);
     if (silent >= p_.cfg.lostMs) {
@@ -494,16 +595,20 @@ void Peer::Tick() {
         nextPing_ = now + kPingIntervalMs;
         uint8_t ping[9];
         ping[0] = kCtrlPing;
-        const uint64_t us = now * 1000u;
+        const uint64_t us = env_->NowUs();
         for (int i = 0; i < 8; ++i) ping[1 + i] = uint8_t(us >> (56 - 8 * i));
         if (SendSecure(kTypeCtrl, ping, sizeof ping)) ++stats_.pingsSent;
-    } else if (SinceMs(now, lastTx_) >= p_.cfg.keepaliveMs) {
+    } else if (p_.cfg.keepaliveMs > 0 && SinceMs(now, lastTx_) >= p_.cfg.keepaliveMs) {
         const uint8_t op = kCtrlKeepAlive;
         SendSecure(kTypeCtrl, &op, 1);
     }
 }
 
 bool Peer::SendSecure(uint8_t type, const uint8_t* plain, size_t len) {
+    return SendSecureTo(path_, type, plain, len);
+}
+
+bool Peer::SendSecureTo(const Candidate& to, uint8_t type, const uint8_t* plain, size_t len) {
     if (!keysReady_ || state_ != CONNECTED) return false;
     if (len > kMaxFrame) { ++stats_.dropTooBig; return false; }
     uint8_t pkt[kMaxDatagram];
@@ -514,7 +619,7 @@ bool Peer::SendSecure(uint8_t type, const uint8_t* plain, size_t len) {
     uint8_t nonce[24];
     MakeNonce(nonce, p_.mySlot, seq);
     AeadSeal(pkt + kDataHeader, pkt + kDataHeader + len, dataKey_, nonce, pkt, kDataHeader, plain, len);
-    SendRaw(path_, pkt, kDataOverhead + len);
+    SendRaw(to, pkt, kDataOverhead + len);
     if (type == kTypeData) ++stats_.dataSent;
     return true;
 }
@@ -531,7 +636,7 @@ void Peer::SendClose() {
     for (int i = 0; i < 2; ++i) SendSecure(kTypeCtrl, &op, 1);   // twice: best effort over UDP
 }
 
-bool Peer::OnSecure(const Addr& from, const uint8_t* d, size_t n, bool viaRelay) {
+bool Peer::OnSecure(const Addr& from, const uint8_t* d, size_t n, bool viaRelay, uint64_t arrivalUs) {
     if (n < kDataOverhead) { ++stats_.dropShort; return false; }
     // `plain` below holds one datagram: a longer packet (the receive buffer is bigger than a datagram only by the relay header) is refused before
     // anything is decrypted, whoever sent it. The wire never carries more than kMaxDatagram (SendSecure), so this costs nothing legitimate.
@@ -582,9 +687,10 @@ bool Peer::OnSecure(const Addr& from, const uint8_t* d, size_t n, bool viaRelay)
     rxSinceCredit_ = true;
     stale_ = false;
     if (state_ == CONNECTED) {
-        // the path follows authentic traffic only, and only the newest of it (an older packet of the window, delayed or re-sent from elsewhere,
-        // must not move it)
-        if (newest && !viaRelay && (path_.kind == CAND_RELAY || path_.addr != from)) {
+        // When already on a direct path, roam on the newest AEAD packet (NAT rebinding).
+        // When on CAND_RELAY, DO NOT migrate on arbitrary one-way direct packets — require a direct AEAD kCtrlPong
+        // matching our pending directProbeTagUs_ & directProbeAddr_ below (proves bidirectional authenticated direct reachability).
+        if (newest && !viaRelay && path_.kind != CAND_RELAY && path_.addr != from) {
             NPN_LOG("peer %d: path moved to %s\n", p_.peerSlot, AddrLog(from));
             path_ = via;
             ++stats_.roams;
@@ -603,11 +709,31 @@ bool Peer::OnSecure(const Addr& from, const uint8_t* d, size_t n, bool viaRelay)
             uint8_t pong[9];
             memcpy(pong, plain, 9);
             pong[0] = kCtrlPong;
-            SendSecure(kTypeCtrl, pong, sizeof pong);
+            if (!viaRelay && path_.kind == CAND_RELAY) {
+                // Reply directly to `via` so the sender's bidirectional direct probe can complete, and fire our own
+                // rate-limited direct AEAD kCtrlPing back so this side can verify bidirectional reachability too
+                // (even when the direct candidate arrived late via UPnP on only one peer).
+                SendSecureTo(via, kTypeCtrl, pong, sizeof pong);
+                if (PunchPossible(p_.myNat, p_.peerNat) &&
+                    (SinceMs(now, directProbeSentMs_) >= 100 || directProbeAddr_ != via.addr)) {
+                    SendDirectPing(via, now);
+                }
+            } else {
+                SendSecure(kTypeCtrl, pong, sizeof pong);
+            }
         } else if (len == 9 && plain[0] == kCtrlPong) {
             uint64_t us = 0;
             for (int i = 0; i < 8; ++i) us = (us << 8) | plain[1 + i];
-            const uint64_t nowUs = now * 1000u;
+            if (state_ == CONNECTED && path_.kind == CAND_RELAY && newest && !viaRelay &&
+                directProbeTagUs_ != 0 && us == directProbeTagUs_ && from == directProbeAddr_) {
+                NPN_LOG("peer %d: upgraded from relay to direct %s %s\n", p_.peerSlot,
+                        via.kind == CAND_LOCAL ? "local" : "public", AddrLog(via.addr));
+                path_ = via;
+                upgradeUntil_ = 0;
+                directProbeTagUs_ = 0;
+                ++stats_.roams;
+            }
+            const uint64_t nowUs = (arrivalUs && env_->nowUs) ? arrivalUs : env_->NowUs();
             if (nowUs >= us && nowUs - us < 60u * 1000000u) {
                 const uint32_t rtt = uint32_t(nowUs - us);
                 ++stats_.pongsRecv;

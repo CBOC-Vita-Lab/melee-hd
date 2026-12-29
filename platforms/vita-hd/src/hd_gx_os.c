@@ -66,6 +66,7 @@ static void hd_vlog(const char* format, va_list args)
     melee_vita_log_info("%s", line);
 }
 void port_log(const char* format, ...) { va_list a; va_start(a, format); hd_vlog(format, a); va_end(a); }
+#ifndef MELEE_HD_BACKEND_GXM
 int msc_vgl_printf(const char* format, ...)
 {
     /* vitaGL logs "Circular pool overrun on frame N (Total of ~K KB)" once per frame while the picture's slice of the circular pool is too small (the data then
@@ -78,6 +79,7 @@ int msc_vgl_printf(const char* format, ...)
     va_end(a);
     return 0;
 }
+#endif
 void pc_log_line(const char* format, ...) { va_list a; va_start(a, format); hd_vlog(format, a); va_end(a); }
 uint64_t pc_monotonic_ns(void) { return (uint64_t) sceKernelGetProcessTimeWide() * 1000u; }
 void melee_vita_prof_add(int zone, uint64_t microseconds) { (void) zone; (void) microseconds; }   /* melee-Vita's profiler zones: not carried over */

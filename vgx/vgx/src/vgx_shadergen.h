@@ -338,6 +338,7 @@ struct FsValueIn {
     bool texKnown[8] = {};     // false: 0..255 (an EFB copy, a replacement, a texture not decoded on this side)
     float rasLo[2][4] = {}, rasHi[2][4] = {}; // v_col0 / v_col1 components (r, g, b, a) per vertex: in this range
     bool rasZero[2][4] = {};   // the component is 0 at every vertex (so exactly 0.0 at every pixel)
+    bool rasOne[2][4] = {};    // the component is 1 at every vertex (the constant of a colour attribute the vertices do not have)
     int ref0 = 0, ref1 = 0;    // alpha-test references (BP 0xF3)
     int dstAlpha = 0;          // the destination-alpha constant (BP 0x42 low byte)
     uint8_t fogColor[3] = {};  // fog colour (BP 0xF2)

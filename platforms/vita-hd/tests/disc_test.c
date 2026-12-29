@@ -291,6 +291,329 @@ static void write_synth_iso(const char* path, const char* name1, uint32_t off1, 
     free(img);
 }
 
+static void write_bytes_file(const char* path, const uint8_t* data, size_t len)
+{
+    FILE* f = fopen(path, "wb");
+    if (f) {
+        if (len) fwrite(data, 1, len, f);
+        fclose(f);
+    }
+}
+
+/* Synthetic ISO with /audio/castle.hps and /audio/us/menu.hps for flat-audio auto-mapping tests. */
+static void write_audio_synth_iso(const char* path)
+{
+    const uint32_t total_size = 0x8000u;
+    uint8_t* img = calloc(1, total_size);
+    const uint32_t fst_off = 0x2000u;
+    /* FST entries:
+     *   0: root dir (end=6)
+     *   1: audio dir (parent=0, end=5)
+     *   2: castle.hps (off=0x4000, sz=128)
+     *   3: us dir (parent=1, end=5)
+     *   4: menu.hps (off=0x4800, sz=128)
+     *   5: PlFxNr.dat (off=0x5000, sz=256) */
+    const uint32_t entry_count = 6u;
+    const uint32_t str_base = entry_count * 12u;
+    const char* strs[5] = { "audio", "castle.hps", "us", "menu.hps", "PlFxNr.dat" };
+    uint32_t soffs[5];
+    uint32_t pos = 0;
+    uint32_t fst_sz;
+    FILE* f;
+    for (int i = 0; i < 5; ++i) {
+        soffs[i] = pos;
+        pos += (uint32_t) strlen(strs[i]) + 1u;
+    }
+    fst_sz = str_base + pos;
+    memcpy(img, "GALE01", 6);
+    put_be32(img + 0x1C, 0xC2339F3Du);
+    put_be32(img + 0x420, 0x1000u);
+    put_be32(img + 0x424, fst_off);
+    put_be32(img + 0x428, fst_sz);
+    put_be32(img + 0x42C, fst_sz);
+    /* 0: root */
+    put_be32(img + fst_off + 0, 0x01000000u);
+    put_be32(img + fst_off + 4, 0u);
+    put_be32(img + fst_off + 8, entry_count);
+    /* 1: audio dir */
+    put_be32(img + fst_off + 12, 0x01000000u | soffs[0]);
+    put_be32(img + fst_off + 16, 0u);
+    put_be32(img + fst_off + 20, 5u);
+    /* 2: castle.hps */
+    put_be32(img + fst_off + 24, soffs[1]);
+    put_be32(img + fst_off + 28, 0x4000u);
+    put_be32(img + fst_off + 32, 128u);
+    /* 3: us dir */
+    put_be32(img + fst_off + 36, 0x01000000u | soffs[2]);
+    put_be32(img + fst_off + 40, 1u);
+    put_be32(img + fst_off + 44, 5u);
+    /* 4: menu.hps */
+    put_be32(img + fst_off + 48, soffs[3]);
+    put_be32(img + fst_off + 52, 0x4800u);
+    put_be32(img + fst_off + 56, 128u);
+    /* 5: PlFxNr.dat */
+    put_be32(img + fst_off + 60, soffs[4]);
+    put_be32(img + fst_off + 64, 0x5000u);
+    put_be32(img + fst_off + 68, 256u);
+    for (int i = 0; i < 5; ++i) {
+        memcpy(img + fst_off + str_base + soffs[i], strs[i], strlen(strs[i]) + 1u);
+    }
+    memset(img + 0x4000u, 0x11, 128u);
+    memset(img + 0x4800u, 0x22, 128u);
+    memset(img + 0x5000u, 0x33, 256u);
+    f = fopen(path, "wb");
+    if (f) { fwrite(img, 1, total_size, f); fclose(f); }
+    free(img);
+}
+
+static void v12_mods_tests(const char* iso)
+{
+    char dir[] = "/tmp/melee-mods-XXXXXX";
+    char p[360];
+    if (!mkdtemp(dir)) { CHECK(0, "v12_mods mkdtemp"); return; }
+
+    /* 1. >20 simultaneous overlay files (LRU FD reuse, >16 works!) + file larger than ISO FST entry */
+    CHECK(melee_disc_mount(iso) == MELEE_DISC_ISO, "v12_mods: mount");
+    {
+        char mdir[320];
+        const MeleeDiscFile* orig0 = melee_disc_file_by_path("Pl00Nr.dat");
+        uint32_t big_sz = orig0 ? orig0->size + 8192u : 12288u;
+        uint8_t* big_data = malloc(big_sz);
+        uint8_t* read_buf = malloc(big_sz + 64u);
+        CHECK(orig0 != NULL && big_data != NULL && read_buf != NULL, "v12_mods: alloc");
+        snprintf(mdir, sizeof(mdir), "%s/many", dir);
+        mkdir(mdir, 0777);
+        for (uint32_t k = 0; k < big_sz; ++k) big_data[k] = (uint8_t) ((k * 37u + 13u) & 0xFFu);
+        snprintf(p, sizeof(p), "%s/Pl00Nr.dat", mdir);
+        write_bytes_file(p, big_data, big_sz);
+        for (int i = 1; i < 24; ++i) {
+            uint8_t payload[200];
+            for (size_t k = 0; k < sizeof(payload); ++k) payload[k] = (uint8_t) ((i * 17 + (int) k) & 0xFF);
+            snprintf(p, sizeof(p), "%s/Pl%02dNr.dat", mdir, i);
+            write_bytes_file(p, payload, sizeof(payload));
+        }
+        melee_disc_overlay_rescan(mdir);
+        CHECK(melee_disc_overlay_count() == 24u, "v12_mods: 24 simultaneous overlays listed (got %u)", melee_disc_overlay_count());
+        /* All 24 are fighter costume skins (Pl<XX>Nr.dat): must classify as VISUAL with gameplay hash 0. */
+        CHECK(melee_disc_mod_class() == MELEE_MOD_VISUAL, "v12_mods: 24 skins -> VISUAL (got %d)", melee_disc_mod_class());
+        CHECK(melee_disc_gameplay_mod_hash() == 0u, "v12_mods: skins-only gameplay hash == 0");
+
+        /* Cycle through all 24 overlays twice to stress 8-slot LRU FD cache eviction & reopen. */
+        for (int round = 0; round < 2; ++round) {
+            for (int i = 0; i < 24; ++i) {
+                char name[32];
+                uint32_t sz = 0;
+                int32_t idx;
+                snprintf(name, sizeof(name), "Pl%02dNr.dat", i);
+                idx = melee_disc_overlay_find_index(name, &sz);
+                CHECK(idx >= 0, "v12_mods: find_index %s", name);
+                CHECK(melee_disc_overlay_size((uint32_t) idx) == sz, "v12_mods: size matches");
+                if (i == 0) {
+                    uint32_t rounded = (sz + 31u) & ~31u;
+                    CHECK(sz == big_sz && sz > orig0->size, "v12_mods: overlay larger than ISO entry (%u > %u)", sz, orig0->size);
+                    memset(read_buf, 0xCC, rounded);
+                    CHECK(melee_disc_overlay_read((uint32_t) idx, read_buf, rounded, 0u) == (int32_t) rounded, "v12_mods: read big overlay + 32B pad");
+                    CHECK(memcmp(read_buf, big_data, big_sz) == 0, "v12_mods: big overlay bytes match");
+                    for (uint32_t z = big_sz; z < rounded; ++z) {
+                        CHECK(read_buf[z] == 0u, "v12_mods: 32B pad byte %u is zero", z);
+                    }
+                    /* Read past original ISO entry size directly. */
+                    CHECK(melee_disc_overlay_read((uint32_t) idx, read_buf, 512u, orig0->size + 1024u) == 512, "v12_mods: read past ISO size");
+                    CHECK(memcmp(read_buf, big_data + orig0->size + 1024u, 512u) == 0, "v12_mods: bytes past ISO size match");
+                } else {
+                    uint8_t expect[200];
+                    for (size_t k = 0; k < sizeof(expect); ++k) expect[k] = (uint8_t) ((i * 17 + (int) k) & 0xFF);
+                    CHECK(sz == sizeof(expect), "v12_mods: overlay %d size", i);
+                    CHECK(melee_disc_overlay_read((uint32_t) idx, read_buf, sz, 0u) == (int32_t) sz, "v12_mods: read overlay %d round %d", i, round);
+                    CHECK(memcmp(read_buf, expect, sizeof(expect)) == 0, "v12_mods: overlay %d bytes match", i);
+                }
+            }
+        }
+        /* Out-of-bounds read must fail cleanly. */
+        CHECK(melee_disc_overlay_read(9999u, read_buf, 16u, 0u) < 0, "v12_mods: bad overlay index fails");
+        free(big_data);
+        free(read_buf);
+    }
+    melee_disc_unmount();
+
+    /* 2. Flat .hps -> audio/<name> & audio/us/<name> auto-mapping + MELEE_MODS=0 Safe Start bypass */
+    {
+        char aiso[320], adir[320];
+        uint8_t buf[64];
+        uint32_t sz = 0;
+        int32_t idx;
+        snprintf(aiso, sizeof(aiso), "%s/audio.iso", dir);
+        write_audio_synth_iso(aiso);
+        CHECK(melee_disc_mount(aiso) == MELEE_DISC_ISO, "v12_mods: mount audio synth iso");
+        snprintf(adir, sizeof(adir), "%s/flat_audio", dir);
+        mkdir(adir, 0777);
+        snprintf(p, sizeof(p), "%s/castle.hps", adir);
+        write_file(p, "CASTLE_HPS_CUSTOM");
+        snprintf(p, sizeof(p), "%s/MENU.HPS", adir);
+        write_file(p, "MENU_US_HPS_CUSTOM");
+        melee_disc_overlay_rescan(adir);
+        CHECK(melee_disc_overlay_count() == 2u, "v12_mods: 2 flat audio files listed (got %u)", melee_disc_overlay_count());
+        CHECK(melee_disc_has_overlay("audio/castle.hps"), "v12_mods: flat castle.hps -> audio/castle.hps");
+        CHECK(melee_disc_has_overlay("audio/us/menu.hps"), "v12_mods: flat MENU.HPS -> audio/us/menu.hps");
+        CHECK(melee_disc_mod_class() == MELEE_MOD_VISUAL && melee_disc_gameplay_mod_hash() == 0u,
+              "v12_mods: flat audio is VISUAL with hash 0");
+        idx = melee_disc_overlay_find_index("audio/castle.hps", &sz);
+        CHECK(idx >= 0 && sz == 17u, "v12_mods: audio/castle.hps index & size");
+        CHECK(melee_disc_overlay_read((uint32_t) idx, buf, sz, 0u) == (int32_t) sz && memcmp(buf, "CASTLE_HPS_CUSTOM", 17u) == 0,
+              "v12_mods: audio/castle.hps bytes match");
+        idx = melee_disc_overlay_find_index("audio/us/menu.hps", &sz);
+        CHECK(idx >= 0 && sz == 18u, "v12_mods: audio/us/menu.hps index & size");
+        CHECK(melee_disc_overlay_read((uint32_t) idx, buf, sz, 0u) == (int32_t) sz && memcmp(buf, "MENU_US_HPS_CUSTOM", 18u) == 0,
+              "v12_mods: audio/us/menu.hps bytes match");
+
+        /* Explicit mods/audio/castle.hps wins over flat mods/castle.hps and deduplicates. */
+        snprintf(p, sizeof(p), "%s/audio", adir);
+        mkdir(p, 0777);
+        snprintf(p, sizeof(p), "%s/audio/castle.hps", adir);
+        write_file(p, "EXPLICIT_AUDIO_HPS");
+        melee_disc_overlay_rescan(adir);
+        CHECK(melee_disc_overlay_count() == 2u, "v12_mods: explicit audio/ deduplicates with flat (got %u)", melee_disc_overlay_count());
+        idx = melee_disc_overlay_find_index("audio/castle.hps", &sz);
+        CHECK(idx >= 0 && sz == 18u && melee_disc_overlay_read((uint32_t) idx, buf, sz, 0u) == 18 &&
+                  memcmp(buf, "EXPLICIT_AUDIO_HPS", 18u) == 0,
+              "v12_mods: explicit audio/castle.hps overrides flat castle.hps");
+
+        /* MELEE_MODS=0 Safe Start bypass */
+        setenv("MELEE_MODS", "0", 1);
+        melee_disc_overlay_rescan(adir);
+        CHECK(melee_disc_overlay_count() == 0u, "v12_mods: MELEE_MODS=0 skips all mods");
+        CHECK(!melee_disc_has_overlay("audio/castle.hps"), "v12_mods: MELEE_MODS=0 hides overlay");
+        CHECK(melee_disc_mod_class() == MELEE_MOD_NONE && melee_disc_gameplay_mod_hash() == 0u,
+              "v12_mods: MELEE_MODS=0 resets class & hash");
+        unsetenv("MELEE_MODS");
+        melee_disc_overlay_rescan(adir);
+        CHECK(melee_disc_overlay_count() == 2u, "v12_mods: unsetting MELEE_MODS restores mods");
+        melee_disc_unmount();
+    }
+
+    /* 3. Mod classification (NONE / VISUAL / STAGE / GAMEPLAY) & deterministic gameplay hash */
+    CHECK(melee_disc_mount(iso) == MELEE_DISC_ISO, "v12_mods: remount for classification");
+    {
+        char cdir[320], cdir2[320];
+        uint32_t h_stage, h_stage2, h_gp1, h_gp2;
+        snprintf(cdir, sizeof(cdir), "%s/class_vis", dir);
+        mkdir(cdir, 0777);
+        melee_disc_overlay_rescan(cdir);
+        CHECK(melee_disc_mod_class() == MELEE_MOD_NONE && melee_disc_gameplay_mod_hash() == 0u,
+              "v12_mods: empty dir -> NONE, hash 0");
+
+        /* OS junk & non-disc files must be ignored (never enter s_ov or trigger GAMEPLAY/hash) */
+        {
+            char jdir[320];
+            snprintf(jdir, sizeof(jdir), "%s/junk_only", dir);
+            mkdir(jdir, 0777);
+            snprintf(p, sizeof(p), "%s/Thumbs.db", jdir); write_file(p, "win_thumb");
+            snprintf(p, sizeof(p), "%s/desktop.ini", jdir); write_file(p, "[.ShellClassInfo]");
+            snprintf(p, sizeof(p), "%s/README.txt", jdir); write_file(p, "install instructions");
+            snprintf(p, sizeof(p), "%s/preview.png", jdir); write_file(p, "PNGDATA");
+            snprintf(p, sizeof(p), "%s/modpack.zip", jdir); write_file(p, "PKZIP");
+            snprintf(p, sizeof(p), "%s/PlFx.dat.bak", jdir); write_file(p, "backup");
+            snprintf(p, sizeof(p), "%s/__MACOSX", jdir); mkdir(p, 0777);
+            snprintf(p, sizeof(p), "%s/__MACOSX/PlFxNr.dat", jdir); write_file(p, "appledouble");
+            snprintf(p, sizeof(p), "%s/__MACOSX/PlCo.dat", jdir); write_file(p, "appledouble_gp");
+            melee_disc_overlay_rescan(jdir);
+            CHECK(melee_disc_overlay_count() == 0u, "v12_mods: OS junk & non-disc files ignored (got %u)", melee_disc_overlay_count());
+            CHECK(melee_disc_mod_class() == MELEE_MOD_NONE && melee_disc_gameplay_mod_hash() == 0u,
+                  "v12_mods: junk-only dir -> NONE, hash 0");
+        }
+
+        /* Visual-only files across every whitelisted category (incl. NTSC-U .usd skins/trophies & 14-char Kirby hats) */
+        snprintf(p, sizeof(p), "%s/audio", cdir); mkdir(p, 0777);
+        snprintf(p, sizeof(p), "%s/audio/bgm.hps", cdir); write_file(p, "bgm");
+        snprintf(p, sizeof(p), "%s/sfx.ssm", cdir); write_file(p, "ssm");
+        snprintf(p, sizeof(p), "%s/voice.sem", cdir); write_file(p, "sem");
+        snprintf(p, sizeof(p), "%s/MvOpen.mth", cdir); write_file(p, "mth");
+        snprintf(p, sizeof(p), "%s/clip.thp", cdir); write_file(p, "thp");
+        snprintf(p, sizeof(p), "%s/MnSlChr.usd", cdir); write_file(p, "mnusd");
+        snprintf(p, sizeof(p), "%s/MnExtAll.dat", cdir); write_file(p, "mndat");
+        snprintf(p, sizeof(p), "%s/IfAll.usd", cdir); write_file(p, "ifusd");
+        snprintf(p, sizeof(p), "%s/IfCom.dat", cdir); write_file(p, "ifdat");
+        snprintf(p, sizeof(p), "%s/SdTitle.usd", cdir); write_file(p, "sdusd");
+        snprintf(p, sizeof(p), "%s/GmPause.usd", cdir); write_file(p, "pause_usd");
+        snprintf(p, sizeof(p), "%s/GmPause.dat", cdir); write_file(p, "pause_dat");
+        snprintf(p, sizeof(p), "%s/TyFox.dat", cdir); write_file(p, "trophy");
+        snprintf(p, sizeof(p), "%s/TyMnView.usd", cdir); write_file(p, "trophy_usd");
+        snprintf(p, sizeof(p), "%s/PlFxNr.dat", cdir); write_file(p, "fox_skin_v1");
+        snprintf(p, sizeof(p), "%s/PlCaRe.usd", cdir); write_file(p, "falcon_red_usd");
+        snprintf(p, sizeof(p), "%s/PlKbNrCpDk.dat", cdir); write_file(p, "kirby_dk_hat_skin");
+        melee_disc_overlay_rescan(cdir);
+        CHECK(melee_disc_mod_class() == MELEE_MOD_VISUAL, "v12_mods: all visual categories -> VISUAL (got %d)", melee_disc_mod_class());
+        CHECK(melee_disc_gameplay_mod_hash() == 0u, "v12_mods: all visual categories -> hash 0");
+
+        /* Hardening: overlong lookup path must return 0 (no silent truncation) and len > 0x7FFFFFFF must fail */
+        {
+            char long_path[340];
+            uint8_t dummy[4];
+            memset(long_path, 'a', 310);
+            strcpy(long_path + 310, ".dat");
+            CHECK(!melee_disc_has_overlay(long_path), "v12_mods: overlong path rejected");
+            CHECK(melee_disc_overlay_read(0u, dummy, 0x80000000u, 0u) < 0, "v12_mods: len > 0x7FFFFFFF rejected");
+        }
+
+        /* Add Stage file GrPs.dat -> STAGE, non-zero lazy hash (consistent across repeated calls) */
+        snprintf(p, sizeof(p), "%s/GrPs.dat", cdir); write_file(p, "STAGE_DATA_V1");
+        melee_disc_overlay_rescan(cdir);
+        CHECK(melee_disc_mod_class() == MELEE_MOD_STAGE, "v12_mods: GrPs.dat -> STAGE (got %d)", melee_disc_mod_class());
+        h_stage = melee_disc_gameplay_mod_hash();
+        CHECK(h_stage != 0u, "v12_mods: GrPs.dat -> non-zero hash");
+        CHECK(melee_disc_gameplay_mod_hash() == h_stage, "v12_mods: lazy hash consistent across repeated calls");
+
+        /* Changing a visual skin MUST NOT change the gameplay hash */
+        snprintf(p, sizeof(p), "%s/PlFxNr.dat", cdir); write_file(p, "fox_skin_v2_completely_different");
+        melee_disc_overlay_rescan(cdir);
+        CHECK(melee_disc_gameplay_mod_hash() == h_stage, "v12_mods: visual edit leaves gameplay hash unchanged");
+
+        /* Changing GrPs.dat contents MUST change the gameplay hash */
+        snprintf(p, sizeof(p), "%s/GrPs.dat", cdir); write_file(p, "STAGE_DATA_V2");
+        melee_disc_overlay_rescan(cdir);
+        h_stage2 = melee_disc_gameplay_mod_hash();
+        CHECK(h_stage2 != 0u && h_stage2 != h_stage, "v12_mods: stage content change alters gameplay hash");
+
+        /* Gameplay files: PlFxAJ.dat, PlFx.dat, PlKbCpDk.dat, PlCo.dat, ItCo.dat, LbRb.dat, LbBf.dat, EfCo.dat, GmPause.bin, Unknown.dat */
+        {
+            static const char* const gp_files[] = {
+                "PlFxAJ.dat", "PlFx.dat", "PlKbCpDk.dat", "PlCo.dat", "ItCo.dat", "LbRb.dat", "LbBf.dat", "EfCo.dat", "GmPause.bin", "CustomThing.dat"
+            };
+            for (size_t gi = 0; gi < sizeof(gp_files) / sizeof(gp_files[0]); ++gi) {
+                char gdir[320];
+                snprintf(gdir, sizeof(gdir), "%s/gp_%zu", dir, gi);
+                mkdir(gdir, 0777);
+                snprintf(p, sizeof(p), "%s/%s", gdir, gp_files[gi]);
+                write_file(p, "GAMEPLAY_PAYLOAD");
+                melee_disc_overlay_rescan(gdir);
+                CHECK(melee_disc_mod_class() == MELEE_MOD_GAMEPLAY,
+                      "v12_mods: %s -> GAMEPLAY (got %d)", gp_files[gi], melee_disc_mod_class());
+                CHECK(melee_disc_gameplay_mod_hash() != 0u, "v12_mods: %s -> non-zero hash", gp_files[gi]);
+            }
+        }
+
+        /* Determinism: two dirs with identical Stage+Gameplay files created in different order + extra visual skin -> same hash */
+        snprintf(cdir2, sizeof(cdir2), "%s/det_a", dir); mkdir(cdir2, 0777);
+        snprintf(p, sizeof(p), "%s/PlCo.dat", cdir2); write_file(p, "COMMON_V1");
+        snprintf(p, sizeof(p), "%s/GrNBa.dat", cdir2); write_file(p, "BF_MOD_V1");
+        snprintf(p, sizeof(p), "%s/PlFxNr.dat", cdir2); write_file(p, "PEER_A_SKIN");
+        melee_disc_overlay_rescan(cdir2);
+        h_gp1 = melee_disc_gameplay_mod_hash();
+
+        snprintf(cdir2, sizeof(cdir2), "%s/det_b", dir); mkdir(cdir2, 0777);
+        snprintf(p, sizeof(p), "%s/GrNBa.dat", cdir2); write_file(p, "BF_MOD_V1");
+        snprintf(p, sizeof(p), "%s/PlCo.dat", cdir2); write_file(p, "COMMON_V1");
+        melee_disc_overlay_rescan(cdir2);
+        h_gp2 = melee_disc_gameplay_mod_hash();
+
+        CHECK(h_gp1 != 0u && h_gp1 == h_gp2, "v12_mods: identical gameplay/stage mods produce identical hash (0x%08x vs 0x%08x)", h_gp1, h_gp2);
+    }
+    melee_disc_unmount();
+
+    snprintf(p, sizeof(p), "rm -rf %s", dir);
+    if (system(p)) {}
+}
+
 static void validation_tests(const char* iso, uint32_t span)
 {
     char dir[] = "/tmp/melee-val-XXXXXX";
@@ -434,6 +757,7 @@ int main(int argc, char** argv)
     melee_disc_unmount();
 
     overlay_tests(argv[1]);
+    v12_mods_tests(argv[1]);
     heap_guard_test(argv[1]);
     validation_tests(argv[1], span);
     lookup_cost(argv[1]);

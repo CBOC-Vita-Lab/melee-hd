@@ -598,6 +598,7 @@ void mnName_MainInput(HSD_GObj* arg0)
                 mnName_80239878(1U, gobj2);
                 mnName_80238A04(gobj2, 0x18U, 1U);
                 HSD_SisLib_803A5CC4(gobj2->text2);
+                gobj2->text2 = NULL;
                 count = mnName_CountValid();
                 mnNameNew_EnterFromMnName(count);
                 return;
@@ -991,6 +992,11 @@ void fn_80239574(HSD_GObj* arg0)
         } else if (mn_804A04F0.buttons & 0x20) {
             data->state = 2U;
         }
+#ifdef TARGET_PC
+        else {
+            data->state = 2U;
+        }
+#endif
         state = data->state;
         switch ((s32) state) {
         case 1:
@@ -1497,6 +1503,7 @@ HSD_GObj* mnName_8023A59C(u8 arg0)
     root_jobj[0] = HSD_JObjLoadJoint(DP(HSD_Joint, archive->joint));
     HSD_GObjObject_80390A70(gobj, HSD_GObj_JObjKind, root_jobj[0]);
     GObj_SetupGXLink(gobj, HSD_GObj_JObjCallback, 4U, 0x80U);
+    HSD_GObj_SetupProc(gobj, fn_80239574, 0U);
     HSD_JObjAddAnimAll(root_jobj[0], DP(HSD_AnimJoint, archive->animjoint),
                        DP(HSD_MatAnimJoint, archive->matanim_joint),
                        DP(HSD_ShapeAnimJoint, archive->shapeanim_joint));

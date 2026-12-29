@@ -39,6 +39,8 @@ bool hdnet_tick_end(void);
 bool hdnet_scene_hold(void);
 /* Extra nanoseconds to add to the next frame's pacing wait (time sync: this console is ahead). */
 uint64_t hdnet_pace_adjust_ns(void);
+/* Signed microsecond pacing adjustment for Vita's phase-accumulating pacer ([-1500, +2500] us). */
+int32_t hdnet_pace_adjust_signed_us(void);
 bool hdnet_is_spectator(void);
 /* Application messages on the reliable channel (type >= 0x10), the game's pc_net_send/recv_reliable. */
 bool hdnet_app_send(uint8_t type, const void* payload, int len);

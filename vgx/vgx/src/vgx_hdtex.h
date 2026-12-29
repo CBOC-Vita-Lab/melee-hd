@@ -11,7 +11,8 @@
 //   * wildcards, tried after the exact name: tex1_<w>x<h>[_m]_<texhash>_$_<fmt> (any palette), then tex1_<w>x<h>[_m]_$[_<palhash>]_<fmt> (any texture of that
 //     size and format, with that palette if given);
 //   * <stem>_mip1.png, _mip2.png ... beside <stem>.png are the texture's own mip levels (used while each is exactly half the one before and the picture
-//     was not rescaled; the rest of the chain is filtered). DDS files are ignored.
+//     was not rescaled; the rest of the chain is filtered). Direct .dds files (DXT1/DXT5 zero-recompression pass-through with top-mip skipping;
+//     DXT3 and uncompressed RGBA8/BGRA8/RGBX8/BGRX8/RGB8/BGR8 decoded and cached; .dds preferred over .png with automatic fallback to sibling .png).
 //   Files are found in the folder and below it (Load/Textures/GALE01 layouts work as they are).
 
 // Switches (config.txt / environment; all read once at Install):

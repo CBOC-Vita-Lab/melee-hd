@@ -40,6 +40,8 @@ extern void melee_vita_audio_on_app_resume(void) __attribute__((weak));
 extern void melee_vita_cores_on_resume(void) __attribute__((weak));
 extern void melee_vita_pad_power_suspend(void) __attribute__((weak));   /* pad.c (hd/L-ctrl): stop DS3/DS4 actuators; callback-safe */
 extern void melee_vita_card_flush_suspend(void) __attribute__((weak));  /* card.c (hd/L-sys): lock-bounded, log-free save flush before sleep */
+extern void melee_vita_gxm_power_suspend(void) __attribute__((weak));   /* vgx_host_gxm_hd.cpp: drain display queue before LiveArea/sleep */
+extern void melee_vita_gxm_power_resume(void) __attribute__((weak));    /* vgx_host_gxm_hd.cpp: trigger safe GPU/sync recovery on resume */
 extern void melee_vita_fastclock_note_resume(void) __attribute__((weak)); /* lock-free signal to reseed SteadyNow() from Wide across sleep/resume */
 extern void melee_launch_guard_disarm(void) __attribute__((weak));      /* launch_guard.c: disarm on deliberate APP_SUSPEND after bootui */
 extern int melee_bootui_owned(void) __attribute__((weak));              /* bootui_vita.c: 1 while loading/boot UI owns screen */
@@ -326,6 +328,7 @@ static int power_callback(int notify_id, int count, int arg, void* common)
         __atomic_fetch_add(&s_suspend_gen, 1u, __ATOMIC_ACQ_REL);
         if (melee_vita_pad_power_suspend) melee_vita_pad_power_suspend();   /* no rumble running through sleep */
         if (melee_vita_card_flush_suspend) melee_vita_card_flush_suspend();
+        if (melee_vita_gxm_power_suspend) melee_vita_gxm_power_suspend();
     }
 
     genuine_sys_resume =
@@ -335,6 +338,7 @@ static int power_callback(int notify_id, int count, int arg, void* common)
 
     if (genuine_sys_resume || genuine_app_resume) {
         if (melee_vita_fastclock_note_resume != NULL) melee_vita_fastclock_note_resume();
+        if (melee_vita_gxm_power_resume != NULL) melee_vita_gxm_power_resume();
     }
 
     if (genuine_sys_resume) {
@@ -436,6 +440,7 @@ static int power_thread(SceSize args, void* argp)
                                     (unsigned) (dw / 1000), (unsigned) (dp / 1000), (unsigned) epoch);
                 if (melee_vita_pad_power_suspend != NULL) melee_vita_pad_power_suspend();
                 if (melee_vita_audio_request_reopen != NULL) melee_vita_audio_request_reopen();
+                if (melee_vita_gxm_power_resume != NULL) melee_vita_gxm_power_resume();
             }
         }
         last_wall = now_wall;

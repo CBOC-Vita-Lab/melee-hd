@@ -17,10 +17,13 @@
 #include "vlink_vita_radio.h"
 #include "vlink_vita_bind.h"
 #include "vlink_vita_scan.h"
+#include "vlink_rx_ring.h"
 #include "online/np_online_api.h"
 
 #include <psp2/apputil.h>
 #include <psp2/common_dialog.h>
+#include <psp2/kernel/cpu.h>
+#include <psp2/kernel/error.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/net/net.h>
@@ -29,6 +32,7 @@
 #include <psp2/sysmodule.h>
 #include <psp2/system_param.h>
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -104,6 +108,11 @@ struct Wifi {
     VlinkScan::Cursor scan;           // mp74: on when this console is on a system-chosen port (no chosen port could be bound)
     uint32_t directIp = 0;            // explicit Same Wi-Fi Direct IP peer (host order), 0 when unused
     uint16_t directPort = 0;          // optional UDP port for Direct IP (0 = probe base..base+7)
+    int epoll = -1;                   // dedicated Same Wi-Fi RX thread epoll descriptor
+    SceUID rxThread = -1;             // mlh_wifi_rx on Core 2, prio 0x90
+    std::atomic<bool> rxRun{false};
+    bool rxWorkerActive = false;
+    VLinkIo::RxRing<128, 1500> rxRing;
 } g_wifi;
 
 uint32_t ParseIp(const char* text)
@@ -131,8 +140,115 @@ bool WifiFail(int kind, const char* format, uint32_t a = 0, uint32_t b = 0)
 constexpr int kWifiPortTries = 8;   // Galaxy (mpwifi44): the Same Wi-Fi port and the seven after it (WifiOpen)
 uint16_t g_wifiBasePort = 0;        // the configured port, while a later one of the range is in use
 
+int WifiRxWorker(SceSize, void*)
+{
+    uint8_t scratch[VLinkIo::RxRing<128, 1500>::MaxBytes];
+    bool epollBroken = false;
+    while (g_wifi.rxRun.load(std::memory_order_acquire)) {
+        if (g_wifi.epoll >= 0 && !epollBroken) {
+            SceNetEpollEvent ev{};
+            const int rc = sceNetEpollWait(g_wifi.epoll, &ev, 1, 2000);   // 2 ms timeout (microseconds)
+            if (!g_wifi.rxRun.load(std::memory_order_acquire)) break;
+            if (rc == 0) continue;
+            if (rc < 0) {
+                if (uint32_t(rc) == uint32_t(SCE_NET_ERROR_EBADF)) epollBroken = true;
+                sceKernelDelayThread(1000);   // never hot-spin Core 2 on epoll error
+                continue;
+            }
+        }
+        bool gotAny = false;
+        for (int burst = 0; burst < 64 && g_wifi.rxRun.load(std::memory_order_acquire); ++burst) {
+            SceNetSockaddrIn src{};
+            unsigned int srcLen = sizeof src;
+            const int n = sceNetRecvfrom(g_wifi.socket, scratch, unsigned(sizeof scratch), SCE_NET_MSG_DONTWAIT,
+                                         reinterpret_cast<SceNetSockaddr*>(&src), &srcLen);
+            if (n < 0) {
+                const uint32_t u = uint32_t(n);
+                if (u == uint32_t(SCE_NET_ERROR_EAGAIN) || u == 0x80410104u) break;
+                sceKernelDelayThread(1000);
+                break;
+            }
+            if (n == 0) continue;
+            gotAny = true;
+            const uint64_t arrivalUs = sceKernelGetProcessTimeWide();
+            const uint32_t ip = __builtin_bswap32(src.sin_addr.s_addr);
+            const uint16_t port = __builtin_bswap16(src.sin_port);
+            g_wifi.rxRing.Push(ip, port, scratch, size_t(n), arrivalUs);
+        }
+        if ((g_wifi.epoll < 0 || epollBroken) && !gotAny) sceKernelDelayThread(1000);
+    }
+    return 0;
+}
+
+void StartWifiRxWorker()
+{
+    if (g_wifi.rxWorkerActive || g_wifi.socket < 0) return;
+    if (!g_wifi.rxRing.Alloc()) {
+        VLV_LOG("Same Wi-Fi RX ring allocation failed: falling back to direct recv\n");
+        return;
+    }
+    g_wifi.epoll = sceNetEpollCreate("mlh_wifi_ep", 0);
+    if (g_wifi.epoll >= 0) {
+        SceNetEpollEvent ev{};
+        ev.events = SCE_NET_EPOLLIN;
+        ev.data.fd = g_wifi.socket;
+        if (sceNetEpollControl(g_wifi.epoll, SCE_NET_EPOLL_CTL_ADD, g_wifi.socket, &ev) < 0) {
+            sceNetEpollDestroy(g_wifi.epoll);
+            g_wifi.epoll = -1;
+        }
+    }
+    g_wifi.rxThread = sceKernelCreateThread("mlh_wifi_rx", WifiRxWorker, 0x90, 32 * 1024, 0, SCE_KERNEL_CPU_MASK_USER_2, nullptr);
+    if (g_wifi.rxThread < 0) {
+        VLV_LOG("Same Wi-Fi RX thread create failed 0x%08X: falling back to direct recv\n", uint32_t(g_wifi.rxThread));
+        g_wifi.rxThread = -1;
+        if (g_wifi.epoll >= 0) { sceNetEpollDestroy(g_wifi.epoll); g_wifi.epoll = -1; }
+        g_wifi.rxRing.Free();
+        return;
+    }
+    g_wifi.rxRun.store(true, std::memory_order_release);
+    const int rc = sceKernelStartThread(g_wifi.rxThread, 0, nullptr);
+    if (rc < 0) {
+        VLV_LOG("Same Wi-Fi RX thread start failed 0x%08X: falling back to direct recv\n", uint32_t(rc));
+        g_wifi.rxRun.store(false, std::memory_order_release);
+        sceKernelDeleteThread(g_wifi.rxThread);
+        g_wifi.rxThread = -1;
+        if (g_wifi.epoll >= 0) { sceNetEpollDestroy(g_wifi.epoll); g_wifi.epoll = -1; }
+        g_wifi.rxRing.Free();
+        return;
+    }
+    g_wifi.rxWorkerActive = true;
+    VLV_LOG("Same Wi-Fi UDP RX thread started (core 2, prio 0x90, epoll %s)\n", g_wifi.epoll >= 0 ? "on" : "poll-fallback");
+}
+
+void StopWifiRxWorker()
+{
+    if (g_wifi.rxWorkerActive) {
+        g_wifi.rxRun.store(false, std::memory_order_release);
+        if (g_wifi.epoll >= 0) sceNetEpollAbort(g_wifi.epoll, 0);
+        if (g_wifi.socket >= 0) sceNetSocketAbort(g_wifi.socket, 0);
+        for (;;) {
+            SceUInt slice = 500000;   // wait until thread exits before deleting thread / freeing rxRing
+            const int wrc = sceKernelWaitThreadEnd(g_wifi.rxThread, nullptr, &slice);
+            if (wrc >= 0 || uint32_t(wrc) != uint32_t(SCE_KERNEL_ERROR_WAIT_TIMEOUT)) break;
+            if (g_wifi.epoll >= 0) sceNetEpollAbort(g_wifi.epoll, 0);
+            if (g_wifi.socket >= 0) sceNetSocketAbort(g_wifi.socket, 0);
+        }
+        sceKernelDeleteThread(g_wifi.rxThread);
+        VLV_LOG("Same Wi-Fi UDP RX thread stopped (ring peak %u/%u, dropped %u)\n",
+                unsigned(g_wifi.rxRing.Peak()), unsigned(g_wifi.rxRing.Capacity), unsigned(g_wifi.rxRing.Dropped()));
+        g_wifi.rxThread = -1;
+        g_wifi.rxWorkerActive = false;
+    }
+    if (g_wifi.epoll >= 0) {
+        sceNetEpollDestroy(g_wifi.epoll);
+        g_wifi.epoll = -1;
+    }
+    g_wifi.rxRing.Free();
+}
+
 void WifiClose(void*)
 {
+    StopWifiRxWorker();
     if (g_wifi.socket >= 0) sceNetSocketClose(g_wifi.socket);
     g_wifi.socket = -1;
     g_wifi.scan = VlinkScan::Cursor();
@@ -197,14 +313,20 @@ bool WifiOpen()
             g_wifi.moduleLoaded = true;
         }
     }
-    // MLH_LAN_WIFI_RCVBUF=<KiB> (wave 5 NET, default 0 = the system's default): a larger receive buffer on the Wi-Fi socket, as VitAdhoc's
-    // transport_lan sets (256 KiB), so no datagram is dropped by the stack while the game thread is inside a long frame (the socket is drained
-    // once a frame). The net pool grows by the same amount so the buffer cannot starve the stack. Not measured on a console: off by default.
-    const int rcvKiB = [] { const char* v = std::getenv("MLH_LAN_WIFI_RCVBUF"); const int k = v ? std::atoi(v) : 0; return k < 0 ? 0 : (k > 1024 ? 1024 : k); }();
+    // MLH_LAN_WIFI_RCVBUF (default 65536 bytes = 64 KiB, matching Online's 64 KiB floor): values <= 1024 are KiB, values > 1024 are bytes;
+    // 0 disables SO_RCVBUF override. The net pool grows by the same amount when Same Wi-Fi initializes sceNet first.
+    const int rcvBytes = [] {
+        const char* v = std::getenv("MLH_LAN_WIFI_RCVBUF");
+        if (!v || !*v) return 65536;
+        const int n = std::atoi(v);
+        if (n <= 0) return 0;
+        const int bytes = (n <= 1024) ? (n * 1024) : n;
+        return bytes > 1024 * 1024 ? 1024 * 1024 : bytes;
+    }();
     if (!g_wifi.netOwned) {
-        // The stack lives until the game ends and the online transport shares it (sceNetInit then answers EBUSY there): the same 1 MiB as its own start, not less, or
-        // a Same Wi-Fi visit leaves online play's TLS and 128 KiB receive buffer a quarter of the pool.
-        const int kPool = int(NP_NET_POOL_BYTES) + rcvKiB * 1024;   // Galaxy: the stack-wide size (vlink_vita_radio.h)
+        // The stack lives until the game ends and the online transport shares it (sceNetInit then answers EBUSY there): the same 2 MiB as its own start, not less, or
+        // a Same Wi-Fi visit leaves online play's TLS and receive buffer short of pool memory.
+        const int kPool = int(NP_NET_POOL_BYTES) + rcvBytes;   // Galaxy: the stack-wide size (vlink_vita_radio.h)
         g_wifi.pool = std::malloc(kPool);
         if (!g_wifi.pool) {   // lanfix: a refused pool is a failed start, not a null memory block handed to the network stack
             VLV_LOG("sceNetInit: no memory for the %d KiB net pool\n", kPool / 1024);
@@ -348,13 +470,18 @@ bool WifiOpen()
         VLV_LOG("Same Wi-Fi bound by rung %d (%s), port %u, SO_BROADCAST 0x%08X, %d bind tries (netmask %s)\n", int(opened.rung), VlinkBind::RungName(opened.rung),
                 unsigned(opened.port), uint32_t(opened.broadcastRc), opened.attempts, mask.netmask);
     }
-    if (opened.socket >= 0 && rcvKiB > 0) {
-        int bytes = rcvKiB * 1024;
+    if (opened.socket >= 0) {
+        int tos = 0xB8;   // DSCP EF (46 << 2) -> WMM Voice (AC_VO) for low-latency Wi-Fi queueing
+        const int trc = sceNetSetsockopt(g_wifi.socket, SCE_NET_IPPROTO_IP, SCE_NET_IP_TOS, &tos, sizeof tos);
+        VLV_LOG("Wi-Fi IP_TOS 0x%02X: %s (0x%08X)\n", unsigned(tos), trc >= 0 ? "set" : "refused (ignored)", uint32_t(trc));
+    }
+    if (opened.socket >= 0 && rcvBytes > 0) {
+        int bytes = rcvBytes;
         const int rc = sceNetSetsockopt(g_wifi.socket, SCE_NET_SOL_SOCKET, SCE_NET_SO_RCVBUF, &bytes, sizeof bytes);
         int now = 0;
         unsigned int len = sizeof now;
         sceNetGetsockopt(g_wifi.socket, SCE_NET_SOL_SOCKET, SCE_NET_SO_RCVBUF, &now, &len);
-        VLV_LOG("Wi-Fi receive buffer %d KiB asked: %s (0x%08X), now %d bytes\n", rcvKiB, rc >= 0 ? "set" : "refused", uint32_t(rc), now);
+        VLV_LOG("Wi-Fi receive buffer %d bytes asked: %s (0x%08X), now %d bytes\n", rcvBytes, rc >= 0 ? "set" : "refused", uint32_t(rc), now);
     }
     if (bindRc < 0) {
         // Diagnostic only (never used): does any bind work, port 0 (the system picks)? If this is refused too, the refusal is not about the port.
@@ -370,6 +497,7 @@ bool WifiOpen()
     g_wifiBasePort = basePort;
     g_failKind = 0;
     g_failWhy[0] = 0;
+    StartWifiRxWorker();
     VLV_LOG("Wi-Fi link on %s port %u (%d broadcast targets)\n", ip.ip_address, g_wifi.port, g_wifi.targetCount);
     return true;
 }
@@ -451,6 +579,16 @@ int WifiSend(void*, const VLink::PeerAddr* to, bool broadcast, const void* data,
 int WifiRecv(void*, VLink::PeerAddr* from, void* buffer, size_t capacity)
 {
     if (g_wifi.socket < 0) return 0;
+    if (g_wifi.rxWorkerActive) {
+        uint32_t ip = 0;
+        uint16_t port = 0;
+        const int n = g_wifi.rxRing.Pop(&ip, &port, buffer, capacity);
+        if (n <= 0) return 0;
+        std::memset(from, 0, sizeof *from);
+        std::memcpy(from->bytes, &ip, 4);
+        std::memcpy(from->bytes + 4, &port, 2);
+        return n;
+    }
     for (int tries = 0; tries < 16; ++tries) {
         SceNetSockaddrIn src{};
         unsigned int srcLen = sizeof src;

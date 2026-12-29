@@ -1,17 +1,17 @@
 {
   "schemaVersion": 1,
-  "releaseId": "melee-v1.1",
+  "releaseId": "melee-v1.2",
   "titleId": "MLHD00001",
   "displayName": "Super Smash Bros. Melee HD",
-  "version": "1.1",
+  "version": "1.2",
   "minInstallerVersion": "1.1",
   "visibility": "public",
   "releaseState": "ready",
   "recipeId": "melee",
   "package": {
     "path": "Melee-HD-Vita.vpk",
-    "sha256": "59ac17b497fa0559107f0089346d832e3ac415cf4d0b95a58dfa70f2be6ae04b",
-    "runtimeSha256": "536392d25c3660220b97b562b476810bdff70c9828f34f30ebd8fa353888b836"
+    "sha256": "e7899c0c862984f8a3c523d83c10db456233eeaeb839533fd5c6592acdb48a46",
+    "runtimeSha256": "ebf5df062c51b2ce2c2757e3386f0872f40e5ce7a8589c5c43b5cee49e06f14b"
   },
   "requiredInputs": [
     {
@@ -37,6 +37,7 @@
     "ux0:data/melee-hd/control-settings.bin",
     "ux0:data/melee-hd/config.txt",
     "ux0:data/melee-hd/textures",
+    "ux0:data/melee-hd/mods",
     "ux0:data/melee-hd/overlay",
     "ux0:data/melee-hd/art"
   ],
@@ -49,6 +50,7 @@
     "maxTotalBytes": 4294967296
   },
   "appUpdateFrom": [
-    "e5e026908b790b018e869cb4f49747cc7f0be78b5c506364a92162094ab77f1c"
+    "e5e026908b790b018e869cb4f49747cc7f0be78b5c506364a92162094ab77f1c",
+    "59ac17b497fa0559107f0089346d832e3ac415cf4d0b95a58dfa70f2be6ae04b"
   ]
 }

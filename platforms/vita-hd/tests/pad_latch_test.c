@@ -15,9 +15,9 @@ static MeleePadLatch L;
 static void store(uint64_t t, uint32_t buttons, uint8_t lx)
 {
     MeleePadLatchPort p[4]; memset(p, 0, sizeof p);
-    p[0].present = 1; p[0].buttons = buttons; p[0].lx = lx;
-    p[2].present = 1; p[2].buttons = buttons << 1; p[2].lt = 77;
-    CHECK(melee_pad_latch_store(&L, t, p, 1, 2u), "store");
+    p[0].present = 1; p[0].buttons = buttons; p[0].lx = lx; p[0].timestamp = t;
+    p[2].present = 1; p[2].buttons = buttons << 1; p[2].lt = 77; p[2].timestamp = t + 5;
+    CHECK(melee_pad_latch_store(&L, t, p, 1, 0xAu), "store");
 }
 
 /* one 30 Hz game: signal(t) = buttons held at time t; returns what tick A (latched) and tick B (fresh) saw */
@@ -45,10 +45,10 @@ int main(void)
     memset(&L, 0, sizeof L);
     store(1000, 0x10u, 200);
     CHECK(melee_pad_latch_take(&L, 1000 + 16683, &got), "take fresh latch");
-    CHECK(got.port[0].present && got.port[0].buttons == 0x10u && got.port[0].lx == 200, "port 0 fields");
-    CHECK(got.port[2].present && got.port[2].buttons == 0x20u && got.port[2].lt == 77, "port 2 (PS TV pad) fields incl. analog trigger");
+    CHECK(got.port[0].present && got.port[0].buttons == 0x10u && got.port[0].lx == 200 && got.port[0].timestamp == 1000, "port 0 fields");
+    CHECK(got.port[2].present && got.port[2].buttons == 0x20u && got.port[2].lt == 77 && got.port[2].timestamp == 1005, "port 2 (PS TV pad) fields incl. analog trigger & timestamp");
     CHECK(!got.port[1].present && !got.port[3].present, "unpaired ports stay absent");
-    CHECK(got.rear_present && got.rear_mask == 2u, "touch-derived rear buttons");
+    CHECK(got.rear_present && got.rear_mask == 0xAu, "touch-derived 4-zone rear buttons (TR|BR)");
     CHECK(!melee_pad_latch_take(&L, 1000 + 16683, &got), "served once");
 
     /* 2. stale latch (a stall) is dropped, never replayed */
@@ -171,6 +171,35 @@ int main(void)
         /* a sample taken at the odd vblank is still fresh at the delivery one refresh later (and one late refresh after) */
         store(5000, 0x4u, 9);
         CHECK(melee_pace_latch_due != NULL && melee_pad_latch_take(&L, 5000 + 2 * MELEE_PACE_REFRESH_US, &got), "latch from the odd vblank serves the (even a refresh late) delivery");
+    }
+
+    /* 9. Multi-sample LatchTaps(count=4): catches 1-frame taps between reads, picks newest sample, never replays stale taps or post-stall presses */
+    {
+        uint64_t last_stamp = 0;
+        int newest = -1;
+        /* Initial poll establishes baseline timestamp 100000 */
+        uint32_t b0[4] = { 0u, 0u, 0u, 0u };
+        uint64_t t0[4] = { 83333u, 100000u, 66666u, 50000u };
+        CHECK(melee_pad_latch_taps(b0, t0, 4, &last_stamp, MELEE_PAD_TAP_MAX_GAP_US, &newest) == 0u && newest == 1 && last_stamp == 100000u,
+              "initial baseline picks newest out-of-order");
+        /* Next poll at 133333: 1-frame tap (0x4000) arrived at 116667 and released by 133333 (still newer than 100000 -> caught!) */
+        uint32_t b1[4] = { 0u, 0x4000u, 0u, 0x8000u /* older <= 100000: ignored! */ };
+        uint64_t t1[4] = { 133333u, 116667u, 100000u, 83333u };
+        CHECK(melee_pad_latch_taps(b1, t1, 4, &last_stamp, MELEE_PAD_TAP_MAX_GAP_US, &newest) == 0x4000u && newest == 0 && last_stamp == 133333u,
+              "1-frame tap caught once, older sample <= last_stamp ignored");
+        /* Back-to-back catch-up tick sees the exact same buffer: must NOT replay the tap! */
+        CHECK(melee_pad_latch_taps(b1, t1, 4, &last_stamp, MELEE_PAD_TAP_MAX_GAP_US, &newest) == 0u && newest == 0,
+              "catch-up tick does not duplicate already-consumed tap");
+        /* Suspend / stall gap > 250 ms: older sample in buffer must NOT replay */
+        uint32_t b2[4] = { 0u, 0x1000u };
+        uint64_t t2[4] = { 133333u + MELEE_PAD_TAP_MAX_GAP_US + 50000u, 133333u + 16667u };
+        CHECK(melee_pad_latch_taps(b2, t2, 2, &last_stamp, MELEE_PAD_TAP_MAX_GAP_US, &newest) == 0u && newest == 0,
+              "post-stall gap ignores stale taps");
+        /* Zero timestamps (simple test stub): graceful newest-only fallback */
+        uint32_t bz[2] = { 0x2000u, 0x4000u };
+        uint64_t tz[2] = { 0u, 0u };
+        CHECK(melee_pad_latch_taps(bz, tz, 2, &last_stamp, MELEE_PAD_TAP_MAX_GAP_US, &newest) == 0x2000u && newest == 0,
+              "zero timestamp fallback");
     }
 
     printf(failures ? "FAILED (%d)\n" : "pad_latch_test: all passed\n", failures);

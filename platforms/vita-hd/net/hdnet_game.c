@@ -1109,12 +1109,24 @@ bool pc_net_desync(void) {
     return g_desync_latched >= 0;
 }
 
+void pc_net_set_manual_delay(int frames) {
+    hdnet_set_manual_delay(frames);
+}
+
+int pc_net_get_manual_delay(void) {
+    return hdnet_get_manual_delay();
+}
+
 void pc_net_set_input_delay(int frames) {
-    hdnet_set_delay(frames);
+    hdnet_set_manual_delay(frames);
 }
 
 uint64_t pc_net_pace_adjust_ns(void) {
     return hdnet_pace_adjust_ns();
+}
+
+int32_t pc_net_pace_adjust_signed_us(void) {
+    return hdnet_pace_adjust_signed_us();
 }
 
 uint64_t pc_net_catch_up_ns(uint64_t late_ns) {

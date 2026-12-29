@@ -74,6 +74,9 @@ extern "C" {
  * the last digits whenever a change would make two builds simulate differently. */
 #include "hdnet_rules.h"
 extern "C" void hdnet_rules_local(HdnetRules* out);
+extern "C" int melee_options_net_delay(void) __attribute__((weak));
+extern "C" void melee_options_sync_net_delay(int delay) __attribute__((weak));
+extern "C" void pc_net_set_manual_delay(int frames) __attribute__((weak));
 #ifndef HDSVC_BUILD
 #define HDSVC_BUILD "4d4c48440005" /* 0005: match flags in the rules fingerprint and 13k lines of changes since 0004: never pair with 0004 builds */
 #endif
@@ -269,11 +272,23 @@ std::string serialize_acct() {
 /* The card has not given the account file yet: whether there is an account is not known.  Until it is, nothing is saved (an empty account would take the
  * place of the real one, and its token exists nowhere else) and no new account is made; watch_acct() reads it again every second. */
 bool g_acctUnread = false;
+bool g_acctLoaded = false;
+bool g_acctExistedOnDisk = false;
+bool g_acctBaseMismatch = false;
 uint64_t g_acctNext = 0;
 const char kAcctUnread[] = "The memory card isn't answering. Try again in a moment.";
 
+void resolve_base_env() {
+    if (const char* e = HDNET_DEVENV("HDSVC_URL")) {
+        if (*e) {
+            C.base = e;
+            while (!C.base.empty() && C.base.back() == '/') C.base.pop_back();
+        }
+    }
+}
+
 bool save_acct() {
-    if (g_acctUnread) return false;
+    if (g_acctUnread || !g_acctLoaded || g_acctBaseMismatch) return false;
     std::string out = serialize_acct();
     std::string dir = acct_dir();
     ensure_parent_dirs(dir.c_str());
@@ -293,7 +308,11 @@ int try_load_acct_file(const std::string& p) {
     int r = d.Root();
     if (d.TypeOf(r) != Json::OBJ) return MELEE_READ_ABSENT;
     /* an account belongs to ONE server address: a token is never sent to another one */
-    if (!d.GetStr(r, "base").empty() && d.GetStr(r, "base") != C.base) return MELEE_READ_OK;
+    const std::string fileBase = d.GetStr(r, "base");
+    if (!fileBase.empty() && fileBase != C.base) {
+        g_acctBaseMismatch = true;
+        return MELEE_READ_OK;
+    }
     g_token = d.GetStr(r, "token");
     copy(g_acct.name, sizeof g_acct.name, d.GetStr(r, "name"));
     copy(g_acct.code, sizeof g_acct.code, d.GetStr(r, "code"));
@@ -303,17 +322,25 @@ int try_load_acct_file(const std::string& p) {
     };
     g_acct.region = int(d.GetNum(r, "region", 2));
     g_acct.relay_only = get_flag("relay");
-    g_acct.input_delay = int(d.GetNum(r, "delay", 0));
+    int delay = int(d.GetNum(r, "delay", 0));
+    if (delay < 0) delay = 0;
+    if (delay > 6) delay = 6;
+    g_acct.input_delay = delay;
     g_acct.ping_hud = get_flag("hud");
     g_acct.replays = get_flag("rep");
     g_acct.registered = g_token.size() == 43;
+    g_acctExistedOnDisk = true;
+    g_acctBaseMismatch = false;
     return MELEE_READ_OK;
 }
 
 void load_acct() {
+    resolve_base_env();
     std::string path = acct_path();
     g_acctUnread = true;
     g_acctNext = nowms() + 1000;
+    g_acctExistedOnDisk = false;
+    g_acctBaseMismatch = false;
     ensure_parent_dirs(acct_dir().c_str());   /* a folder that is not there yet is a first start, not a silent card */
     int got = try_load_acct_file(path);
     if (got == MELEE_READ_ABSENT) {
@@ -325,27 +352,41 @@ void load_acct() {
             if (got == MELEE_READ_CANNOT) break;
             if (got == MELEE_READ_OK) {
                 g_acctUnread = false;
-                if (*ext) (void) save_acct();
+                g_acctLoaded = true;
+                if (*ext && !g_acctBaseMismatch) (void) save_acct();
                 return;
             }
         }
     }
     if (got == MELEE_READ_CANNOT) {
+        g_acctLoaded = true;
         hdnet_log("[hdsvc] the card does not give %s: no account is made or saved until it does", path.c_str());
         return;
     }
     g_acctUnread = false;
+    g_acctLoaded = true;
     if (got == MELEE_READ_OK) return;
 #if defined(__vita__)
     static const char kLegacy[] = "ux0:data/MeleeHD/online/online.dat";
     if (path == MELEE_HD_ROOT "/online/online.dat") {
         (void) melee_safe_recover_file(kLegacy);
         if (try_load_acct_file(kLegacy) == MELEE_READ_OK || try_load_acct_file(std::string(kLegacy) + ".bak") == MELEE_READ_OK) {
-            (void) save_acct();
+            if (!g_acctBaseMismatch) (void) save_acct();
             return;
         }
     }
 #endif
+    g_acctExistedOnDisk = false;
+    if (melee_options_net_delay != nullptr) {
+        int d = melee_options_net_delay();
+        if (d < 0) d = 0;
+        if (d > 6) d = 6;
+        g_acct.input_delay = d;
+    }
+}
+
+void load_acct_offline() {
+    if (!g_acctLoaded) load_acct();
 }
 
 void backup_acct_lost() {
@@ -1495,6 +1536,10 @@ void dispatch(Req& rq, const Done& d) {
             g_acct.registered = g_token.size() == 43;
             apply_me(j, r);
             g_powChallenge.clear();
+            if (g_acct.registered) {
+                g_acctBaseMismatch = false;
+                g_acctExistedOnDisk = true;
+            }
             bool saved = save_acct();
             if (!g_acct.registered) {
                 g_op = OC_ERROR;
@@ -1717,16 +1762,28 @@ void pump_all() {
     }
 }
 
+void sync_transport_match_id() {
+    if (g_spectator) return;
+    char mid[64] = {};
+    if (NpNetMatchId(mid, int(sizeof mid)) && mid[0] && strcmp(mid, "0") != 0 && is_safe_token(mid)) {
+        if (g_matchId != mid) {
+            g_matchId = mid;
+            g_roomState = "started";
+        }
+    }
+}
+
 void watch_tick() {
     uint64_t t = nowms();
     if (!g_haveInfo && !pending_kind(K_INFO) && t >= g_busyUntil && t - g_infoAt > 8000) ask_info();
     if (!g_acct.registered) return;
     if (g_matchActive) {
-        /* hdnet's transport polls the room itself; the match id only exists once the match was started (POST /started), and the result report needs it:
-         * ask for the room now and then until it names a match that is not the one already reported */
+        /* Melee HD 1.2: OnlineNet's POST /v1/rooms/{code}/started already receives matchId from the server.
+         * Pull it directly from NpNetMatchId() so we skip K_ROOM_PEEK TLS bursts over the 2.4 GHz radio at match start! */
+        sync_transport_match_id();
         std::string cp = code_path(g_roomCode.c_str());
         if (!cp.empty() && (g_matchId.empty() || g_matchId == g_reportedId || g_spectator) && t >= g_peekNext && !pending_kind(K_ROOM_PEEK)) {
-            g_peekNext = t + (++g_peekCount < 12 ? 1000u : 4000u);   /* quick while the start settles, then the service's match pace (4 s) */
+            g_peekNext = t + (++g_peekCount < 12 ? 1000u : 4000u);   /* fallback only if POST /started has not yet delivered matchId */
             send(K_ROOM_PEEK, "GET", "/v1/rooms/" + cp, "");
         }
         result_tick();
@@ -1763,7 +1820,7 @@ void result_tick() {
 void init_once() {
     if (g_inited) return;
     g_inited = true;
-    if (const char* e = HDNET_DEVENV("HDSVC_URL")) if (*e) { C.base = e; while (!C.base.empty() && C.base.back() == '/') C.base.pop_back(); }   /* harness: a local copy of the service */
+    resolve_base_env();   /* harness: a local copy of the service */
     load_acct();
     memset(&g_prof, 0, sizeof g_prof); g_prof.tier = OC_TIER_UNRANKED;
     g_queue.mode = 0;
@@ -1858,14 +1915,40 @@ void oc_rename(const char* name) {
     op_add(OP_RENAME, "PUT", "/v1/me", b);
 }
 void oc_set_relay_only(bool on) {
-    g_acct.relay_only = on; save_acct();
-    if (!g_acct.registered) return;
+    if (!g_acctLoaded) load_acct_offline();
+    g_acct.relay_only = on;
+    if (g_inited || g_acctExistedOnDisk) (void) save_acct();
+    if (!g_inited || !g_acct.registered) return;
     std::string b = "{"; bool f = true; kv_bool(&b, "relayOnly", on, &f); b += "}";
     op_add(OP_RELAY, "PUT", "/v1/me", b);
 }
-void oc_set_input_delay(int delay) { g_acct.input_delay = delay; save_acct(); }
-void oc_set_ping_hud(bool on) { g_acct.ping_hud = on; save_acct(); }
-void oc_set_replays(bool on) { g_acct.replays = on; save_acct(); }
+int oc_input_delay(void) {
+    if (!g_acctLoaded) load_acct_offline();
+    if (g_acctUnread || g_acctBaseMismatch || !g_acctExistedOnDisk) return -1;
+    int d = g_acct.input_delay;
+    if (d < 0) d = 0;
+    if (d > 6) d = 6;
+    return d;
+}
+void oc_set_input_delay(int delay) {
+    if (delay < 0) delay = 0;
+    if (delay > 6) delay = 6;
+    if (!g_acctLoaded) load_acct_offline();
+    g_acct.input_delay = delay;
+    if (pc_net_set_manual_delay != nullptr) pc_net_set_manual_delay(delay);
+    if (melee_options_sync_net_delay != nullptr) melee_options_sync_net_delay(delay);
+    if (g_inited || g_acctExistedOnDisk) (void) save_acct();
+}
+void oc_set_ping_hud(bool on) {
+    if (!g_acctLoaded) load_acct_offline();
+    g_acct.ping_hud = on;
+    if (g_inited || g_acctExistedOnDisk) (void) save_acct();
+}
+void oc_set_replays(bool on) {
+    if (!g_acctLoaded) load_acct_offline();
+    g_acct.replays = on;
+    if (g_inited || g_acctExistedOnDisk) (void) save_acct();
+}
 void oc_delete_account(void) { if (need_acct()) op_add(OP_DELETE, "DELETE", "/v1/account", ""); }
 OcState oc_op(void) { return g_op; }
 
@@ -2221,12 +2304,17 @@ bool oc_notice_take(char* out, int out_size) {
 /* ---------------------------------------------------------------------------------------------------------- hdsvc_* */
 void hdsvc_configure(const char* base_url, const char* app_version, const char* build_hex, const char* data_dir) {
     if (base_url && *base_url) { C.base = base_url; while (!C.base.empty() && C.base.back() == '/') C.base.pop_back(); }
-    if (const char* e = HDNET_DEVENV("HDSVC_URL")) if (*e) { C.base = e; while (!C.base.empty() && C.base.back() == '/') C.base.pop_back(); }
+    resolve_base_env();
     if (app_version && *app_version) C.app = app_version;
     if (build_hex && *build_hex) C.build = build_hex;
     if (data_dir && *data_dir) C.dir = data_dir;
     g_inited = false;      /* reload the account for the new address */
-    g_token.clear(); g_acct.registered = false;
+    g_acctLoaded = false;
+    g_acctExistedOnDisk = false;
+    g_acctBaseMismatch = false;
+    g_acctUnread = false;
+    g_token.clear();
+    memset(&g_acct, 0, sizeof g_acct);
     g_busyUntil = 0; g_updateRequired = false; g_queueRetryBody.clear(); g_friendsFails = 0;
     init_once();
 }
@@ -2240,11 +2328,25 @@ void hdsvc_shutdown(void) {
     clear_pending_after();
     g_keepAwakeActive.store(0, std::memory_order_release);
     if (g_inited && g_acct.registered) save_acct();
+    g_inited = false;
+    g_acctLoaded = false;
+    g_acctExistedOnDisk = false;
+    g_acctBaseMismatch = false;
+    g_acctUnread = false;
+    g_token.clear();
+    memset(&g_acct, 0, sizeof g_acct);
 }
 void hdsvc_set_match_active(bool on) {
     g_matchActive = on;
-    g_peekCount = 0; g_peekNext = 0;
-    if (!on) { w_room.next = 0; }
+    g_peekCount = 0;
+    if (on) {
+        sync_transport_match_id();
+        /* Give POST /v1/rooms/{code}/started a 3 s window to hand matchId over via NpNetMatchId() before falling back to K_ROOM_PEEK. */
+        g_peekNext = (!g_spectator && NpNetActive()) ? (nowms() + 3000u) : 0;
+    } else {
+        g_peekNext = 0;
+        w_room.next = 0;
+    }
     refresh_keep_awake();
 }
 bool hdsvc_prepare_transport(void) {
@@ -2255,14 +2357,15 @@ bool hdsvc_prepare_transport(void) {
 }
 const char* hdsvc_account_name(void) { return g_acct.name; }
 void hdsvc_account_options(int* relay_only, int* input_delay) {
+    if (!g_acctLoaded) load_acct_offline();
     if (relay_only) *relay_only = g_acct.relay_only ? 1 : 0;
     if (input_delay) *input_delay = g_acct.input_delay;
 }
 void hdsvc_set_region(int region) {
-    if (!g_inited) init_once();
+    if (!g_acctLoaded) load_acct_offline();
     g_acct.region = region_bits(region);
-    save_acct();
-    if (!g_acct.registered) return;
+    if (g_inited || g_acctExistedOnDisk) (void) save_acct();
+    if (!g_inited || !g_acct.registered) return;
     std::string b = "{"; bool f = true; kv_int(&b, "region", g_acct.region, &f); b += "}";
     op_add(OP_RELAY, "PUT", "/v1/me", b);
 }

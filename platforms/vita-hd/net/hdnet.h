@@ -95,7 +95,7 @@ typedef struct HdnetConfig {
     const char* name;     /* display name, up to 15 bytes UTF-8 */
     int max_players;      /* host: 2..4 (default 2) */
     int max_spectators;   /* host: 0..2 */
-    int delay;            /* 0 = Auto, else 1,2,3,4,6 (frames) */
+    int delay;            /* 0 = Auto, else 1..6 (frames) */
     int reconnect_ms;     /* 0 = 30000 */
     int transport;        /* HdnetTransportKind */
     int no_auth;          /* 1 = no datagram authentication on the direct paths (tests only; env HDNET_NOAUTH=1 does the same) */
@@ -167,7 +167,9 @@ typedef struct HdnetStats {
 void hdnet_stats(HdnetStats* out);
 
 /* ---- input delay ---------------------------------------------------------------------------------------------------- */
-void hdnet_set_delay(int setting); /* 0 auto, else 1,2,3,4,6; takes effect within a few frames (at an idle pad) */
+void hdnet_set_delay(int setting);        /* alias of hdnet_set_manual_delay (0 = Auto, 1..6 = fixed frames) */
+void hdnet_set_manual_delay(int frames);  /* 0 = Auto, 1..6 = fixed manual input delay (clamped); applies on next tick */
+int hdnet_get_manual_delay(void);         /* current manual delay setting: 0 = Auto, 1..6 = fixed */
 
 /* ---- chat (reliable channel, zero server cost) ---------------------------------------------------------------------- */
 int hdnet_chat_phrase(int id);          /* 0..15; 0 ok, <0 rate-limited / not connected */

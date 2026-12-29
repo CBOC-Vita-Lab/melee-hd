@@ -149,8 +149,8 @@ enum state_debug {
 extern void hsd_native_get_live_counts(uint32_t* out_mobj, uint32_t* out_pobj);
 extern uint32_t HSD_MObjNativeGetPendingCount(void);
 #ifdef __vita__
-/* vitaGL (platforms/vita-hd links it); VGL_MEM_VRAM = 0 is CDRAM, VGL_MEM_RAM = 1. */
-extern size_t vglMemFree(int type) __attribute__((weak));
+/* Backend-agnostic GPU pool free query (0 = CDRAM, 1 = RAM/LPDDR); implemented by vgx_host_gxm_hd.cpp / vgx_host_vita_hd.cpp. */
+extern size_t melee_vita_gpu_mem_free(int type) __attribute__((weak));
 #endif
 extern void core3_anim_get_stats(uint32_t* max_events, uint32_t* max_vec_free, uint32_t* spills, uint32_t* drops,
                                  uint32_t* batches) __attribute__((weak));
@@ -321,9 +321,9 @@ static void onExitDebugVsLoop(GameModeState* state)
         heap_free = (unsigned) (mi.fordblks / 1024);
 #endif
 #ifdef __vita__
-        if (vglMemFree != NULL) {
-            cdram_free = (unsigned) (vglMemFree(0) / 1024);
-            ram_free = (unsigned) (vglMemFree(1) / 1024);
+        if (melee_vita_gpu_mem_free != NULL) {
+            cdram_free = (unsigned) (melee_vita_gpu_mem_free(0) / 1024);
+            ram_free = (unsigned) (melee_vita_gpu_mem_free(1) / 1024);
         }
 #endif
         if (core3_anim_get_stats != NULL) {

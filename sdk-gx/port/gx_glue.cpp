@@ -177,6 +177,94 @@ Region* autoMap(uintptr_t p) {
 #endif
     return sLast;
 }
+// 4 KiB page bitmap over logical physical space (64 MiB -> 16384 pages = 2 KiB) tracking pages ever passed to port_host_to_phys.
+// Any freed block with no touched pages was never referenced by GX (e.g. audio / DVD / decode buffers) and needs no WaitFeIdle().
+constexpr uint32_t kGxTouchShift = 12u;
+constexpr uint32_t kGxTouchPages = kPhysLimit >> kGxTouchShift;
+static_assert((kGxTouchPages & 63u) == 0 && (kGxTouchPages >> 6) == 256u, "64 MiB / 4 KiB / 64 = 256 words");
+uint64_t sGxTouchedPages[kGxTouchPages >> 6];
+
+inline void MarkGxTouchedPhys(uint32_t phys) {
+    const uint32_t pg = phys >> kGxTouchShift;
+    if (pg < kGxTouchPages) {
+        const uint64_t bit = 1ull << (pg & 63u);
+        uint64_t& word = sGxTouchedPages[pg >> 6];
+        if (__builtin_expect((word & bit) == 0, 0)) word |= bit;
+    }
+}
+
+inline void MarkGxTouchedHost(const void* p) {
+    if (!p) return;
+    Region* r = find(reinterpret_cast<uintptr_t>(p));
+    if (r) MarkGxTouchedPhys(r->phys + static_cast<uint32_t>(reinterpret_cast<const uint8_t*>(p) - r->host));
+}
+
+bool RangeTouchedByGx(const void* p, size_t n) {
+    if (!p || !n) return false;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    const uintptr_t b = (a + n > a) ? (a + n) : ~uintptr_t(0);
+    for (int i = 0; i < sRegN; ++i) {
+        const uintptr_t rLo = reinterpret_cast<uintptr_t>(sReg[i].host);
+        const uintptr_t rHi = rLo + sReg[i].own;
+        if (b <= rLo || a >= rHi) continue;
+        const uintptr_t lo = a > rLo ? a : rLo;
+        const uintptr_t hi = b < rHi ? b : rHi;
+        const uint32_t physLo = sReg[i].phys + static_cast<uint32_t>(lo - rLo);
+        const uint32_t physHi = sReg[i].phys + static_cast<uint32_t>(hi - rLo);
+        const uint32_t pg0 = physLo >> kGxTouchShift;
+        uint32_t pg1 = (physHi - 1u) >> kGxTouchShift;
+        if (pg1 >= kGxTouchPages) pg1 = kGxTouchPages - 1u;
+        if (pg0 > pg1) continue;
+        const uint32_t w0 = pg0 >> 6, w1 = pg1 >> 6;
+        if (w0 == w1) {
+            const uint32_t cnt = pg1 - pg0 + 1u;
+            const uint64_t mask = (cnt == 64u) ? ~0ull : (((1ull << cnt) - 1ull) << (pg0 & 63u));
+            if (sGxTouchedPages[w0] & mask) return true;
+        } else {
+            if (sGxTouchedPages[w0] & (~0ull << (pg0 & 63u))) return true;
+            for (uint32_t w = w0 + 1u; w < w1; ++w) {
+                if (sGxTouchedPages[w]) return true;
+            }
+            const uint32_t tailBits = (pg1 & 63u) + 1u;
+            const uint64_t lastMask = (tailBits == 64u) ? ~0ull : ((1ull << tailBits) - 1ull);
+            if (sGxTouchedPages[w1] & lastMask) return true;
+        }
+    }
+    return false;
+}
+
+void ClearRangeTouchedByGx(const void* p, size_t n) {
+    if (!p || !n) return;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    const uintptr_t b = (a + n > a) ? (a + n) : ~uintptr_t(0);
+    for (int i = 0; i < sRegN; ++i) {
+        const uintptr_t rLo = reinterpret_cast<uintptr_t>(sReg[i].host);
+        const uintptr_t rHi = rLo + sReg[i].own;
+        if (b <= rLo || a >= rHi) continue;
+        const uintptr_t lo = a > rLo ? a : rLo;
+        const uintptr_t hi = b < rHi ? b : rHi;
+        const uint32_t physLo = sReg[i].phys + static_cast<uint32_t>(lo - rLo);
+        const uint32_t physHi = sReg[i].phys + static_cast<uint32_t>(hi - rLo);
+        // Only clear strictly interior 4 KiB pages so partial boundary pages shared with live neighbors stay conservative.
+        const uint32_t pg0 = (physLo + 4095u) >> kGxTouchShift;
+        uint32_t pg1Excl = physHi >> kGxTouchShift;
+        if (pg1Excl > kGxTouchPages) pg1Excl = kGxTouchPages;
+        if (pg0 >= pg1Excl) continue;
+        const uint32_t pg1 = pg1Excl - 1u;
+        const uint32_t w0 = pg0 >> 6, w1 = pg1 >> 6;
+        if (w0 == w1) {
+            const uint32_t cnt = pg1 - pg0 + 1u;
+            const uint64_t mask = (cnt == 64u) ? ~0ull : (((1ull << cnt) - 1ull) << (pg0 & 63u));
+            sGxTouchedPages[w0] &= ~mask;
+        } else {
+            sGxTouchedPages[w0] &= ~(~0ull << (pg0 & 63u));
+            for (uint32_t w = w0 + 1u; w < w1; ++w) sGxTouchedPages[w] = 0;
+            const uint32_t tailBits = (pg1 & 63u) + 1u;
+            const uint64_t lastMask = (tailBits == 64u) ? ~0ull : ((1ull << tailBits) - 1ull);
+            sGxTouchedPages[w1] &= ~lastMask;
+        }
+    }
+}
 } // namespace
 
 extern "C" uint32_t gxglue_add_region(void* host, uint32_t size) { return add(host, size, true); }
@@ -189,7 +277,9 @@ extern "C" uint32_t port_host_to_phys(const void* p) {
         std::fprintf(stderr, "gxglue: pointer %p given to GX is in no registered region (gxglue_add_region / auto_regions)\n", p);
         std::abort();
     }
-    return r->phys + static_cast<uint32_t>(reinterpret_cast<const uint8_t*>(p) - r->host);
+    const uint32_t phys = r->phys + static_cast<uint32_t>(reinterpret_cast<const uint8_t*>(p) - r->host);
+    MarkGxTouchedPhys(phys);
+    return phys;
 }
 extern "C" void* port_phys_to_host(uint32_t phys) {
     const int n = sRegPub.load(std::memory_order_acquire);
@@ -421,6 +511,7 @@ void KeepPicture(std::string* cap) {
 }
 
 extern "C" int melee_pace_target_hz(void) __attribute__((weak));   // platforms/vita-hd/src/pace.c: 30 when 30 FPS / Results / 3-core 30 Hz
+extern "C" bool pc_net_active(void) __attribute__((weak));         // platforms/vita-hd/net/hdnet_game.c: true during active lockstep netplay
 static std::atomic<int> sLowLatOverride{-1};                       // -1 = auto (flat menus / 30 Hz), 0 = force off, 1 = force on
 
 extern "C" void melee_gxglue_set_low_latency_depth(int low_lat) {
@@ -444,13 +535,18 @@ bool LowLatencyDepth() {
 }
 
 // Pictures between the two ends: at most `inFlight` (the one the back end draws and those waiting, the new one included). The pool of
-// frame buffers already bounds it (MELEE_VGX_QUEUE, default 3); flat menus and 30 Hz allow 2.  GXV_GLUE_DEPTH=2..8 (default 0: not set)
-// bounds 60 Hz play too: less standing input lag when the back end is the slower end, less slack for its spikes.
+// frame buffers already bounds it (MELEE_VGX_QUEUE, default 3); flat menus, 30 Hz, and active netplay (v1.2) cap to 2 to remove 1 frame
+// (+16.7 ms) of standing render-pipeline lag while preserving FE/BE overlap.  GXV_GLUE_DEPTH=2..7 (default 0: not set) overrides 60 Hz play.
 uint32_t DepthCap(bool lowLat) {
     static port::AbKnob k("GXV_GLUE_DEPTH", 0); // (front end thread only)
     const int v = k.get();
-    const uint32_t cap = v >= 2 && v < static_cast<int>(kJobRing) ? static_cast<uint32_t>(v) : kJobRing;
-    return lowLat && cap > 2u ? 2u : cap;
+    if (v >= 2 && v < static_cast<int>(kJobRing)) {
+        const uint32_t cap = static_cast<uint32_t>(v);
+        return lowLat && cap > 2u ? 2u : cap;
+    }
+    if (lowLat) return 2u;
+    if (pc_net_active && pc_net_active()) return 2u;
+    return kJobRing;
 }
 
 #if !defined(MELEE_VITA_RELEASE)
@@ -1181,10 +1277,12 @@ extern "C" void gxglue_picture_tag(uint32_t* flags, void** ptr) {
 // place in the stream (it must not re-validate an entry after the free); a big block (an archive, a scene's data) waits for the parser instead.
 extern "C" void gxglue_notify_free(const void* p, size_t n) {
     if (!Threaded() || !OnGameThread()) { gxglue_notify_write(p, n); return; }
+    if (!RangeTouchedByGx(p, n)) return;  // never referenced by GX (e.g. audio / DVD / decode buffer): no WaitFeIdle() or stream marker needed
     if (n >= (256u << 10)) {
         __PortGXFifoFlush();
         WaitFeIdle();
         gxglue_notify_write(p, n);
+        ClearRangeTouchedByGx(p, n);
         return;
     }
     {
@@ -1201,6 +1299,10 @@ extern "C" void gxglue_notify_free(const void* p, size_t n) {
 }
 extern "C" void gxglue_prewarm_texture(const gxglue_texture* t) {
     if (!t || !t->image) return;
+    if (OnGameThread()) {
+        MarkGxTouchedHost(t->image);
+        MarkGxTouchedHost(t->tlut);
+    }
     {
         std::unique_lock<port::LwMutex> lk(sMtx);
         sTexQ.push_back(*t);
@@ -1289,6 +1391,11 @@ extern "C" int gxglue_init(const gxglue_config* cfg) {
     const char* aqEnv = std::getenv("GXV_AUTOQ");
     const bool autoqOn = aqEnv && std::atoi(aqEnv) == 1;
     if ((c.render_width > 0 && c.render_height > 0) || autoqOn) MeleeGfxDefaults();
+#ifdef MELEE_HD_BACKEND_GXM
+    // Direct-GXM: default vertex arena floor to 2 MiB instead of Galaxy's 6 MiB (reclaiming ~16 MiB heap while
+    // still growing softly via VtxTryRoom if ever exceeded; explicit GXV_ARENA_KIB env/config still overrides).
+    setenv("GXV_ARENA_KIB", "2048", 0);
+#endif
     sAuto = c.auto_regions != 0;
     gDump.store(std::getenv("GXGLUE_DUMP") != nullptr ? 1 : 0, std::memory_order_relaxed);
     sGuestBanks = !c.hash_always;
@@ -1304,7 +1411,11 @@ extern "C" int gxglue_init(const gxglue_config* cfg) {
         sRenderW = c.render_width;
         sRenderH = c.render_height;
         const vgx::arena::Floors& floors = vgx::arena::Get();
+#ifdef MELEE_HD_BACKEND_GXM
+        long depth = 2;   // Direct-GXM: 2 frame buffers save heap + 1 frame standing latency while keeping FE/BE overlap
+#else
         long depth = 3;   // (console: 3 frame buffers 25.6 fps vs 2 24.4, Fountain 4P with the finisher on the fourth core)
+#endif
         if (const char* e = std::getenv("MELEE_VGX_QUEUE")) if (*e) depth = std::strtol(e, nullptr, 0);
         if (depth < 1) depth = 1;
         if (depth > 6) depth = 6;

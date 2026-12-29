@@ -71,9 +71,12 @@ struct OnlineConfig {
     // (the service's host_slot) and for a path to it, before the link counts as lost (onLost). 0 = Strikers' behaviour (lost at once).
     uint32_t hostMigrationWaitMs;
     bool keepRoom;                  // Melee HD: stopping does not leave the service's room (the menus own it)
+    bool ioThread;                  // Melee HD 1.2: run OnlineNet::Tick() on a dedicated I/O worker thread (2-4 ms cadence, off Core 0)
+    uint32_t ioPollMs;              // dedicated I/O worker thread poll interval in ms (default 2, clamped 1..10)
+    bool portMap;                   // Melee HD 1.2: asynchronously map the local UDP port via UPnP IGD + NAT-PMP/PCP on startup
     OnlineConfig() : port(kDefaultPort), signalPollMs(100), udp(0), signal(0), nStunAddrs(0), forceTryLocal(false), resolveLimitMs(8000), roomLimitMs(15000),
           hostWaitLimitMs(600000), rebuildLimitMs(45000), statsLogMs(5000), refreshMs(20000), honorSteer(true), relayEnabled(true), relayOnly(false), nTurnAddrs(0), relayLimitMs(20000), relayWaitMs(28000), maxPacketsPerPump(64), onLost(0), onLostCtx(0), onNotice(0), onNoticeCtx(0),
-          topology(TOPOLOGY_STAR), onPeerLost(0), onPeerLostCtx(0), hostMigrationWaitMs(30000), keepRoom(false) {
+          topology(TOPOLOGY_STAR), onPeerLost(0), onPeerLostCtx(0), hostMigrationWaitMs(30000), keepRoom(false), ioThread(false), ioPollMs(2), portMap(false) {
         stun[0] = 0;
     }
 };
@@ -137,14 +140,22 @@ public:
     bool Start(const OnlineConfig& config, const char* invite, const char* playerName);
     // Leaves the room, tells the members, closes the socket.
     void Stop();
-    void SetLeaveSummary(const char* json) { if (signal_) signal_->SetLeaveSummary(json); }   // beta diagnostics: before Stop()
+    void SetLeaveSummary(const char* json);   // beta diagnostics: before Stop()
     void Tick();
+    bool IoThreadRunning() const;
 
-    Phase GetPhase() const { return phase_; }
+    Phase GetPhase() const;
     void GetInfo(OnlineInfo* info) const;
     uint32_t MyVip() const;
-    int MySlot() const { return mySlot_; }
+    int MySlot() const;
     uint32_t MemberVip(int slot) const;   // the vip the room gave that member while a path to it exists, else 0
+    // Thread-safe room/member accessors (safe while the dedicated I/O worker thread is running).
+    bool SlotInfo(int slot, uint32_t* vip, char* name, int cap, int* connected) const;
+    int CurrentHostSlot() const;
+    bool MemberCode(int slot, uint32_t* vip, char* out, int cap) const;
+    bool MemberLabel(int slot, uint32_t* vip, char* out, int cap) const;
+    bool MatchId(char* out, size_t cap) const;
+    Addr MemberMapped(int slot) const;
 
     // ---- the VLink backend ----------------------------------------------------------------------------------------------
     // Unicast to a member slot, or every connected member (slot < 0). Bytes accepted (silently dropped when nobody is reachable: UDP).
@@ -174,13 +185,25 @@ public:
 
 private:
     struct Resolver;
+    struct IoState;
+    struct PortMapper;
+    struct DeferredCallbacks;
+    void TickLocked(DeferredCallbacks* cb);
+    void FireCallbacks(const DeferredCallbacks& cb);
+    void OnLinkLostLocked(const char* why);
+    void SetMappedCandidateLocked(const Addr& a);
+    void StartIoWorker();
+    void StopIoWorker();
+    void StartPortMapLocked();
+    void StepPortMapLocked(uint64_t now);
+    void StopPortMapLocked();
     void BeginStun();
     bool StartStunResolve(const char* list);
     bool TryStunFallback();
     void CheckResolver();
     void PumpSocket();
     void PublishIfReady();
-    void SyncMembers();
+    void SyncMembers(DeferredCallbacks* cb);
     void UpdatePhase();
     void CloseSocket();
     void Fail(const char* why);
@@ -202,12 +225,15 @@ private:
     void ReleaseRelay();
     void AbandonTurnResolve();
     bool AnyLinkUp() const;
-    void SignalingLost(const char* why);
+    void SignalingLost(const char* why, DeferredCallbacks* cb);
     // Galaxy: topology (star) and per-member loss
     bool TopologyPeer(int slot, int mySlot) const;   // does this console make a path to that member?
-    void ReportPeerLost(int slot, const char* why);
+    void ReportPeerLost(int slot, const char* why, DeferredCallbacks* cb);
     int HostSlot() const;                            // the room's host now (host migration), else the last one known
     bool MigrationPossible() const;                  // a star guest lost its host: may another member take over?
+
+    IoState* io_;
+    PortMapper* portMap_;
 
     OnlineConfig cfg_;
     Env env_;

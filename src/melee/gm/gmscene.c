@@ -37,6 +37,7 @@
 #include <sysdolphin/baselib/matrk.h>
 #include <sysdolphin/baselib/sobjlib.h>
 #ifdef TARGET_PC
+#include <melee/cm/camera.h>
 #include <melee/mn/mntouch.h>
 #endif
 
@@ -262,6 +263,9 @@ void gm_801A4BD4(void)
     HSD_SObjLib_803A44A4();
     gobj_init_data.unk_2 = &gm_80479D58.unk_10.unk_28;
     HSD_GObjInit(&gobj_init_data);
+#ifdef TARGET_PC
+    Camera_ClearGObj();
+#endif
     hsd_80392474();
     un_802FF78C();
     gm_804D672C = GObj_Create(14, 0, 0);
@@ -520,8 +524,9 @@ void gm_801A4D34(void (*on_frame)(void), GameSceneInfo* info)
 
 #ifdef TARGET_PC
     s_scene_kind = info == NULL ? -1 : (int) info->scene_kind;
+    /* v1.2 Direct-GXM: let menu_cadence auto-measure Title & Stage Select at 60 FPS (auto-falls back to 30 if frames miss). */
     pc_bootui_scene(info == NULL ? 0 : (info->scene_kind == GS_VS || info->scene_kind == GS_SUDDEN_DEATH || info->scene_kind == GS_TRAINING ||
-                                        info->scene_kind == GS_CAMERA_VS) ? 1 : (info->scene_kind == GS_TITLE || info->scene_kind == GS_SSS) ? 2 : 0);
+                                        info->scene_kind == GS_CAMERA_VS) ? 1 : 0);
 #endif
     {
         extern void gmDrawPrep_Init(void);

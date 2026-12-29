@@ -32,6 +32,7 @@
 #include <melee/gm/types.h>
 #include <melee/lb/lbaudio_ax.h>
 #include <pc/hdset.h>
+#include <sysdolphin/baselib/controller.h>
 #include <sysdolphin/baselib/displayfunc.h>
 #include <sysdolphin/baselib/gobj.h>
 #include <sysdolphin/baselib/gobjgxlink.h>
@@ -60,6 +61,8 @@ extern bool melee_vita_pad_ext_buttons_seen(void) __attribute__((weak)); /* pad.
 extern int melee_vita_pad_take_notice(void) __attribute__((weak));       /* pad.c: one-time menu message (1 first launch, 2 boot reset) */
 extern void melee_vita_pad_stop_all_rumble(void) __attribute__((weak));  /* pad.c: no DS3/DS4 motor left running under the page */
 extern int melee_vita_pad_menu_layout_active(void) __attribute__((weak)); /* pad.c: handheld fixed menu buttons active */
+extern uint32_t melee_vita_pad_raw_buttons_held_port(int port) __attribute__((weak)); /* pad.c: physical L/R chord even if a shield is unbound/analog-only */
+extern uint32_t melee_vita_pad_button_mask(int physical_button) __attribute__((weak));
 
 static bool pauseSelectTriggered(int port)
 {
@@ -113,10 +116,10 @@ const char* mnHdSet_Notice(void)
 #define C_INK RGBA(0x08, 0x0C, 0x24, 0xFF)
 
 enum { A_LEFT, A_CENTER, A_RIGHT, A_COUNT };
-#define POOL_L 40
-#define POOL_C 40
-#define POOL_R 24
-#define MAX_PRIMS 160
+#define POOL_L 48
+#define POOL_C 48
+#define POOL_R 32
+#define MAX_PRIMS 320
 
 typedef struct Slot {
     int entry;
@@ -126,12 +129,12 @@ typedef struct Slot {
     GXColor col;
 } Slot;
 
-typedef enum PrimKind { P_RECT, P_PANEL, P_DISC, P_QUAD, P_LINE, P_GRID, P_TRI } PrimKind;
+typedef enum PrimKind { P_RECT, P_PANEL, P_DISC, P_QUAD, P_LINE, P_GRID, P_TRI, P_RING } PrimKind;
 typedef struct Prim {
     u8 kind;
-    float a, b, c, d; /* RECT/PANEL: x y w h; DISC: cx cy r; QUAD: x y w h; LINE: x0 y0 x1 y1; TRI: cx cy and the vector to the tip */
-    float e;          /* PANEL: chamfer; QUAD: skew; LINE: width */
-    float bw;         /* PANEL: border width */
+    float a, b, c, d; /* RECT/PANEL: x y w h; DISC: cx cy r; QUAD: x y w h; LINE: x0 y0 x1 y1; TRI: cx cy tip; RING: cx cy r segs */
+    float e;          /* PANEL: chamfer; QUAD: skew; LINE/RING: width */
+    float bw;         /* PANEL: border width; RING: start angle (radians) */
     GXColor c0, c1;
 } Prim;
 
@@ -217,6 +220,13 @@ static void ui_arrow(float cx, float cy, float tx, float ty, GXColor c)
 {
     Prim* p = newPrim(P_TRI);
     if (p) { p->a = cx; p->b = cy; p->c = tx; p->d = ty; p->c0 = c; }
+}
+
+/* closed polygon outline (circle/octagon) centred on (cx, cy) with radius r and `segs` edges */
+static void ui_ring(float cx, float cy, float r, int segs, float w, float rot, GXColor c)
+{
+    Prim* p = newPrim(P_RING);
+    if (p) { p->a = cx; p->b = cy; p->c = r; p->d = (float) segs; p->e = w; p->bw = rot; p->c0 = c; }
 }
 
 #define NV(x, y, c) do { GXPosition2f32((x), -(y)); GXColor4u8((c).r, (c).g, (c).b, (c).a); } while (0)
@@ -313,6 +323,26 @@ static void drawPrims(UNUSED HSD_GObj* gobj, int pass)
             NV(p->c + nx, p->d + ny, p->c0);
             NV(p->c - nx, p->d - ny, p->c0);
             NV(p->a - nx, p->b - ny, p->c0);
+            GXEnd();
+            break;
+        }
+        case P_RING: {
+            int segs = (int) p->d;
+            float hw = p->e * 0.5f;
+            float r_in = p->c - hw, r_out = p->c + hw;
+            if (segs < 3 || p->c < 0.5f) break;
+            if (r_in < 0.0f) r_in = 0.0f;
+            GXBegin(0x80, 0, (u16) (4 * segs));
+            for (k = 0; k < segs; k++) {
+                float a0 = p->bw + (float) k * 6.2831853f / (float) segs;
+                float a1 = p->bw + (float) (k + 1) * 6.2831853f / (float) segs;
+                float c0 = cosf(a0), s0 = sinf(a0);
+                float c1 = cosf(a1), s1 = sinf(a1);
+                NV(p->a + r_out * c0, p->b + r_out * s0, p->c0);
+                NV(p->a + r_out * c1, p->b + r_out * s1, p->c0);
+                NV(p->a + r_in * c1, p->b + r_in * s1, p->c0);
+                NV(p->a + r_in * c0, p->b + r_in * s0, p->c0);
+            }
             GXEnd();
             break;
         }
@@ -435,13 +465,13 @@ static void hdsetPrompts(const char* tmpl)
 }
 
 /* ---- the page ------------------------------------------------------------- */
-typedef enum RowKind { RK_CHOICE, RK_SCALE, RK_TOGGLE, RK_RESTORE, RK_ACTION } RowKind;
+typedef enum RowKind { RK_CHOICE, RK_SCALE, RK_TOGGLE, RK_RESTORE, RK_ACTION, RK_RESTART } RowKind;
 
 typedef struct Row {
     const char* label;
     const char* desc;
     RowKind kind;
-    int id;                    /* HdSetId; -2 restore, -3 opens the button layout */
+    int id;                    /* HdSetId; -2 restore, -3 opens the button layout, -4 apply & restart */
     int lo, hi;                /* value range */
     const char* const* names;  /* CHOICE / TOGGLE: name of value (v - lo) */
     bool restart;              /* read at the next start */
@@ -461,6 +491,18 @@ static const char* const n_zoom[] = {
     "85% (WIDE)", "90%", "95%", "100% (DEFAULT)", "105%", "110%",
     "115%", "120% (CLOSE)", "125%", "130%", "135% (CLOSEST)"
 };
+static const char* const n_curve[] = { "LINEAR", "SMOOTH", "PRECISE", "FINE" };
+static const char* const n_diag[] = { "OFF", "SHIELD DROP", "SD + WAVEDASH" };
+static const char* const n_rstick[] = { "SMASH", "TILT" };
+static const char* const n_tmode[] = { "ANALOG+CLICK", "DIGITAL ONLY", "ANALOG ONLY" };
+static const char* const n_tclick[] = {
+    "120", "125", "130", "135", "140", "145", "150", "155", "160", "165", "170", "175 (DEF)",
+    "180", "185", "190", "195", "200", "205", "210", "215", "220", "225", "230", "235", "240"
+};
+static const char* const n_rear[] = { "FAST 1F", "BALANCED 2F", "SAFE 3F" };
+static const char* const n_extpad[] = { "AUTO", "MIRROR P1", "OWN PLAYERS" };
+static const char* const n_delay[] = { "AUTO", "1 FRAME", "2 FRAMES", "3 FRAMES", "4 FRAMES", "5 FRAMES", "6 FRAMES" };
+static const char* const n_sjgrab[] = { "OFF", "GRAB", "JC GRAB" };
 
 #define R_RESTORE { "RESTORE DEFAULTS", "Puts every setting on this page back to its default.", RK_RESTORE, -2, 0, 0, NULL, false, false }
 
@@ -473,6 +515,7 @@ static const Row rows_display[] = {
     { "ANTI-ALIASING", "Smooths edges. 2X is the default, 4X is heavier.", RK_CHOICE, HDS_MSAA, 0, 2, n_aa, true, false },
     { "TEXTURE SHARPNESS", "Keeps floors and walls sharp at a slant.", RK_CHOICE, HDS_ANISO, 1, 2, n_aniso, true, false },
     { "FRAME-TIME DISPLAY", "Shows the frame rate and frame time.", RK_TOGGLE, HDS_FRAMETIME, 0, 1, n_onoff, false, false },
+    { "APPLY & RESTART", "Saves display settings and restarts the game now.", RK_RESTART, -4, 0, 0, NULL, false, true },
     R_RESTORE,
 };
 static const Row rows_audio[] = {
@@ -484,17 +527,30 @@ static const Row rows_gameplay[] = {
     { "UNLOCK ALL", "Unlock all fighters, stages, modes & Event Matches.", RK_TOGGLE, HDS_UNLOCK_ALL, 0, 1, n_onoff, false, false },
     { "FROZEN STADIUM", "Pokemon Stadium stops changing shape.", RK_TOGGLE, HDS_FROZEN_STADIUM, 0, 1, n_onoff, false, false },
     { "RIGHT STICK IN 1P", "The right stick smashes in 1P modes, as it does in Vs.", RK_TOGGLE, HDS_CSTICK_1P, 0, 1, n_onoff, false, false },
+    { "ONLINE DELAY", "Manual input delay for online matches. Auto adapts to ping.", RK_CHOICE, HDS_ONLINE_DELAY, 0, 6, n_delay, false, false },
+    { "LOW-LAG QUEUE DRAIN", "Drains stale queued frames to minimize input latency.", RK_TOGGLE, HDS_LOW_LAG_DRAIN, 0, 1, n_onoff, false, false },
     R_RESTORE,
 };
 static const Row rows_controls[] = {
     { "BUTTON LAYOUT", "See and change which button does what.", RK_ACTION, -3, 0, 0, NULL, false, false },
+    { "TAP JUMP", "Tilt Left Stick up to jump. Offline only (always ON online).", RK_TOGGLE, HDS_TAP_JUMP, 0, 1, n_onoff, false, false },
+    { "RIGHT STICK", "Ground right stick: Smash or Tilt (air is always aerials). Offline only.", RK_CHOICE, HDS_RSTICK_MODE, 0, 1, n_rstick, false, false },
+    { "SHIELD+JUMP GRAB", "Press L/R + X/Y together to Grab (or 1f JC Grab). Keeps wavedash & OOS jump.", RK_CHOICE, HDS_SHIELD_JUMP_GRAB, 0, 2, n_sjgrab, false, false },
     { "STICK RANGE", "Melee: a GameCube stick's range. Full: the raw stick.", RK_CHOICE, HDS_STICK_MAP, 0, 1, n_map, false, false },
     { "STICK DEAD ZONE", "How far the stick moves before it counts.", RK_SCALE, HDS_DEADZONE, 1, 10, NULL, false, false },
     { "STICK REACH", "Lower means a full throw needs less travel.", RK_SCALE, HDS_REACH, 1, 10, NULL, false, false },
+    { "STICK CURVE", "Response curve for walks and tilts. Linear is standard.", RK_CHOICE, HDS_STICK_CURVE, 0, 3, n_curve, false, false },
     { "STICK GATE", "Round: full range at every angle. Octagon: GameCube notches.", RK_CHOICE, HDS_GATE, 0, 1, n_gate, false, false },
     { "CARDINAL SNAP", "Pulls near-straight stick angles onto the axis. 0 is off.", RK_SCALE, HDS_NOTCH, 0, 10, NULL, false, false },
+    { "DIAGONAL NOTCHES", "Assists GameCube diagonal angles for shield drop and wavedash.", RK_CHOICE, HDS_DIAG_NOTCH, 0, 2, n_diag, false, false },
     { "SNAPBACK FILTER", "Ignores the weak bounce after a stick release.", RK_CHOICE, HDS_SNAPBACK, 0, 2, n_snap, false, false },
+    { "C-STICK DEAD ZONE", "How far the Right Stick moves before it counts.", RK_SCALE, HDS_CSTICK_DEADZONE, 1, 10, NULL, false, false },
+    { "C-STICK REACH", "Lower means a full Right Stick throw needs less travel.", RK_SCALE, HDS_CSTICK_REACH, 1, 10, NULL, false, false },
+    { "TRIGGER MODE", "How analog L2/R2 triggers split light shield and hard press.", RK_CHOICE, HDS_TRIGGER_MODE, 0, 2, n_tmode, false, false },
+    { "TRIGGER CLICK", "Analog depth (120-240) where L2/R2 hard press clicks.", RK_CHOICE, HDS_TRIGGER_CLICK, 0, 24, n_tclick, false, false },
     { "LIGHT SHIELD", "How hard the Light Shield button presses.", RK_SCALE, HDS_LIGHTSHIELD, 1, 10, NULL, false, false },
+    { "REAR TOUCH SPEED", "Debounce frames for handheld rear touch bindings.", RK_CHOICE, HDS_REAR_SPEED, 0, 2, n_rear, false, true },
+    { "EXTRA CONTROLLERS", "How paired Bluetooth pads act on handheld (mirror P1 or P2-P4).", RK_CHOICE, HDS_EXTRA_PADS, 0, 2, n_extpad, false, true },
     { "TOUCH IN MENUS", "Tap menus, fighters and stages. Matches use buttons only.", RK_TOGGLE, HDS_TOUCH, 0, 1, n_onoff, false, true },
     { "VIBRATION", "Controller vibration strength. 0 is off.", RK_SCALE, HDS_RUMBLE, 0, 10, NULL, false, true },
     R_RESTORE,
@@ -517,22 +573,32 @@ static const Page pages[] = {
 
 typedef enum Screen { SCR_PAGE, SCR_LAYOUT } Screen;
 static int screen, page_sel, row_sel, row_top;
-static int vis[16], nvis; /* row indices of the current page that are listed (hidden ones skipped) */
+static int vis[32], nvis; /* row indices of the current page that are listed (hidden ones skipped) */
 static bool restore_arm;     /* 2-step confirm for RESTORE DEFAULTS on all tabs */
+static bool restart_arm;     /* 2-step confirm for APPLY & RESTART */
+static const char* restart_msg; /* temporary host note when restart isn't supported */
 static bool pause_map_dirty; /* remapped while paused -> re-patch GmPause button plates on close */
 
-/* Handheld: L2/R2/L3/R3 exist only on an external DS3/DS4 (plugin) that has reported them. */
+/* Handheld: L2/R2/L3/R3 exist only on an external DS3/DS4 (plugin) that has reported them.
+ * D-pad slots (16..19) and 4-zone rear touch (12..15) follow hdset_map_phys_count(). */
 static bool physUsableOnDevice(int ph, bool pstv)
 {
-    if (ph < 0 || ph >= 14) return false;
+    int const nphys = hdset_map_phys_count();
+    if (ph < 0 || ph >= nphys) return false;
+    if (ph >= 16) return true; /* D-pad slots */
     if (pstv) return ph < 12;
-    return ph < 8 || ph >= 12 || (melee_vita_pad_ext_buttons_seen != NULL && melee_vita_pad_ext_buttons_seen());
+    if (ph >= 12) return ph < (nphys >= 16 ? 16 : 14);
+    return ph < 8 || hdset_ext_pad_active();
 }
 
 /* Restore Defaults never turns Unlock All off: it is a one-time choice about the save, not a page setting to undo. */
 static bool restoreSkips(int id) { return id == HDS_UNLOCK_ALL; }
 
-static bool rowAvailable(const Row* r) { return r->kind == RK_RESTORE || r->kind == RK_ACTION || (r->id >= 0 && hdset_available((HdSetId) r->id)); }
+static bool rowAvailable(const Row* r)
+{
+    if (r->kind == RK_RESTART) return hdset_needs_restart();
+    return r->kind == RK_RESTORE || r->kind == RK_ACTION || (r->id >= 0 && hdset_available((HdSetId) r->id));
+}
 static bool in_match; /* the page is the pause-screen overlay of a running offline match */
 /* In a match the sim-side rows (everything under GAMEPLAY, and the widescreen camera) belong to the Options menu: changing them would change the sim. */
 static bool matchOnly(int id)
@@ -542,25 +608,66 @@ static bool matchOnly(int id)
 static bool idLocked(int id) { return id >= 0 && (hdset_locked((HdSetId) id) || matchOnly(id)); }
 static bool rowLocked(const Row* r) { return idLocked(r->id); }
 static bool lowLatencyForcedOff(int id) { return (id == HDS_MSAA || id == HDS_EDGE) && hdset_get(HDS_PERF_MODE) == 2; }
+static bool edgeBlockedByMsaa(int id) { return id == HDS_EDGE && !lowLatencyForcedOff(id) && hdset_edge_blocked_by_msaa(); }
 static bool stickFullDisabled(int id)
 {
-    return (id == HDS_DEADZONE || id == HDS_REACH || id == HDS_GATE || id == HDS_NOTCH || id == HDS_SNAPBACK) &&
+    return (id == HDS_DEADZONE || id == HDS_REACH || id == HDS_STICK_CURVE || id == HDS_GATE ||
+            id == HDS_NOTCH || id == HDS_DIAG_NOTCH || id == HDS_SNAPBACK ||
+            id == HDS_CSTICK_DEADZONE || id == HDS_CSTICK_REACH) &&
            hdset_get(HDS_STICK_MAP) == 0;
+}
+static bool triggerClickDisabled(int id)
+{
+    int m = hdset_get(HDS_TRIGGER_MODE);
+    return id == HDS_TRIGGER_CLICK && (m == 1 || m == 2);
 }
 static bool lightShieldUnbound(int id)
 {
     if (id != HDS_LIGHTSHIELD) return false;
     return !physUsableOnDevice(hdset_map_get(8), hdset_is_pstv());
 }
-static bool rowDisabled(const Row* r) { return rowLocked(r) || lowLatencyForcedOff(r->id) || stickFullDisabled(r->id) || lightShieldUnbound(r->id); }
+static bool rowDisabled(const Row* r)
+{
+    return rowLocked(r) || lowLatencyForcedOff(r->id) || edgeBlockedByMsaa(r->id) || stickFullDisabled(r->id) ||
+           triggerClickDisabled(r->id) || lightShieldUnbound(r->id);
+}
+
+static bool rowShowsVisualizer(int id)
+{
+    switch (id) {
+    case HDS_STICK_MAP:
+    case HDS_DEADZONE:
+    case HDS_REACH:
+    case HDS_STICK_CURVE:
+    case HDS_GATE:
+    case HDS_NOTCH:
+    case HDS_DIAG_NOTCH:
+    case HDS_SNAPBACK:
+    case HDS_CSTICK_DEADZONE:
+    case HDS_CSTICK_REACH:
+    case HDS_RSTICK_MODE:
+    case HDS_TRIGGER_MODE:
+    case HDS_TRIGGER_CLICK:
+    case HDS_LIGHTSHIELD:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool rowUsesRightStick(int id)
+{
+    return id == HDS_CSTICK_DEADZONE || id == HDS_CSTICK_REACH || id == HDS_RSTICK_MODE;
+}
 
 static void listRows(const Page* pg)
 {
     int i;
     nvis = 0;
-    for (i = 0; i < pg->count; i++)
+    for (i = 0; i < pg->count && nvis < (int) (sizeof vis / sizeof vis[0]); i++)
         if (!(pg->rows[i].hide_unavail && !rowAvailable(&pg->rows[i]))) vis[nvis++] = i;
     if (row_sel >= nvis) row_sel = nvis - 1;
+    if (row_sel < 0) row_sel = 0;
 }
 
 /* The help line: a few rows describe the choice that is set, one short line each. */
@@ -568,7 +675,7 @@ static const char* rowDesc(const Row* r)
 {
     static const char* const perf[] = { "Full 960x544 with your picture settings. Recommended.", "Every effect on, 4X unless you pick a level. Heavier.",
                                         "Least input lag. Anti-aliasing and Edge Smoothing off." };
-    static const char* const fps[] = { "60 with CapUnlocker and 500 MHz, otherwise a steady 30.", "Always aims for 60.", "A steady 30. The game runs at full speed." };
+    static const char* const fps[] = { "60 FPS when steady; smooth 30 in heavy scenes on stock clocks.", "Always aims for 60.", "A steady 30. The game runs at full speed." };
     if (r->id == HDS_PERF_MODE) return perf[hdset_get(HDS_PERF_MODE) % 3];
     if (r->id == HDS_FRAME_RATE) return fps[hdset_get(HDS_FRAME_RATE) % 3];
     return r->desc;
@@ -576,7 +683,7 @@ static const char* rowDesc(const Row* r)
 
 static int rowGet(const Row* r) { return r->id >= 0 ? hdset_get((HdSetId) r->id) : r->lo; }
 
-/* one value step: toggles and choices wrap, scales and camera zoom stop at their ends on Left/Right */
+/* one value step: toggles and choices wrap, scales, camera zoom and trigger click stop at their ends on Left/Right */
 static bool rowStep(const Row* r, int dir, bool wrap)
 {
     int v, n;
@@ -584,7 +691,7 @@ static bool rowStep(const Row* r, int dir, bool wrap)
     if (r->id < 0 || !rowAvailable(r) || rowDisabled(r)) return false;
     v = rowGet(r);
     n = v + dir;
-    clamp_ends = (r->kind == RK_SCALE) || (r->id == HDS_CAMERA_ZOOM);
+    clamp_ends = (r->kind == RK_SCALE) || (r->id == HDS_CAMERA_ZOOM) || (r->id == HDS_TRIGGER_CLICK);
     if (n < r->lo) n = wrap || !clamp_ends ? r->hi : r->lo;
     if (n > r->hi) n = wrap || !clamp_ends ? r->lo : r->hi;
     if (n == v) return false;
@@ -594,6 +701,7 @@ static bool rowStep(const Row* r, int dir, bool wrap)
 
 #define SCR_L 40.0f
 #define SCR_W 560.0f
+#define VIZ_LIST_W 342.0f
 #define ROW_Y0 124.0f
 #define ROW_DY 44.0f
 
@@ -670,39 +778,217 @@ static void tabs(void)
     ui_text(A_CENTER, 574, midY(92, 0.66f), 0.66f, C_WHITE, "%s", b);
 }
 
-static void drawValue(const Row* r, float y, bool sel)
+static void drawValue(const Row* r, float y, bool sel, float row_w, bool compact)
 {
     bool avail = rowAvailable(r), locked = rowLocked(r);
-    bool forcedOff = lowLatencyForcedOff(r->id), stickOff = stickFullDisabled(r->id);
+    bool forcedOff = lowLatencyForcedOff(r->id), edgeMsaaOff = edgeBlockedByMsaa(r->id);
+    bool stickOff = stickFullDisabled(r->id);
+    bool clickOff = triggerClickDisabled(r->id);
     bool lsUnbound = lightShieldUnbound(r->id);
-    bool dis = locked || forcedOff || stickOff || lsUnbound;
+    bool dis = locked || forcedOff || edgeMsaaOff || stickOff || clickOff || lsUnbound;
     int v = rowGet(r);
     GXColor dim = sel ? (GXColor) C_DIMSEL : (GXColor) C_DIM;
     GXColor tc = !avail || dis ? dim : sel ? (GXColor) C_DARK : (GXColor) C_WHITE;
-    float rx = SCR_R - 22.0f;
-    if (r->kind == RK_RESTORE) return;
-    if (r->kind == RK_ACTION) { ui_text(A_RIGHT, rx, midY(y + 18, 0.5f), 0.5f, sel ? (GXColor) C_DARK : (GXColor) C_WHITE, "OPEN"); return; }
-    if (!avail) { ui_text(A_RIGHT, rx, midY(y + 18, 0.46f), 0.46f, dim, "NOT AVAILABLE"); return; }
-    if (forcedOff) { ui_text(A_RIGHT, rx, midY(y + 18, 0.46f), 0.46f, dim, "FORCED OFF"); return; }
-    if (lsUnbound) { ui_text(A_RIGHT, rx, midY(y + 18, 0.44f), 0.44f, dim, "BIND A BUTTON FIRST"); return; }
+    float rx = SCR_L + row_w - (compact ? 18.0f : 22.0f);
+    float vsc = compact ? 0.40f : 0.50f;
+    if (r->kind == RK_RESTORE || r->kind == RK_RESTART) return;
+    if (r->kind == RK_ACTION) { ui_text(A_RIGHT, rx, midY(y + 18, vsc), vsc, sel ? (GXColor) C_DARK : (GXColor) C_WHITE, "OPEN"); return; }
+    if (!avail) { ui_text(A_RIGHT, rx, midY(y + 18, compact ? 0.38f : 0.46f), compact ? 0.38f : 0.46f, dim, "NOT AVAILABLE"); return; }
+    if (forcedOff) { ui_text(A_RIGHT, rx, midY(y + 18, compact ? 0.38f : 0.46f), compact ? 0.38f : 0.46f, dim, "FORCED OFF"); return; }
+    if (edgeMsaaOff) { ui_text(A_RIGHT, rx, midY(y + 18, compact ? 0.38f : 0.46f), compact ? 0.38f : 0.46f, dim, "OFF (MSAA)"); return; }
+    if (clickOff) { ui_text(A_RIGHT, rx, midY(y + 18, compact ? 0.38f : 0.46f), compact ? 0.38f : 0.46f, dim, hdset_get(HDS_TRIGGER_MODE) == 1 ? "DIGITAL ONLY" : "ANALOG ONLY"); return; }
+    if (lsUnbound) { ui_text(A_RIGHT, rx, midY(y + 18, compact ? 0.36f : 0.44f), compact ? 0.36f : 0.44f, dim, compact ? "UNBOUND" : "BIND A BUTTON FIRST"); return; }
     if (r->kind == RK_SCALE) {
         int k;
-        float bx = rx - 10 * 15.0f - 34.0f;
+        float pitch = compact ? 10.0f : 15.0f;
+        float bw = compact ? 7.5f : 11.0f;
+        float bx = rx - 10.0f * pitch - (compact ? 24.0f : 34.0f);
         for (k = 0; k < 10; k++) {
             bool lit = k < v;
             GXColor on = dis ? RGBA(0x50, 0x58, 0x70, 0xFF) : sel ? RGBA(0x28, 0x28, 0x28, 0xFF) : RGBA(0xFF, 0xD2, 0x50, 0xFF);
             GXColor off = dis ? RGBA(0x24, 0x2C, 0x44, 0xFF) : sel ? RGBA(0xA0, 0x7C, 0x20, 0xFF) : RGBA(0x30, 0x40, 0x78, 0xFF);
-            ui_rect(bx + (float) k * 15.0f, y + 9, 11, 18, lit ? on : off);
+            ui_rect(bx + (float) k * pitch, y + 9, bw, 18, lit ? on : off);
         }
-        ui_text(A_RIGHT, rx, midY(y + 18, 0.46f), 0.46f, tc, v == 0 ? "OFF" : "%d", v);
+        ui_text(A_RIGHT, rx, midY(y + 18, compact ? 0.38f : 0.46f), compact ? 0.38f : 0.46f, tc, v == 0 ? "OFF" : "%d", v);
     } else {
-        const char* nm = locked ? (matchOnly(r->id) ? "OPTIONS MENU ONLY" : "LOCKED ONLINE")
+        const char* nm = locked ? (matchOnly(r->id) ? "OPTIONS ONLY" : "LOCKED ONLINE")
                                 : (r->id == HDS_FRAME_RATE && v == 0) ? (hdset_frame_rate_auto_hz() == 30 ? "AUTO (30)" : "AUTO (60)")
                                 : (v >= r->lo && v <= r->hi ? r->names[v - r->lo] : "?");
-        ui_text(A_RIGHT, rx, midY(y + 18, 0.5f), 0.5f, tc, "%s", nm);
+        ui_text(A_RIGHT, rx, midY(y + 18, vsc), vsc, tc, "%s", nm);
         if (sel && !dis) {
-            ui_arrow(rx - textW(nm, 0.5f) - 11, y + 18, -4, 0, tc);
-            ui_arrow(rx + 11, y + 18, 4, 0, tc);
+            ui_arrow(rx - textW(nm, vsc) - 9, y + 18, -3.5f, 0, tc);
+            ui_arrow(rx + 9, y + 18, 3.5f, 0, tc);
+        }
+    }
+}
+
+/* ---- Live Stick & Trigger Visualizer (Controls tab) ----------------------- */
+static int clampI(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+static void drawStickTriggerVisualizer(const Row* cr, int port)
+{
+    PcHdLivePad lp;
+    int p = (port >= 0 && port < 4) ? port : 0;
+    bool cstick = rowUsesRightStick(cr->id);
+    bool full_range = hdset_get(HDS_STICK_MAP) == 0;
+    int dz_step = hdset_get(cstick ? HDS_CSTICK_DEADZONE : HDS_DEADZONE);
+    int gate = hdset_get(HDS_GATE);
+    int notch = hdset_get(HDS_NOTCH);
+    int diag = hdset_get(HDS_DIAG_NOTCH);
+    int ls_str = hdset_get(HDS_LIGHTSHIELD);
+    int tclick_val = 120 + hdset_get(HDS_TRIGGER_CLICK) * 5;
+    int tmode = hdset_get(HDS_TRIGGER_MODE);
+
+    const float px = 392.0f, py = 124.0f, pw = 208.0f, ph = 260.0f;
+    const float cx = px + pw * 0.5f, cy = 216.0f, R = 64.0f;
+
+    int raw_x, raw_y, map_x, map_y;
+    float rxf, ryf, mxf, myf;
+    int lt, rt;
+
+    if (!pc_hdset_live_pad_state_port(p, &lp)) {
+        const HSD_PadStatus* st = &HSD_PadMasterStatus[p];
+        memset(&lp, 0, sizeof lp);
+        lp.map_x = st->stickX;
+        lp.map_y = st->stickY;
+        lp.raw_x = (int8_t) clampI((int) st->stickX * 127 / 80, -127, 127);
+        lp.raw_y = (int8_t) clampI((int) st->stickY * 127 / 80, -127, 127);
+        lp.map_cx = st->subStickX;
+        lp.map_cy = st->subStickY;
+        lp.raw_cx = (int8_t) clampI((int) st->subStickX * 127 / 80, -127, 127);
+        lp.raw_cy = (int8_t) clampI((int) st->subStickY * 127 / 80, -127, 127);
+        lp.map_lt = st->analogL;
+        lp.map_rt = st->analogR;
+        lp.raw_lt = st->analogL;
+        lp.raw_rt = st->analogR;
+        lp.has_ext_pad = hdset_ext_pad_active();
+        lp.buttons_mask = st->button;
+    }
+
+    raw_x = cstick ? lp.raw_cx : lp.raw_x;
+    raw_y = cstick ? lp.raw_cy : lp.raw_y;
+    map_x = cstick ? lp.map_cx : lp.map_x;
+    map_y = cstick ? lp.map_cy : lp.map_y;
+    lt = lp.raw_lt;
+    rt = lp.raw_rt;
+
+    /* Panel backdrop & title */
+    ui_panel(px, py, pw, ph, 10, 1.5f, RGBA(0x06, 0x0C, 0x28, 0xEC), RGBA(0x58, 0x74, 0xC0, 0xE0));
+    ui_text(A_CENTER, cx, midY(138, 0.34f), 0.34f, C_GOLD, cstick ? "RIGHT STICK LIVE" : "LEFT STICK LIVE");
+
+    /* Subtle dark disc backing */
+    ui_disc(cx, cy, R, RGBA(0x0B, 0x12, 0x36, 0xFF));
+
+    /* Crosshair axes */
+    ui_line(cx - R, cy, cx + R, cy, 1.0f, RGBA(0x34, 0x44, 0x78, 0xB0));
+    ui_line(cx, cy - R, cx, cy + R, 1.0f, RGBA(0x34, 0x44, 0x78, 0xB0));
+
+    /* Melee walk/tilt ring (~28.75%) and dash/smash ring (80%) */
+    ui_ring(cx, cy, R * 0.2875f, 20, 1.0f, 0.0f, RGBA(0x40, 0x58, 0x98, 0x90));
+    ui_ring(cx, cy, R * 0.80f, 24, 1.2f, 0.0f, RGBA(0xD8, 0x88, 0x30, 0xA0));
+
+    /* Deadzone ring (scales directly with deadzone 1..10 -> 4*n / 127) */
+    if (!full_range) {
+        float dz_r = (float) (4 * dz_step) / 127.0f * R;
+        if (dz_r >= 2.0f) {
+            ui_ring(cx, cy, dz_r, 18, 1.4f, 0.0f, RGBA(0xF0, 0x58, 0x58, 0xC8));
+        }
+    }
+
+    /* Outer +-80 circle */
+    ui_ring(cx, cy, R, 28, 1.8f, 0.0f, RGBA(0x88, 0xA2, 0xEC, 0xFF));
+
+    /* Optional Octagon gate outline on Left Stick only (Right/C-Stick always uses Round Gate) */
+    if (!full_range && !cstick && gate == 1) {
+        ui_ring(cx, cy, R, 8, 1.8f, 0.0f, RGBA(0xFF, 0xD2, 0x50, 0xE8));
+    }
+
+    /* Cardinal notch ticks (width hints cardinal snap strength) */
+    if (!full_range && !cstick && notch > 0) {
+        float tick = 5.0f + (float) notch * 0.4f;
+        GXColor nc = RGBA(0xFF, 0xD2, 0x50, 0xD0);
+        ui_line(cx - R - 2.0f, cy, cx - R + tick, cy, 2.0f, nc);
+        ui_line(cx + R - tick, cy, cx + R + 2.0f, cy, 2.0f, nc);
+        ui_line(cx, cy - R - 2.0f, cx, cy - R + tick, 2.0f, nc);
+        ui_line(cx, cy + R - tick, cx, cy + R + 2.0f, 2.0f, nc);
+    }
+
+    /* Diagonal notch ticks (Shield Drop +-45 deg lower, + Wavedash +-17 deg lower) */
+    if (!full_range && !cstick && diag > 0) {
+        static const float k_sd_ang[2] = { 0.785398f, 2.356194f };  /* +45 deg, +135 deg (down-right, down-left in canvas Y+) */
+        static const float k_wd_ang[2] = { 0.296706f, 2.844887f };  /* +17 deg, +163 deg */
+        int k;
+        GXColor sc = RGBA(0x40, 0xE8, 0xFF, 0xE0);
+        for (k = 0; k < 2; k++) {
+            float ca = cosf(k_sd_ang[k]), sa = sinf(k_sd_ang[k]);
+            ui_line(cx + (R - 7.0f) * ca, cy + (R - 7.0f) * sa, cx + (R + 3.0f) * ca, cy + (R + 3.0f) * sa, 2.0f, sc);
+        }
+        if (diag >= 2) {
+            GXColor wc = RGBA(0x80, 0xFF, 0x90, 0xE0);
+            for (k = 0; k < 2; k++) {
+                float ca = cosf(k_wd_ang[k]), sa = sinf(k_wd_ang[k]);
+                ui_line(cx + (R - 7.0f) * ca, cy + (R - 7.0f) * sa, cx + (R + 3.0f) * ca, cy + (R + 3.0f) * sa, 2.0f, wc);
+            }
+        }
+    }
+
+    /* Raw stick ghost dot (gray) + mapped stick crosshair/dot (bright cyan-green) */
+    rxf = (float) raw_x / 127.0f;
+    ryf = (float) raw_y / 127.0f;
+    mxf = (float) map_x / 80.0f;
+    myf = (float) map_y / 80.0f;
+    {
+        float rmag = sqrtf(rxf * rxf + ryf * ryf);
+        float mmag = sqrtf(mxf * mxf + myf * myf);
+        float rx_pos, ry_pos, mx_pos, my_pos;
+        if (rmag > 1.08f) { rxf *= 1.08f / rmag; ryf *= 1.08f / rmag; }
+        if (mmag > 1.08f) { mxf *= 1.08f / mmag; myf *= 1.08f / mmag; }
+        rx_pos = cx + rxf * R;
+        ry_pos = cy - ryf * R;
+        mx_pos = cx + mxf * R;
+        my_pos = cy - myf * R;
+        if (fabsf(mx_pos - rx_pos) > 1.5f || fabsf(my_pos - ry_pos) > 1.5f) {
+            ui_line(rx_pos, ry_pos, mx_pos, my_pos, 1.5f, RGBA(0x90, 0xA0, 0xC8, 0x90));
+        }
+        ui_disc(rx_pos, ry_pos, 3.8f, RGBA(0x98, 0xA0, 0xB8, 0xB8));
+        ui_line(mx_pos - 7.0f, my_pos, mx_pos + 7.0f, my_pos, 1.5f, RGBA(0x40, 0xFF, 0xDC, 0xFF));
+        ui_line(mx_pos, my_pos - 7.0f, mx_pos, my_pos + 7.0f, 1.5f, RGBA(0x40, 0xFF, 0xDC, 0xFF));
+        ui_disc(mx_pos, my_pos, 4.2f, RGBA(0x40, 0xFF, 0xB8, 0xFF));
+    }
+
+    /* Live mapped numeric readout (-1.00 .. +1.00) */
+    {
+        int x100 = clampI(map_x * 100 / 80, -159, 159);
+        int y100 = clampI(map_y * 100 / 80, -159, 159);
+        ui_text(A_CENTER, cx, midY(294, 0.30f), 0.30f, C_WHITE, "X:%c%d.%02d  Y:%c%d.%02d",
+                x100 < 0 ? '-' : '+', abs(x100) / 100, abs(x100) % 100,
+                y100 < 0 ? '-' : '+', abs(y100) / 100, abs(y100) % 100);
+    }
+
+    /* L / R Trigger analog fill bars (physical raw pull vs Hard Press Click & Light Shield ticks) */
+    ui_text(A_CENTER, cx, midY(314, 0.30f), 0.30f, C_GOLD, "TRIGGERS (CLICK:%d)", tclick_val);
+    {
+        const float bx = px + 26.0f, bw = 136.0f, bh = 13.0f;
+        const float ls_x = bx + bw * (float) (45 + (ls_str - 1) * 10) / 255.0f;
+        const float clk_x = bx + bw * (float) tclick_val / 255.0f;
+        int ti;
+        for (ti = 0; ti < 2; ti++) {
+            float by = ti == 0 ? 326.0f : 350.0f;
+            int val = ti == 0 ? lt : rt;
+            bool clicked = (lp.buttons_mask & (ti == 0 ? PAD_TRIGGER_L : PAD_TRIGGER_R)) != 0;
+            float fw = bw * (float) clampI(val, 0, 255) / 255.0f;
+            ui_text(A_LEFT, px + 10.0f, midY(by + bh * 0.5f, 0.32f), 0.32f, clicked ? (GXColor) C_GOLD : (GXColor) C_WHITE, ti == 0 ? "L" : "R");
+            ui_rect(bx, by, bw, bh, RGBA(0x14, 0x1E, 0x48, 0xFF));
+            if (fw >= 1.0f) {
+                ui_rect(bx, by + 1.0f, fw, bh - 2.0f, clicked ? RGBA(0xFF, 0xD2, 0x50, 0xFF) : RGBA(0x40, 0xD8, 0xFF, 0xFF));
+            }
+            /* Light Shield strength tick (sky blue) */
+            ui_rect(ls_x - 0.75f, by - 1.0f, 1.5f, bh + 2.0f, RGBA(0x60, 0xB8, 0xFF, 0xB8));
+            /* Hard Press Click threshold tick (bright orange-red; shown in Analog+Click mode) */
+            if (tmode == 0) {
+                ui_rect(clk_x - 1.0f, by - 2.5f, 2.0f, bh + 5.0f, RGBA(0xFF, 0x64, 0x30, 0xFF));
+            }
+            ui_text(A_RIGHT, px + pw - 8.0f, midY(by + bh * 0.5f, 0.28f), 0.28f, C_GREY, "%d", val);
         }
     }
 }
@@ -712,17 +998,58 @@ typedef struct MapAct { const char* key; const char* what; int action; } MapAct;
 static const MapAct map_acts[] = {
     { "A", "ATTACK", 0 }, { "B", "SPECIAL", 1 }, { "X", "JUMP", 2 }, { "Y", "JUMP", 3 }, { "L", "SHIELD", 4 },
     { "R", "SHIELD", 5 }, { "Z", "GRAB", 6 }, { "START", "PAUSE", 7 }, { "LS", "LIGHT SHIELD", 8 },
+    { "SH", "SHORT HOP", 9 }, { "FH", "FULL HOP", 10 }, { "MOD", "LS MOD", 11 },
 };
-#define MAP_ACTS 9
+#define MAP_ACTS_MAX 12
+#define MAP_VIS_ROWS 9
 static int map_sel, map_top, listen_t, map_flash;
 static const char* map_msg;
 static int preset_sel = -1; /* >= 0: choosing a layout preset (the picture and list preview it) */
 static int listen_guard;    /* frames of ignored menu input after a bind: the held button may now be another GameCube button */
-static int map_port;        /* the port editing the layout (PS TV shows it; one layout is shared by every pad) */
+static int map_port;        /* the port editing the layout (P1..P4 on PS TV / multi-pad) */
 
 static char map_note[96]; /* map_msg text that names buttons */
 
-/* "ATTACK (A)", "PAUSE", "LIGHT SHIELD": as the rows call them */
+static int mapActCount(void)
+{
+    int n = hdset_map_action_count();
+    if (n < 9) n = 9;
+    if (n > MAP_ACTS_MAX) n = MAP_ACTS_MAX;
+    return n;
+}
+
+static int mapGetLive(int action)
+{
+    return hdset_map_per_port_supported() ? hdset_map_get_port(map_port, action) : hdset_map_get(action);
+}
+
+static bool mapAssignLive(int action, int phys)
+{
+    return hdset_map_per_port_supported() ? hdset_map_assign_port(map_port, action, phys) : hdset_map_assign(action, phys);
+}
+
+static void mapUnbindLive(int action)
+{
+    if (hdset_map_per_port_supported()) hdset_map_unbind_port(map_port, action);
+    else hdset_map_unbind(action);
+}
+
+static bool mapPresetApplyLive(int preset)
+{
+    return hdset_map_per_port_supported() ? hdset_map_preset_apply_port(map_port, preset) : hdset_map_preset_apply(preset);
+}
+
+static int mapPresetCurrentLive(void)
+{
+    return hdset_map_per_port_supported() ? hdset_map_preset_current_port(map_port) : hdset_map_preset_current();
+}
+
+static const char* mapPhysName(int phys)
+{
+    return hdset_map_phys_name_ex(phys);
+}
+
+/* "ATTACK (A)", "PAUSE", "LIGHT SHIELD", "SHORT HOP": as the rows call them */
 static const char* mapActName(int i, char* out, size_t cap)
 {
     if (map_acts[i].action < 7) snprintf(out, cap, "%s (%s)", map_acts[i].what, map_acts[i].key);
@@ -735,57 +1062,92 @@ static bool mapBind(int sel, int phys)
 {
     char a[24], b[24];
     int i, other = -1;
-    int const old = hdset_map_get(map_acts[sel].action);
-    for (i = 0; i < MAP_ACTS; i++)
-        if (i != sel && hdset_map_get(map_acts[i].action) == phys) other = i;
+    int const nacts = mapActCount();
+    int const old = mapGetLive(map_acts[sel].action);
+    for (i = 0; i < nacts; i++)
+        if (i != sel && mapGetLive(map_acts[i].action) == phys) other = i;
     mapActName(sel, a, sizeof a);
-    if (!hdset_map_assign(map_acts[sel].action, phys)) {
-        if (other >= 0) snprintf(map_note, sizeof map_note, "%s is %s. Use a free button or one of the two jumps.", hdset_map_phys_name(phys), mapActName(other, b, sizeof b));
-        else snprintf(map_note, sizeof map_note, "%s cannot be used here.", hdset_map_phys_name(phys));
+    if (!mapAssignLive(map_acts[sel].action, phys)) {
+        if (other >= 0) snprintf(map_note, sizeof map_note, "%s is %s. Use a free button or one of the two jumps.", mapPhysName(phys), mapActName(other, b, sizeof b));
+        else snprintf(map_note, sizeof map_note, "%s cannot be used here.", mapPhysName(phys));
         map_msg = map_note;
         return false;
     }
-    if (other >= 0 && old >= 0) snprintf(map_note, sizeof map_note, "Swapped: %s is now %s.", hdset_map_phys_name(old), mapActName(other, b, sizeof b));
-    else if (other >= 0) snprintf(map_note, sizeof map_note, "%s is now %s. %s is off.", hdset_map_phys_name(phys), a, mapActName(other, b, sizeof b));
-    else snprintf(map_note, sizeof map_note, "%s is now %s.", hdset_map_phys_name(phys), a);
+    if (other >= 0 && old >= 0) snprintf(map_note, sizeof map_note, "Swapped: %s is now %s.", mapPhysName(old), mapActName(other, b, sizeof b));
+    else if (other >= 0) snprintf(map_note, sizeof map_note, "%s is now %s. %s is off.", mapPhysName(phys), a, mapActName(other, b, sizeof b));
+    else snprintf(map_note, sizeof map_note, "%s is now %s.", mapPhysName(phys), a);
     map_msg = map_note;
     return true;
 }
 
 /* the layout shown: the live one, or the preset being chosen */
-static int mapGet(int action) { return preset_sel >= 0 ? hdset_map_preset_phys(preset_sel, action) : hdset_map_get(action); }
+static int mapGet(int action) { return preset_sel >= 0 ? hdset_map_preset_phys(preset_sel, action) : mapGetLive(action); }
+
+/* action bound to physical slot `phys` in the layout shown (reveals duplicate bindings on the diagram) */
+static int mapGetPhys(int phys)
+{
+    int a, nacts = mapActCount();
+    if (preset_sel < 0) {
+        int act = hdset_map_get_phys_port(map_port, phys);
+        if (act >= 0) return act;
+        /* fallback when pad layer only provides action->phys lookup */
+        if (melee_vita_pad_get_mapping != NULL) return -1;
+    }
+    for (a = 0; a < nacts; a++)
+        if (mapGet(map_acts[a].action) == phys) return map_acts[a].action;
+    return -1;
+}
+
+static int mapActIndex(int action)
+{
+    int a, nacts = mapActCount();
+    for (a = 0; a < nacts; a++)
+        if (map_acts[a].action == action) return a;
+    return -1;
+}
+
+/* Optional actions (8+: light shield, short hop, full hop, ls mod) or twin jump (X/Y) / twin shield (L/R) when the twin is still bound. */
+static bool mapCanUnbind(int act_id)
+{
+    if (act_id >= 8) return true;
+    if (act_id == 2 || act_id == 3) return mapGetLive(act_id == 2 ? 3 : 2) >= 0;
+    if (act_id == 4 || act_id == 5) return mapGetLive(act_id == 4 ? 5 : 4) >= 0;
+    return false;
+}
 
 /* an action sits on physical button `phys` in the layout shown */
 static bool mapActOn(int phys)
 {
-    int a;
-    for (a = 0; a < MAP_ACTS; a++)
-        if (mapGet(map_acts[a].action) == phys) return true;
-    return false;
+    return mapGetPhys(phys) >= 0;
 }
 
 /* a Vita drawn from plain shapes (no logo, no brand): where each physical button sits, in canvas px */
 typedef struct PhysPos { float x, y; } PhysPos;
-static const PhysPos phys_pos[14] = {
-    { 568, 244 }, { 587, 225 }, { 549, 225 }, { 568, 206 }, /* cross circle square triangle */
-    { 392, 178 }, { 548, 178 },                             /* L R */
-    { 510, 317 }, { 556, 317 },                             /* select start (under the right stick) */
-    { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 },                 /* L2 R2 L3 R3: only a PS TV pad has them */
-    { 400, 346 }, { 540, 346 },                             /* rear left, rear right */
+static const PhysPos phys_pos[20] = {
+    { 568, 244 }, { 587, 225 }, { 549, 225 }, { 568, 206 }, /* 0..3: cross circle square triangle */
+    { 392, 178 }, { 548, 178 },                             /* 4..5: L R */
+    { 510, 317 }, { 556, 317 },                             /* 6..7: select start (under the right stick) */
+    { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 },                 /* 8..11: L2 R2 L3 R3 */
+    { 400, 346 }, { 540, 346 },                             /* 12..13: rear left/TL, rear right/TR */
+    { 400, 374 }, { 540, 374 },                             /* 14..15: rear BL, rear BR (4-zone) */
+    { 366, 213 }, { 366, 232 }, { 356, 222.5f }, { 376, 222.5f }, /* 16..19: D-UP, D-DOWN, D-LEFT, D-RIGHT */
 };
 
-/* PS TV controller layout (plain geometric shapes, no logo/brand): face, L1/R1, SELECT/START, L2/R2, L3/R3 */
-static const PhysPos pstv_pos[12] = {
-    { 564, 250 }, { 583, 231 }, { 545, 231 }, { 564, 212 }, /* cross circle square triangle */
-    { 396, 164 }, { 550, 164 },                             /* L1 R1 */
-    { 446, 232 }, { 500, 232 },                             /* select start */
-    { 396, 133 }, { 550, 133 },                             /* L2 R2 */
-    { 406, 353 }, { 540, 353 },                             /* L3 R3 badge boxes (sticks at 432/514, 282) */
+/* PS TV / DS3 / DS4 controller layout (plain geometric shapes, no logo/brand) */
+static const PhysPos pstv_pos[20] = {
+    { 564, 250 }, { 583, 231 }, { 545, 231 }, { 564, 212 }, /* 0..3: cross circle square triangle */
+    { 396, 164 }, { 550, 164 },                             /* 4..5: L1 R1 */
+    { 446, 232 }, { 500, 232 },                             /* 6..7: select start */
+    { 396, 133 }, { 550, 133 },                             /* 8..9: L2 R2 */
+    { 406, 353 }, { 540, 353 },                             /* 10..11: L3 R3 badge boxes (sticks at 432/514, 282) */
+    { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 },                 /* 12..15: rear touch (handheld only) */
+    { 379, 218 }, { 379, 240 }, { 368, 229 }, { 390, 229 }, /* 16..19: D-UP, D-DOWN, D-LEFT, D-RIGHT */
 };
 
 static void pstvPicture(float ox, int hi_phys)
 {
-    int i, a;
+    int i, p;
+    int const nphys = hdset_map_phys_count();
     float pulse = 0.5f + 0.5f * sinf((float) ui_frame * 0.18f);
     GXColor edge = RGBA(0x8C, 0xA0, 0xE8, 0xFF), body = RGBA(0x10, 0x16, 0x3C, 0xF0), gold = RGBA(0xFF, 0xD2, 0x50, 0xFF);
     static const char* const trig_lbl[4] = { "L1", "R1", "L2", "R2" };
@@ -794,10 +1156,14 @@ static void pstvPicture(float ox, int hi_phys)
     ui_panel(ox + 344, 282, 54, 46, 14, 2, body, edge);
     ui_panel(ox + 548, 282, 54, 46, 14, 2, body, edge);
     ui_panel(ox + 344, 184, 258, 126, 26, 2, body, edge);
-    ui_text(A_CENTER, ox + 473, midY(196, 0.30f), 0.30f, C_DIM, "PS TV PAD");
-    /* d-pad */
+    ui_text(A_CENTER, ox + 473, midY(196, 0.30f), 0.30f, C_DIM, hdset_is_pstv() ? "PS TV PAD" : "DS3 / DS4 PAD");
+    /* d-pad (highlights individual arm when D-pad slot 16..19 is focused) */
     ui_rect(ox + 368, 226, 22, 6, edge);
     ui_rect(ox + 376, 218, 6, 22, edge);
+    if (hi_phys == 16) ui_rect(ox + 375, 216, 8, 11, gold);
+    else if (hi_phys == 17) ui_rect(ox + 375, 231, 8, 11, gold);
+    else if (hi_phys == 18) ui_rect(ox + 366, 225, 11, 8, gold);
+    else if (hi_phys == 19) ui_rect(ox + 381, 225, 11, 8, gold);
     /* L2/R2 and L1/R1 triggers */
     for (i = 0; i < 4; i++) {
         int ph = trig_phys[i];
@@ -838,10 +1204,13 @@ static void pstvPicture(float ox, int hi_phys)
             }
         }
     }
-    /* live mapped Melee actions on every PS TV physical button (0..11) */
-    for (a = 0; a < MAP_ACTS; a++) {
-        int p = mapGet(map_acts[a].action);
-        if (p < 0 || p >= 12) continue;
+    /* live mapped Melee actions on every PS TV / DS3 / DS4 physical slot (0..11 and D-pad 16..19; shows duplicate bindings) */
+    for (p = 0; p < nphys && p < 20; p++) {
+        int act, a;
+        if (p >= 12 && p < 16) continue;
+        act = mapGetPhys(p);
+        a = mapActIndex(act);
+        if (a < 0) continue;
         {
             float x = ox + pstv_pos[p].x, y = pstv_pos[p].y;
             bool sel = a == map_sel && preset_sel < 0;
@@ -850,7 +1219,8 @@ static void pstvPicture(float ox, int hi_phys)
             else if (p == 4 || p == 5 || p == 8 || p == 9)
                 ui_text(A_RIGHT, x + 36.0f, midY(y, 0.30f), 0.30f, sel ? (GXColor) C_DARK : (GXColor) C_WHITE, "%s", map_acts[a].key);
             else if (p < 8) ui_text(A_CENTER, x, midY(y, 0.28f), 0.28f, c, "%s", map_acts[a].key);
-            else ui_text(A_CENTER, x, midY(360, 0.28f), 0.28f, c, "%s", map_acts[a].key);
+            else if (p < 12) ui_text(A_CENTER, x, midY(360, 0.28f), 0.28f, c, "%s", map_acts[a].key);
+            else ui_text(A_CENTER, x, midY(y, 0.24f), 0.24f, sel ? (GXColor) C_DARK : (GXColor) C_GOLD, "%s", map_acts[a].key);
         }
     }
     if (hi_phys >= 0 && hi_phys < 4) ui_disc(ox + pstv_pos[hi_phys].x, pstv_pos[hi_phys].y, 12.5f + 1.5f * pulse, RGBA(0xFF, 0xD2, 0x50, 0x70));
@@ -858,10 +1228,12 @@ static void pstvPicture(float ox, int hi_phys)
 
 static void vitaPicture(float ox, int hi_phys)
 {
-    int i, a;
+    int i, p;
+    int const nphys = hdset_map_phys_count();
+    bool const rear4 = nphys >= 16;
     float pulse;
     GXColor edge, body, gold;
-    if (hdset_is_pstv()) { pstvPicture(ox, hi_phys); return; }
+    if (hdset_is_pstv() || hdset_ext_pad_active()) { pstvPicture(ox, hi_phys); return; }
     pulse = 0.5f + 0.5f * sinf((float) ui_frame * 0.18f);
     edge = RGBA(0x8C, 0xA0, 0xE8, 0xFF);
     body = RGBA(0x10, 0x16, 0x3C, 0xF0);
@@ -876,12 +1248,30 @@ static void vitaPicture(float ox, int hi_phys)
     ui_disc(ox + 574, 292, 14, RGBA(0x20, 0x28, 0x58, 0xFF));
     ui_disc(ox + 574, 292, 9, RGBA(0x08, 0x0C, 0x28, 0xFF));
     ui_rect(ox + 357, 220, 18, 5, edge); ui_rect(ox + 363.5f, 213, 5, 19, edge);
+    if (hi_phys == 16) ui_rect(ox + 362.5f, 212, 7, 9, gold);
+    else if (hi_phys == 17) ui_rect(ox + 362.5f, 224, 7, 9, gold);
+    else if (hi_phys == 18) ui_rect(ox + 356, 219, 9, 7, gold);
+    else if (hi_phys == 19) ui_rect(ox + 367, 219, 9, 7, gold);
     ui_text(A_CENTER, ox + 470, midY(244, 0.34f), 0.34f, C_DIM, "SCREEN");
-    /* the rear panel as two zones under the body */
-    for (i = 12; i < 14; i++) {
-        bool h = hi_phys == i;
-        ui_panel(ox + phys_pos[i].x - 62, 338, 124, 30, 8, 1, h ? RGBA(0x60, 0x50, 0x10, 0xFF) : RGBA(0x08, 0x10, 0x38, 0xB8), h ? gold : RGBA(0x40, 0x58, 0xA0, 0xC0));
-        ui_text(A_CENTER, ox + phys_pos[i].x, midY(mapActOn(i) ? 347 : 353, 0.30f), 0.30f, C_DIM, i == 12 ? "REAR LEFT" : "REAR RIGHT");
+    /* rear touch zones: 4-zone grid (REAR TL/TR/BL/BR) in v1.2, or 2-zone (REAR LEFT/RIGHT) in v1.1 */
+    if (rear4) {
+        static const char* const rlbl[4] = { "REAR TL", "REAR TR", "REAR BL", "REAR BR" };
+        for (i = 0; i < 4; i++) {
+            int ph = 12 + i;
+            bool h = hi_phys == ph;
+            float rx = ox + ((i & 1) ? 540.0f : 400.0f);
+            float ry = (i < 2) ? 336.0f : 364.0f;
+            ui_panel(rx - 62, ry, 124, 24, 6, 1,
+                     h ? RGBA(0x60, 0x50, 0x10, 0xFF) : RGBA(0x08, 0x10, 0x38, 0xB8),
+                     h ? gold : RGBA(0x40, 0x58, 0xA0, 0xC0));
+            ui_text(A_LEFT, rx - 54, midY(ry + 12, 0.26f), 0.26f, h ? gold : (GXColor) C_DIM, "%s", rlbl[i]);
+        }
+    } else {
+        for (i = 12; i < 14; i++) {
+            bool h = hi_phys == i;
+            ui_panel(ox + phys_pos[i].x - 62, 338, 124, 30, 8, 1, h ? RGBA(0x60, 0x50, 0x10, 0xFF) : RGBA(0x08, 0x10, 0x38, 0xB8), h ? gold : RGBA(0x40, 0x58, 0xA0, 0xC0));
+            ui_text(A_CENTER, ox + phys_pos[i].x, midY(mapActOn(i) ? 347 : 353, 0.30f), 0.30f, C_DIM, i == 12 ? "REAR LEFT" : "REAR RIGHT");
+        }
     }
     /* the buttons */
     for (i = 0; i < 8; i++) {
@@ -896,10 +1286,13 @@ static void vitaPicture(float ox, int hi_phys)
             ui_panel(x - 21, y - 7, 42, 14, 5, 1, h ? RGBA(0x60, 0x50, 0x10, 0xFF) : RGBA(0x20, 0x28, 0x58, 0xFF), h ? gold : edge);
         }
     }
-    /* the live mapping: the Melee action sitting on each drawn button */
-    for (a = 0; a < MAP_ACTS; a++) {
-        int p = mapGet(map_acts[a].action);
-        if (p < 0 || p >= 14 || (p >= 8 && p < 12)) continue;
+    /* the live mapping: inspect every physical slot 0..19 so duplicate bindings are always visible */
+    for (p = 0; p < nphys && p < 20; p++) {
+        int act, a;
+        if ((p >= 8 && p < 12) || (!rear4 && p >= 14 && p < 16)) continue;
+        act = mapGetPhys(p);
+        a = mapActIndex(act);
+        if (a < 0) continue;
         {
             float x = ox + phys_pos[p].x, y = phys_pos[p].y;
             bool sel = a == map_sel && preset_sel < 0;
@@ -907,7 +1300,18 @@ static void vitaPicture(float ox, int hi_phys)
             if (p < 4) ui_text(A_CENTER, x, midY(y, 0.30f), 0.30f, c, "%s", map_acts[a].key);
             else if (p < 6) ui_text(A_CENTER, x, midY(177, 0.32f), 0.32f, sel ? (GXColor) C_DARK : (GXColor) C_WHITE, "%s", map_acts[a].key);
             else if (p < 8) ui_text(A_CENTER, x, midY(y, 0.28f), 0.28f, c, "%s", map_acts[a].key);
-            else ui_text(A_CENTER, x, midY(360, 0.28f), 0.28f, c, "%s", map_acts[a].key);
+            else if (p < 16) {
+                if (rear4) {
+                    int ri = p - 12;
+                    float rx = ox + ((ri & 1) ? 540.0f : 400.0f);
+                    float ry = (ri < 2) ? 348.0f : 376.0f;
+                    ui_text(A_RIGHT, rx + 54, midY(ry, 0.28f), 0.28f, c, "%s", map_acts[a].key);
+                } else {
+                    ui_text(A_CENTER, x, midY(360, 0.28f), 0.28f, c, "%s", map_acts[a].key);
+                }
+            } else {
+                ui_text(A_CENTER, x, midY(y, 0.24f), 0.24f, sel ? (GXColor) C_DARK : (GXColor) C_GOLD, "%s", map_acts[a].key);
+            }
         }
     }
     if (hi_phys >= 0 && hi_phys < 4) ui_disc(ox + phys_pos[hi_phys].x, phys_pos[hi_phys].y, 12.5f + 1.5f * pulse, RGBA(0xFF, 0xD2, 0x50, 0x70));
@@ -917,17 +1321,38 @@ static void layoutFrame(u32 in, int port)
 {
     int i;
     bool pstv = hdset_is_pstv();
-    int raw_sel_phys = mapGet(map_acts[map_sel].action);
-    int sel_phys = physUsableOnDevice(raw_sel_phys, pstv) ? raw_sel_phys : -1;
+    bool ext_pic = pstv || hdset_ext_pad_active();
+    bool multi_port = pstv || hdset_map_per_port_supported();
+    int const nacts = mapActCount();
+    int raw_sel_phys;
+    int sel_phys;
     int const npre = hdset_map_preset_count();
+    char hdr[32];
+
+    if (map_sel >= nacts) map_sel = nacts - 1;
+    if (map_sel < 0) map_sel = 0;
+    if (map_sel < map_top) map_top = map_sel;
+    if (map_sel >= map_top + MAP_VIS_ROWS) map_top = map_sel - MAP_VIS_ROWS + 1;
+    if (map_top < 0) map_top = 0;
+
+    raw_sel_phys = mapGet(map_acts[map_sel].action);
+    sel_phys = physUsableOnDevice(raw_sel_phys, pstv) ? raw_sel_phys : -1;
+
     backdrop();
-    chromeHeader("BUTTON LAYOUT");
+    if (multi_port) snprintf(hdr, sizeof hdr, "P%d BUTTON LAYOUT", (map_port >= 0 && map_port < 4 ? map_port : 0) + 1);
+    else snprintf(hdr, sizeof hdr, "BUTTON LAYOUT");
+    chromeHeader(hdr);
     ui_text(A_LEFT, SCR_L, 76, 0.4f, C_GOLD, "ACTION");
     ui_text(A_RIGHT, 330, 76, 0.4f, C_GOLD, "BUTTON");
-    if (pstv) ui_text(A_RIGHT, SCR_R, 78, 0.34f, C_WHITE, "P%d EDITING - APPLIES TO ALL PADS", (port >= 0 && port < 4 ? port : 0) + 1);
-    for (i = 0; i < MAP_ACTS; i++) {
+    if (multi_port) {
+        char ptmpl[64], pbuf[64];
+        snprintf(ptmpl, sizeof ptmpl, "PORT: P%d   ({L1}/{R1} SWITCH)", (map_port >= 0 && map_port < 4 ? map_port : 0) + 1);
+        melee_vita_ui_format(pbuf, (int) sizeof pbuf, ptmpl);
+        ui_text(A_RIGHT, SCR_R, 78, 0.34f, C_WHITE, "%s", pbuf);
+    }
+    for (i = map_top; i < nacts && i < map_top + MAP_VIS_ROWS; i++) {
         char act[24];
-        float y = 100.0f + (float) i * 34.0f;
+        float y = 100.0f + (float) (i - map_top) * 34.0f;
         bool sel = i == map_sel && preset_sel < 0;
         int raw_ph = mapGet(map_acts[i].action);
         int ph = physUsableOnDevice(raw_ph, pstv) ? raw_ph : -1;
@@ -942,29 +1367,35 @@ static void layoutFrame(u32 in, int port)
         ui_text(A_LEFT, SCR_L + 12, midY(y + 14, 0.42f), 0.42f, sel ? (GXColor) C_DARK : (GXColor) C_GOLD, "%s", mapActName(i, act, sizeof act));
         mnTouch_Row(SCR_L, y - 3, 292, 34, sel, PAD_BUTTON_A);
         if (sel && listen_t > 0) ui_text(A_RIGHT, 318, midY(y + 14, 0.42f), 0.42f, C_DARK, "PRESS A BUTTON");
-        else ui_text(A_RIGHT, 318, midY(y + 14, 0.42f), 0.42f, sel ? (GXColor) C_DARK : (GXColor) C_WHITE, "%s", ph >= 0 ? hdset_map_phys_name(ph) : "NOT SET");
+        else ui_text(A_RIGHT, 318, midY(y + 14, 0.42f), 0.42f, sel ? (GXColor) C_DARK : (GXColor) C_WHITE, "%s", ph >= 0 ? mapPhysName(ph) : "NOT SET");
     }
-    vitaPicture(pstv ? 0 : 8, preset_sel >= 0 ? -1 : sel_phys);
+    if (map_top > 0) ui_arrow(186, 92, 0, -4, C_GOLD);
+    if (map_top + MAP_VIS_ROWS < nacts) ui_arrow(186, 408, 0, 4, C_GOLD);
+    vitaPicture(ext_pic ? 0 : 8, preset_sel >= 0 ? -1 : sel_phys);
     {
         char def_desc[96], name[24];
         const char* desc = map_msg ? map_msg : def_desc;
-        melee_vita_ui_format(def_desc, (int) sizeof def_desc,
-                             map_acts[map_sel].action != 8 ? "Press {A}, then the new button. A taken button swaps."
-                             : pstv                        ? "One-button light shield. A soft L2/R2 pull does it too."
-                                                           : "Optional. Needs a free button: the rear touch halves are free.");
+        int act_id = map_acts[map_sel].action;
+        const char* tmpl = act_id < 8   ? "Press {A}, then the new button. A taken button swaps."
+                         : act_id == 8  ? (ext_pic ? "One-button light shield. A soft L2/R2 pull does it too."
+                                                   : "Optional. Needs a free button: rear touch zones are free.")
+                         : act_id == 9  ? "Optional one-button Short Hop macro."
+                         : act_id == 10 ? "Optional one-button Full Hop macro."
+                                        : "Hold with L or R to turn hard shield into Light Shield.";
         const char* prompts;
+        melee_vita_ui_format(def_desc, (int) sizeof def_desc, tmpl);
         if (preset_sel >= 0) {
-            ui_text(A_CENTER, 474, midY(388, 0.40f), 0.40f, C_GOLD, "PRESET %d/%d: %s", preset_sel + 1, npre, hdset_map_preset_name(preset_sel));
+            ui_text(A_CENTER, 474, midY(394, 0.38f), 0.38f, C_GOLD, "PRESET %d/%d: %s", preset_sel + 1, npre, hdset_map_preset_name(preset_sel));
             desc = hdset_map_preset_desc(preset_sel);
             prompts = "{DPAD} CHOOSE   {A} APPLY   {B} BACK";
         } else if (listen_t > 0) {
             snprintf(def_desc, sizeof def_desc, "Press the new button for %s.", mapActName(map_sel, name, sizeof name));
             desc = def_desc;
-            prompts = map_acts[map_sel].action == 7 ? "WAIT TO CANCEL" : "{START}: CANCEL";
+            prompts = (act_id == 7 && map_port == 0) ? "WAIT TO CANCEL" : "{START}: CANCEL";
         } else {
-            /* only the light shield may be left without a button; the presets hold the default layout */
-            prompts = map_acts[map_sel].action == 8 && raw_sel_phys >= 0 ? "{DPAD} SELECT   {A} SET   {X} CLEAR   {Y} PRESETS   {B} BACK"
-                                                                         : "{DPAD} SELECT   {A} SET   {Y} PRESETS/RESET   {B} BACK";
+            /* optional actions (8+) and twin Jump (X/Y) or Shield (L/R) when the twin is still bound may be cleared */
+            prompts = mapCanUnbind(act_id) && raw_sel_phys >= 0 ? "{DPAD} SELECT   {A} SET   {X} CLEAR   {Y} PRESETS   {B} BACK"
+                                                                : "{DPAD} SELECT   {A} SET   {Y} PRESETS/RESET   {B} BACK";
         }
         chromeFooter(desc, NULL, prompts);
     }
@@ -972,11 +1403,12 @@ static void layoutFrame(u32 in, int port)
     if (listen_guard > 0) { listen_guard--; in = 0; }
     if (listen_t > 0) {
         /* The pressed button comes first: B's own button (Circle by default) binds like any other; START (unless START is what is being
-         * bound; whichever button holds START) and the 8 s timeout cancel.  Back only cancels when no bindable button went down. */
-        int pr = mapListen(port);
+         * bound; whichever button holds START) and the 8 s timeout cancel.  Back (or P1 Back/START when listening on P2-P4) cancels cleanly. */
+        int listen_port = multi_port ? map_port : port;
+        int pr = mapListen(listen_port);
         int cancel_phys = (melee_vita_pad_menu_layout_active != NULL && melee_vita_pad_menu_layout_active())
                               ? 7 /* MELEE_VITA_BUTTON_START */
-                              : hdset_map_get(7);
+                              : mapGetLive(7);
         listen_t--;
         if (pr >= 0 && pr == cancel_phys && map_acts[map_sel].action != 7) { listen_t = 0; listen_guard = 4; map_msg = "Nothing changed."; sfxBack(); return; }
         if (pr >= 0) {
@@ -990,7 +1422,13 @@ static void layoutFrame(u32 in, int port)
             listen_guard = 4;
             return;
         }
-        if (in & MenuInput_Back) { listen_t = 0; listen_guard = 4; map_msg = NULL; sfxBack(); return; }
+        if ((in & MenuInput_Back) || ((in & MenuInput_StartButton) && (map_acts[map_sel].action != 7 || listen_port != 0))) {
+            listen_t = 0;
+            listen_guard = 4;
+            map_msg = "Nothing changed.";
+            sfxBack();
+            return;
+        }
         if (listen_t == 0) map_msg = "No button pressed. Nothing changed.";
         return;
     }
@@ -999,7 +1437,7 @@ static void layoutFrame(u32 in, int port)
         else if (in & (MenuInput_Left | MenuInput_Up)) { preset_sel = (preset_sel + npre - 1) % npre; sfxMove(); }
         else if (in & (MenuInput_Right | MenuInput_Down | MenuInput_YButton)) { preset_sel = (preset_sel + 1) % npre; sfxMove(); }
         else if (in & MenuInput_Confirm) {
-            if (hdset_map_preset_apply(preset_sel)) {
+            if (mapPresetApplyLive(preset_sel)) {
                 map_msg = "Layout applied.";
                 if (in_match) pause_map_dirty = true;
                 sfxForward();
@@ -1013,29 +1451,48 @@ static void layoutFrame(u32 in, int port)
         return;
     }
     if (in & MenuInput_Back) { screen = SCR_PAGE; map_msg = NULL; sfxBack(); }
-    else if (in & MenuInput_Up) { map_sel = (map_sel + MAP_ACTS - 1) % MAP_ACTS; map_msg = NULL; sfxMove(); }
-    else if (in & MenuInput_Down) { map_sel = (map_sel + 1) % MAP_ACTS; map_msg = NULL; sfxMove(); }
-    else if (in & MenuInput_Confirm) { listen_t = 60 * 8; (void) mapListen(port); map_msg = NULL; sfxForward(); }
+    else if (multi_port && (in & MenuInput_LTrigger)) { map_port = (map_port + 3) % 4; map_msg = NULL; sfxMove(); }
+    else if (multi_port && (in & MenuInput_RTrigger)) { map_port = (map_port + 1) % 4; map_msg = NULL; sfxMove(); }
+    else if (in & MenuInput_Up) { map_sel = (map_sel + nacts - 1) % nacts; map_msg = NULL; sfxMove(); }
+    else if (in & MenuInput_Down) { map_sel = (map_sel + 1) % nacts; map_msg = NULL; sfxMove(); }
+    else if (in & MenuInput_Confirm) { listen_t = 60 * 8; (void) mapListen(multi_port ? map_port : port); map_msg = NULL; sfxForward(); }
     else if (in & MenuInput_XButton) {
-        if (map_acts[map_sel].action == 8 && raw_sel_phys >= 0) {
-            hdset_map_unbind(8);
-            map_msg = "Light shield is not set.";
+        if (mapCanUnbind(map_acts[map_sel].action) && raw_sel_phys >= 0) {
+            char name[24];
+            mapUnbindLive(map_acts[map_sel].action);
+            snprintf(map_note, sizeof map_note, "%s is not set.", mapActName(map_sel, name, sizeof name));
+            map_msg = map_note;
             if (in_match) pause_map_dirty = true;
             sfxForward();
         } else {
-            map_msg = "Only the light shield can be left unbound.";
+            map_msg = "Required action (keep at least one Jump and one Shield).";
             lbAudioAx_80024030(3);
         }
     } else if (in & MenuInput_YButton) {
         /* presets (Default is the old Reset): start at the one after the live layout's */
-        int const cur_pre = hdset_map_preset_current();
+        int const cur_pre = mapPresetCurrentLive();
         if (npre > 0) {
             preset_sel = cur_pre >= 0 ? (cur_pre + 1) % npre : 0;
             map_msg = NULL;
             sfxForward();
         }
     }
-    (void) map_top; (void) map_flash;
+    (void) map_flash;
+}
+
+static void triggerRestartAction(void)
+{
+    if (!restart_arm) {
+        restart_arm = true;
+        restart_msg = NULL;
+        sfxMove();
+        return;
+    }
+    restart_arm = false;
+    sfxForward();
+    if (!pc_hdset_restart_app()) {
+        restart_msg = "SETTINGS SAVED - RESTART APP TO APPLY";
+    }
 }
 
 static void pageFrame(u32 in, int port)
@@ -1044,11 +1501,16 @@ static void pageFrame(u32 in, int port)
     int i, ri;
     float pulse = 0.5f + 0.5f * sinf((float) ui_frame * 0.14f);
     const Row* cr;
+    bool show_viz;
+    float row_w, arrow_cx;
 
     listRows(pg);
     if (row_sel < row_top) row_top = row_sel;
     if (row_sel >= row_top + VIS_ROWS) row_top = row_sel - VIS_ROWS + 1;
     cr = &pg->rows[vis[row_sel]];
+    show_viz = (page_sel == 3) && rowShowsVisualizer(cr->id);
+    row_w = show_viz ? VIZ_LIST_W : SCR_W;
+    arrow_cx = SCR_L + row_w * 0.5f;
 
     backdrop();
     chromeHeader("OPTIONS");
@@ -1058,71 +1520,123 @@ static void pageFrame(u32 in, int port)
         float y = ROW_Y0 + (float) (i - row_top) * ROW_DY;
         bool sel = i == row_sel;
         bool avail = rowAvailable(r) && !rowDisabled(r);
+        float lsc = show_viz ? 0.42f : 0.52f;
+        float lx = SCR_L + (show_viz ? 12.0f : 20.0f);
         if (sel) {
             GXColor top = RGBA(0xFF, (u8) (0xE8 - 10 * pulse), (u8) (0x70 - 30 * pulse), 0xFF);
             GXColor bot = RGBA(0xFF, (u8) (0xB4 + 14 * pulse), 0x20, 0xFF);
-            ui_panel(SCR_L - 2, y - 2, SCR_W + 4, 40, 8, 0, RGBA(0xFF, 0xFF, 0xFF, 0xFF), RGBA(0xFF, 0xFF, 0xFF, 0xFF));
-            ui_rectg(SCR_L + 2, y + 1, SCR_W - 4, 34, top, bot);
+            ui_panel(SCR_L - 2, y - 2, row_w + 4, 40, 8, 0, RGBA(0xFF, 0xFF, 0xFF, 0xFF), RGBA(0xFF, 0xFF, 0xFF, 0xFF));
+            ui_rectg(SCR_L + 2, y + 1, row_w - 4, 34, top, bot);
+        } else if (r->kind == RK_RESTART) {
+            ui_panel(SCR_L, y, row_w, 36, 6, 1.5f, RGBA(0x30, 0x18, 0x06, 0xD8), C_ORANGE);
         } else {
-            ui_panel(SCR_L, y, SCR_W, 36, 6, 1, RGBA(0x08, 0x10, 0x38, 0xB8), RGBA(0x40, 0x58, 0xA0, 0xC0));
+            ui_panel(SCR_L, y, row_w, 36, 6, 1, RGBA(0x08, 0x10, 0x38, 0xB8), RGBA(0x40, 0x58, 0xA0, 0xC0));
         }
         if (r->kind == RK_RESTORE) {
             const char* rlbl = (sel && restore_arm) ? "PRESS CONFIRM AGAIN TO RESET" : r->label;
-            ui_text(A_CENTER, 320, midY(y + 18, 0.52f), 0.52f, sel ? (GXColor) C_DARK : (GXColor) C_GREY, "%s", rlbl);
+            ui_text(A_CENTER, arrow_cx, midY(y + 18, lsc), lsc, sel ? (GXColor) C_DARK : (GXColor) C_GREY, "%s", rlbl);
+        } else if (r->kind == RK_RESTART) {
+            const char* rlbl = (sel && restart_arm) ? "PRESS CONFIRM AGAIN TO RESTART" : r->label;
+            ui_text(A_CENTER, arrow_cx, midY(y + 18, lsc), lsc, sel ? (GXColor) C_DARK : (GXColor) C_ORANGE, "%s", rlbl);
         } else {
-            ui_text(A_LEFT, SCR_L + 20, midY(y + 18, 0.52f), 0.52f, !avail ? (sel ? (GXColor) C_DIMSEL : (GXColor) C_DIM) : sel ? (GXColor) C_DARK : (GXColor) C_GOLD, "%s", r->label);
+            ui_text(A_LEFT, lx, midY(y + 18, lsc), lsc, !avail ? (sel ? (GXColor) C_DIMSEL : (GXColor) C_DIM) : sel ? (GXColor) C_DARK : (GXColor) C_GOLD, "%s", r->label);
         }
-        drawValue(r, y, sel);
+        drawValue(r, y, sel, row_w, show_viz);
         /* the name selects, the value changes: a slider by its left and right half, a choice back on its left and on (around) on its right */
-        mnTouch_Row(SCR_L, y - 3, SCR_W, ROW_DY, sel, r->kind == RK_ACTION || r->kind == RK_RESTORE ? PAD_BUTTON_A : 0);
-        if (avail && r->kind == RK_TOGGLE) mnTouch_RowPart(400, SCR_R - 400, PAD_BUTTON_A);
-        else if (avail && (r->kind == RK_SCALE || r->kind == RK_CHOICE)) {
-            mnTouch_RowPart(380, r->kind == RK_SCALE ? 88 : 110, PAD_BUTTON_LEFT);
-            mnTouch_RowPart(r->kind == RK_SCALE ? 468 : 490, r->kind == RK_SCALE ? 132 : 110, r->kind == RK_SCALE ? PAD_BUTTON_RIGHT : PAD_BUTTON_A);
+        mnTouch_Row(SCR_L, y - 3, row_w, ROW_DY, sel, (r->kind == RK_ACTION || r->kind == RK_RESTORE || r->kind == RK_RESTART) ? PAD_BUTTON_A : 0);
+        if (avail && r->kind == RK_TOGGLE) {
+            float tx0 = SCR_L + row_w * 0.64f;
+            mnTouch_RowPart(tx0, SCR_L + row_w - tx0, PAD_BUTTON_A);
+        } else if (avail && (r->kind == RK_SCALE || r->kind == RK_CHOICE)) {
+            float tx0 = SCR_L + row_w * 0.58f;
+            float tw = (SCR_L + row_w - tx0) * 0.5f;
+            mnTouch_RowPart(tx0, tw, PAD_BUTTON_LEFT);
+            mnTouch_RowPart(tx0 + tw, tw, r->kind == RK_SCALE ? PAD_BUTTON_RIGHT : PAD_BUTTON_A);
         }
     }
-    if (row_top > 0) ui_arrow(320, 114, 0, -4, C_GOLD);              /* more above */
-    if (row_top + VIS_ROWS < nvis) ui_arrow(320, 388, 0, 4, C_GOLD); /* more below (above note at y=398) */
+    if (row_top > 0) ui_arrow(arrow_cx, 114, 0, -4, C_GOLD);              /* more above */
+    if (row_top + VIS_ROWS < nvis) ui_arrow(arrow_cx, 388, 0, 4, C_GOLD); /* more below (above note at y=398) */
+    if (show_viz) drawStickTriggerVisualizer(cr, port);
     {
         const char* desc;
         const char* note;
         const char* prompts;
+        char desc_buf[96];
+        char note_buf[96];
+        bool needs_rst = hdset_needs_restart();
         if (rowLocked(cr)) desc = matchOnly(cr->id) ? "Change this from the Options menu, not during a match."
                                 : cr->id == HDS_CAMERA_ZOOM ? "Always 100% in online matches."
-                                                            : "Set by the room for this online match.";
+                                : (cr->id == HDS_TAP_JUMP || cr->id == HDS_RSTICK_MODE) ? "Forced to Melee standard during online matches."
+                                : cr->id == HDS_ONLINE_DELAY ? "Locked during an active online match."
+                                                             : "Set by the room for this online match.";
         else if (lowLatencyForcedOff(cr->id)) desc = "Performance Mode is Low Latency: this stays off.";
+        else if (edgeBlockedByMsaa(cr->id)) desc = "Hardware MSAA is active (0 ms display). Set Anti-Aliasing to Off to use Edge Smoothing.";
         else if (stickFullDisabled(cr->id)) desc = "Set Stick Range to MELEE to use this.";
+        else if (triggerClickDisabled(cr->id))
+            desc = hdset_get(HDS_TRIGGER_MODE) == 1 ? "Trigger Mode is Digital Only: any pull hard-presses."
+                                                    : "Trigger Mode is Analog Only: hard-press click is off.";
         else if (lightShieldUnbound(cr->id))
-            desc = hdset_is_pstv() ? "Set a Light Shield button first. A soft L2/R2 pull works too."
-                                   : "Set a Light Shield button in Button Layout first.";
-        else if (cr->kind == RK_RESTORE && restore_arm)
-            desc = page_sel == 3 ? "Press confirm again to reset all controls and button layout."
-                 : page_sel == 2 ? "Press confirm again to reset this page. Unlock All is kept."
-                                 : "Press confirm again to reset all settings on this page.";
+            desc = (hdset_is_pstv() || hdset_ext_pad_active()) ? "Set a Light Shield button first. A soft L2/R2 pull works too."
+                                                               : "Set a Light Shield button in Button Layout first.";
+        else if (cr->kind == RK_RESTORE && restore_arm) {
+            if (page_sel == 3 && hdset_map_per_port_supported()) {
+                int const mp = (map_port >= 0 && map_port < 4) ? map_port : 0;
+                snprintf(desc_buf, sizeof desc_buf, "Press confirm again to reset controls and P%d button layout.", mp + 1);
+                desc = desc_buf;
+            } else {
+                desc = page_sel == 3 ? "Press confirm again to reset all controls and button layout."
+                     : page_sel == 2 ? "Press confirm again to reset this page. Unlock All is kept."
+                                     : "Press confirm again to reset all settings on this page.";
+            }
+        } else if (restart_arm)
+            desc = "Saves all changes and relaunches Melee HD now.";
         else desc = rowDesc(cr);
 
-        if (hdset_needs_restart()) note = "RESTART GAME TO APPLY DISPLAY CHANGES";
-        else if (cr->restart || (cr->id == HDS_EDGE && !hdset_edge_live_ready() && !lowLatencyForcedOff(cr->id))) note = "TAKES EFFECT AT THE NEXT START";
-        else note = NULL;
+        if (restart_msg != NULL) {
+            note = restart_msg;
+        } else if (restart_arm) {
+            melee_vita_ui_format(note_buf, (int) sizeof note_buf, "PRESS {START} AGAIN TO APPLY & RESTART   ({B} CANCEL)");
+            note = note_buf;
+        } else if (needs_rst) {
+            melee_vita_ui_format(note_buf, (int) sizeof note_buf, "RESTART NEEDED - PRESS {START} TO APPLY & RESTART");
+            note = note_buf;
+        } else if (cr->restart || (cr->id == HDS_EDGE && !hdset_edge_live_ready() && !lowLatencyForcedOff(cr->id) && !edgeBlockedByMsaa(cr->id))) {
+            note = "TAKES EFFECT AT THE NEXT START";
+        } else {
+            note = NULL;
+        }
 
-        if (cr->kind == RK_ACTION) prompts = "{DPAD} SELECT   {A} OPEN   {B} BACK";
+        if (restart_arm) prompts = "{START} RESTART NOW   {B} CANCEL";
+        else if (cr->kind == RK_RESTART) prompts = "{A} APPLY & RESTART   {B} BACK";
+        else if (cr->kind == RK_ACTION) prompts = needs_rst ? "{A} OPEN   {START} RESTART   {B} BACK" : "{DPAD} SELECT   {A} OPEN   {B} BACK";
         else if (cr->kind == RK_RESTORE) prompts = restore_arm ? "{A} CONFIRM RESET   {B} BACK" : "{DPAD} SELECT   {A} RESET   {B} BACK";
-        else if (!rowAvailable(cr) || rowDisabled(cr)) prompts = "{DPAD} SELECT   {B} BACK";
-        else if (cr->kind == RK_SCALE) prompts = "{DPAD} SELECT/ADJUST   {B} BACK";
-        else prompts = "{DPAD} SELECT/ADJUST   {A} CHANGE   {B} BACK";
+        else if (!rowAvailable(cr) || rowDisabled(cr)) prompts = needs_rst ? "{DPAD} SELECT   {START} RESTART   {B} BACK" : "{DPAD} SELECT   {B} BACK";
+        else if (cr->kind == RK_SCALE) prompts = needs_rst ? "{DPAD} ADJUST   {START} RESTART   {B} BACK" : "{DPAD} SELECT/ADJUST   {B} BACK";
+        else prompts = needs_rst ? "{DPAD} ADJUST   {START} RESTART   {B} BACK" : "{DPAD} SELECT/ADJUST   {A} CHANGE   {B} BACK";
 
         chromeFooter(desc, note, prompts);
     }
     (void) ri;
 
-    if (in & MenuInput_LTrigger) { page_sel = (page_sel + PAGE_COUNT - 1) % PAGE_COUNT; row_sel = 0; row_top = 0; restore_arm = false; sfxMove(); }
-    else if (in & MenuInput_RTrigger) { page_sel = (page_sel + 1) % PAGE_COUNT; row_sel = 0; row_top = 0; restore_arm = false; sfxMove(); }
-    else if (in & MenuInput_Up) { row_sel = (row_sel + nvis - 1) % nvis; restore_arm = false; sfxMove(); }
-    else if (in & MenuInput_Down) { row_sel = (row_sel + 1) % nvis; restore_arm = false; sfxMove(); }
-    else if (in & MenuInput_Left) { restore_arm = false; if (rowStep(cr, -1, false)) sfxMove(); }
-    else if (in & MenuInput_Right) { restore_arm = false; if (rowStep(cr, 1, false)) sfxMove(); }
+    if (hdset_needs_restart() && (in & MenuInput_StartButton)) {
+        restore_arm = false;
+        triggerRestartAction();
+        return;
+    }
+
+    if (in & MenuInput_LTrigger) { page_sel = (page_sel + PAGE_COUNT - 1) % PAGE_COUNT; row_sel = 0; row_top = 0; restore_arm = false; restart_arm = false; restart_msg = NULL; sfxMove(); }
+    else if (in & MenuInput_RTrigger) { page_sel = (page_sel + 1) % PAGE_COUNT; row_sel = 0; row_top = 0; restore_arm = false; restart_arm = false; restart_msg = NULL; sfxMove(); }
+    else if (in & MenuInput_Up) { row_sel = (row_sel + nvis - 1) % nvis; restore_arm = false; restart_arm = false; restart_msg = NULL; sfxMove(); }
+    else if (in & MenuInput_Down) { row_sel = (row_sel + 1) % nvis; restore_arm = false; restart_arm = false; restart_msg = NULL; sfxMove(); }
+    else if (in & MenuInput_Left) { restore_arm = false; restart_arm = false; restart_msg = NULL; if (rowStep(cr, -1, false)) sfxMove(); }
+    else if (in & MenuInput_Right) { restore_arm = false; restart_arm = false; restart_msg = NULL; if (rowStep(cr, 1, false)) sfxMove(); }
     else if (in & MenuInput_Confirm) {
-        if (cr->kind == RK_RESTORE) {
+        if (cr->kind == RK_RESTART) {
+            restore_arm = false;
+            triggerRestartAction();
+        } else if (cr->kind == RK_RESTORE) {
+            restart_arm = false;
+            restart_msg = NULL;
             if (!restore_arm) {
                 restore_arm = true;
                 sfxMove();
@@ -1135,17 +1649,19 @@ static void pageFrame(u32 in, int port)
                         hdset_restore((HdSetId) r->id);
                 }
                 if (page_sel == 3) {
-                    hdset_map_reset();
+                    if (hdset_map_per_port_supported()) hdset_map_reset_port(map_port);
+                    else hdset_map_reset();
                     if (in_match) pause_map_dirty = true;
                 }
                 sfxForward();
             }
         } else if (cr->kind == RK_ACTION) {
-            restore_arm = false; screen = SCR_LAYOUT; map_sel = 0; listen_t = 0; listen_guard = 0; preset_sel = -1; map_msg = NULL;
-            /* the port that opened it edits (PS TV: shown in the header; listening stays on that pad) */
+            restore_arm = false; restart_arm = false; restart_msg = NULL;
+            screen = SCR_LAYOUT; map_sel = 0; map_top = 0; listen_t = 0; listen_guard = 0; preset_sel = -1; map_msg = NULL;
+            /* the port that opened it edits (PS TV: switchable P1..P4 with L1/R1) */
             map_port = port >= 0 && port < 4 ? port : (int) mn_802295AC();
             sfxForward();
-        } else if (rowAvailable(cr) && !rowDisabled(cr) && cr->kind != RK_SCALE) { restore_arm = false; rowStep(cr, 1, true); sfxForward(); }
+        } else if (rowAvailable(cr) && !rowDisabled(cr) && cr->kind != RK_SCALE) { restore_arm = false; restart_arm = false; restart_msg = NULL; rowStep(cr, 1, true); sfxForward(); }
         else lbAudioAx_80024030(3);
     }
 }
@@ -1299,20 +1815,38 @@ static void uiFree(void)
 /// @brief HD Settings think (the page's input and drawing, one frame)
 static void mnHdSet_Think(HSD_GObj* gp)
 {
-    u32 in = (screen == SCR_LAYOUT && hdset_is_pstv() && map_port >= 0 && map_port < 4)
-                 ? mn_80229624((u32) map_port)
-                 : mn_80229624(4);
+    u32 in;
+    if (screen == SCR_LAYOUT && listen_t > 0 && (hdset_is_pstv() || hdset_map_per_port_supported()) &&
+        map_port >= 0 && map_port < 4)
+    {
+        in = mn_80229624((u32) map_port);
+        if (map_port != 0) {
+            /* Always allow P1 Back/START to cancel when listening on an unconnected P2-P4 port. */
+            in |= mn_80229624(0) & (MenuInput_Back | MenuInput_StartButton);
+        }
+    } else {
+        in = mn_80229624(4);
+    }
     mn_804A04F0.buttons = in;
     if (!page_open) return;
     if (screen == SCR_PAGE && (in & MenuInput_Back)) {
-        sfxBack();
-        page_open = false;
-        restore_arm = false;
-        hdset_end();
-        uiFree();
-        mn_804A04F0.entering_menu = 0;
-        mn_80229894(MENU_KIND_SETTINGS, SEL_SETTINGS_3, 3);
-        return;
+        if (restart_arm) {
+            restart_arm = false;
+            restart_msg = NULL;
+            sfxBack();
+            in &= ~MenuInput_Back;
+        } else {
+            sfxBack();
+            page_open = false;
+            restore_arm = false;
+            restart_arm = false;
+            restart_msg = NULL;
+            hdset_end();
+            uiFree();
+            mn_804A04F0.entering_menu = 0;
+            mn_80229894(MENU_KIND_SETTINGS, SEL_SETTINGS_3, 3);
+            return;
+        }
     }
     hdset_tick();
     ui_frame++;
@@ -1336,7 +1870,8 @@ void mnHdSet_Enter(void)
     row_sel = 0;
     row_top = 0;
     restore_arm = false;
-   
+    restart_arm = false;
+    restart_msg = NULL;
     pause_map_dirty = false;
     preset_sel = -1;
     listen_t = 0;
@@ -1411,7 +1946,19 @@ static bool pauseChordHeld(int port)
 {
     const u64 lr = PAD_TRIGGER_L | PAD_TRIGGER_R;
     if (port < 0 || port >= 4) return false;
-    return (gm_GetButtonsPressed((u8) port) & lr) == lr;
+    if ((gm_GetButtonsPressed((u8) port) & lr) == lr) return true;
+    /* Also accept physical shoulder chord (L/L1 or L2 + R/R1 or R2) so L+R+SELECT works even if one shield is unbound or Analog Only. */
+    if (melee_vita_pad_raw_buttons_held_port != NULL && melee_vita_pad_button_mask != NULL) {
+        u32 const held = melee_vita_pad_raw_buttons_held_port(port);
+        u32 const l1 = melee_vita_pad_button_mask(4); /* L / L1 */
+        u32 const r1 = melee_vita_pad_button_mask(5); /* R / R1 */
+        u32 const l2 = melee_vita_pad_button_mask(8); /* L2 */
+        u32 const r2 = melee_vita_pad_button_mask(9); /* R2 */
+        bool const l_down = (l1 != 0 && (held & l1) != 0) || (l2 != 0 && (held & l2) != 0);
+        bool const r_down = (r1 != 0 && (held & r1) != 0) || (r2 != 0 && (held & r2) != 0);
+        if (l_down && r_down) return true;
+    }
+    return false;
 }
 
 static void repatchPausePlates(void)
@@ -1455,7 +2002,8 @@ void mnHdSet_PauseEnd(void)
     s_sel_tap = 0;
     if (hdset_pause_keys_reset != NULL) hdset_pause_keys_reset(); /* also each frame of the pause-in lockout (gmvs.c) */
     restore_arm = false;
-   
+    restart_arm = false;
+    restart_msg = NULL;
     pause_map_dirty = false;
     s_pause_select_latched = false;
     s_pause_just_closed = false;
@@ -1546,7 +2094,7 @@ bool mnHdSet_PauseTick(int port)
             mn_804D6BC8.cooldown = 0;
             if (melee_vita_pad_stop_all_rumble != NULL) melee_vita_pad_stop_all_rumble();
             hdset_begin();
-            page_sel = 0; row_sel = 0; row_top = 0; restore_arm = false; pause_map_dirty = false; screen = SCR_PAGE;
+            page_sel = 0; row_sel = 0; row_top = 0; restore_arm = false; restart_arm = false; restart_msg = NULL; pause_map_dirty = false; screen = SCR_PAGE;
             preset_sel = -1; listen_t = 0; map_port = port;
             buildBackdrop();
             page_open = true;
@@ -1575,21 +2123,29 @@ bool mnHdSet_PauseTick(int port)
     if (screen == SCR_PAGE) drainPauseSelect(port); /* ignore SELECT presses while open so closing never re-opens */
     in = mn_80229624((u32) port);
     if (screen == SCR_PAGE && (in & MenuInput_Back)) {
-        sfxBack();
-        page_open = false;
-        in_match = false;
-        pauseOverlay(false);
-        restore_arm = false;
-       
-        s_pause_just_closed = true;
-        drainPauseSelect(port);
-        hdset_end();
-        if (pause_map_dirty) {
-            pause_map_dirty = false;
-            repatchPausePlates();
+        if (restart_arm) {
+            restart_arm = false;
+            restart_msg = NULL;
+            sfxBack();
+            in &= ~MenuInput_Back;
+        } else {
+            sfxBack();
+            page_open = false;
+            in_match = false;
+            pauseOverlay(false);
+            restore_arm = false;
+            restart_arm = false;
+            restart_msg = NULL;
+            s_pause_just_closed = true;
+            drainPauseSelect(port);
+            hdset_end();
+            if (pause_map_dirty) {
+                pause_map_dirty = false;
+                repatchPausePlates();
+            }
+            uiBegin(); uiEnd(); nprim = 0; /* blank the page; the hint returns next frame */
+            return true;
         }
-        uiBegin(); uiEnd(); nprim = 0; /* blank the page; the hint returns next frame */
-        return true;
     }
     hdset_tick();
     ui_frame++;

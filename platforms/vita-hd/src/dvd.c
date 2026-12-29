@@ -22,7 +22,6 @@
 #include <psp2/kernel/threadmgr.h>
 
 #include <ctype.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,12 +29,7 @@
 #define DVD_COMPLETION_CAPACITY 32
 #define DVD_REQUEST_CAPACITY DVD_COMPLETION_CAPACITY
 #define DVD_THREAD_STACK (64u * 1024u)
-#define DVD_OVERLAY_IO_RETRIES 4
-#define DVD_OVERLAY_RESUME_RETRIES 24
-#define DVD_OVERLAY_RETRY_MS 25u
-#define DVD_OVERLAY_RESUME_WINDOW_US UINT64_C(10000000)
 
-extern uint32_t melee_vita_resume_epoch(void) __attribute__((weak));
 extern void melee_disc_fg_begin(void) __attribute__((weak));
 extern void melee_disc_fg_end(void) __attribute__((weak));
 extern void melee_disc_cache_set_dvd_live(int live) __attribute__((weak));
@@ -46,64 +40,10 @@ extern void melee_disc_cache_set_dvd_live(int live) __attribute__((weak));
 #define MELEE_DVD_LWMUTEX_ATTR 0
 #endif
 
-static atomic_uint s_overlay_seen_resume_epoch;
-static atomic_ullong s_overlay_last_resume_us;
-
-static uint32_t dvd_resume_epoch(void)
-{
-    return melee_vita_resume_epoch != NULL ? melee_vita_resume_epoch() : 0u;
-}
-
-static int dvd_recently_resumed(uint32_t epoch)
-{
-    uint32_t prev;
-    uint64_t now, seen;
-    if (epoch == 0u) return 0;
-    now = mio_now_us();
-    prev = atomic_load(&s_overlay_seen_resume_epoch);
-    if (epoch > prev) {
-        atomic_store(&s_overlay_seen_resume_epoch, epoch);
-        atomic_store(&s_overlay_last_resume_us, now);
-        return 1;
-    }
-    seen = atomic_load(&s_overlay_last_resume_us);
-    return seen != 0u && now >= seen && (now - seen) < DVD_OVERLAY_RESUME_WINDOW_US;
-}
-
-static unsigned overlay_retry_delay_ms(int attempt)
-{
-    if (attempt <= 1) return DVD_OVERLAY_RETRY_MS;
-    if (attempt == 2) return 50u;
-    if (attempt == 3) return 100u;
-    if (attempt == 4) return 200u;
-    return 400u;
-}
-
-/* Overlay files.  DVDFileInfo.startAddr is a disc offset; an overlay file gets a tagged one instead: 0x80000000 | slot << 24 | offset in the
- * file (so an overlay file can be at most 16 MiB: larger ones are refused with a log line).  FST entries >= fst_count + slot name them. */
+/* Overlay / drop-in mod files: DVDFileInfo.startAddr holds VITA_DVD_OVERLAY_BASE | overlay_idx (preserving
+ * DVDFileInfo ABI and devcom.c's bit-31 RAM-cache bypass), while DVDRead* passes the file offset separately
+ * to melee_disc_overlay_read() (8-slot LRU FD cache in disc.c, up to 2048 files & 2 GiB each). */
 #define VITA_DVD_OVERLAY_BASE 0x80000000u
-#define VITA_DVD_OVERLAY_SHIFT 24u
-#define VITA_DVD_OVERLAY_OFFSET_MASK 0x00FFFFFFu
-#define VITA_DVD_OVERLAY_MAX_LEN (VITA_DVD_OVERLAY_OFFSET_MASK + 1u - DVD_MIN_TRANSFER_SIZE)
-#define VITA_DVD_OVERLAY_COUNT 16u
-
-typedef struct {
-    char path[96];       /* the disc path it replaces, lower case, no leading slash */
-    char host[200];      /* (disc.c lists only overlay files whose host path fits MeleeDiscExtent.path, 200) */
-    mio_fd fd;
-    u32 length;
-    u32 epoch;           /* resume epoch when fd was opened */
-} VitaDvdOverlay;
-
-static VitaDvdOverlay s_overlays[VITA_DVD_OVERLAY_COUNT];
-static u32 s_overlay_count;
-static volatile int s_overlay_lock;   /* overlay reads come from the reader thread and the game thread: the reopen below swaps the fd */
-
-static void overlay_lock(void)
-{
-    while (__atomic_exchange_n(&s_overlay_lock, 1, __ATOMIC_ACQUIRE)) sceKernelDelayThread(100);
-}
-static void overlay_unlock(void) { __atomic_store_n(&s_overlay_lock, 0, __ATOMIC_RELEASE); }
 
 typedef struct {
     DVDCommandBlock* block;
@@ -122,6 +62,7 @@ typedef struct {
     void* output;
     u32 length;
     u32 offset;
+    s32 overlay_idx;   /* -1 for disc read, >= 0 for disc.c overlay index */
     s32 priority;
     u64 queued_at;
 } VitaDvdRequest;
@@ -229,90 +170,14 @@ static s32 find_child(s32 directory, const char* name, size_t length)
     return -1;
 }
 
-/* Absolute reads from any thread: an overlay file (tagged offset) or the disc layer. */
-static s32 read_at_raw(void* output, u32 length, u32 offset)
+/* Reads from any thread: an overlay file (overlay_idx >= 0, offset = file offset) or the disc layer (overlay_idx < 0, offset = disc offset). */
+static s32 read_at_raw(s32 overlay_idx, void* output, u32 length, u32 offset)
 {
     if (output == NULL) return DVD_RESULT_FATAL_ERROR;
-    if (offset & VITA_DVD_OVERLAY_BASE) {
-        u32 slot = (offset >> VITA_DVD_OVERLAY_SHIFT) & 0x7Fu;
-        u32 file_offset = offset & VITA_DVD_OVERLAY_OFFSET_MASK;
-        VitaDvdOverlay* overlay;
-        u32 ov_len;
-        u32 available;
-        overlay_lock();
-        if (slot >= s_overlay_count) {
-            overlay_unlock();
-            return DVD_RESULT_FATAL_ERROR;
-        }
-        overlay = &s_overlays[slot];
-        ov_len = overlay->length;
-        overlay_unlock();
-        if ((u64) file_offset + (u64) length > (u64) VITA_DVD_OVERLAY_OFFSET_MASK + 1u ||
-            (u64) file_offset + (u64) length > (u64) ov_len + DVD_MIN_TRANSFER_SIZE - 1u)
-            return DVD_RESULT_FATAL_ERROR;
-        available = file_offset < ov_len ? ov_len - file_offset : 0;
-        if (available > length) available = length;
-        if (available != 0) {
-            int attempt;
-            int max_retries = dvd_recently_resumed(dvd_resume_epoch())
-                                  ? DVD_OVERLAY_RESUME_RETRIES : DVD_OVERLAY_IO_RETRIES;
-            int ok = 0;
-            for (attempt = 0; attempt <= max_retries; ++attempt) {
-                const uint32_t epoch = dvd_resume_epoch();
-                int64_t got = -1;
-                if (attempt > 0) sceKernelDelayThread((SceUInt) (overlay_retry_delay_ms(attempt) * 1000u));
-                overlay_lock();
-                if (slot >= s_overlay_count || overlay->length == 0u) {
-                    overlay_unlock();
-                    return DVD_RESULT_FATAL_ERROR;
-                }
-                if (overlay->fd < 0 || overlay->epoch < epoch || attempt > 0) {
-                    mio_fd fresh = mio_open(overlay->host);
-                    if (fresh >= 0) {
-                        if (overlay->fd >= 0) mio_close(overlay->fd);
-                        overlay->fd = fresh;
-                        overlay->epoch = epoch;
-                    } else if (overlay->epoch < epoch && overlay->fd >= 0) {
-                        /* Stale post-resume handle while SD2Vita is remounting: drop it and retry after backoff. */
-                        mio_close(overlay->fd);
-                        overlay->fd = -1;
-                    }
-                }
-                if (overlay->fd >= 0) {
-                    u32 file_done = 0;
-                    int io_err = 0;
-                    while (file_done < available) {
-                        const int64_t step = mio_pread(overlay->fd, (u8*) output + file_done,
-                                                       available - file_done,
-                                                       (uint64_t) file_offset + file_done);
-                        if (step < 0) { io_err = 1; got = step; break; }
-                        if (step == 0) break;
-                        file_done += (u32) step;
-                    }
-                    if (!io_err) got = (int64_t) file_done;
-                    if (got == (int64_t) available) {
-                        ok = 1;
-                    } else {
-                        mio_close(overlay->fd);
-                        overlay->fd = -1;
-                    }
-                }
-                overlay_unlock();
-                if (ok) break;
-                if (dvd_resume_epoch() != epoch || dvd_recently_resumed(epoch)) {
-                    max_retries = DVD_OVERLAY_RESUME_RETRIES;
-                } else if (got > 0) {
-                    /* Positive short read with no resume: genuine EOF / damaged overlay file. */
-                    break;
-                }
-                melee_vita_log_warn("[DVD] overlay pread failed slot=%u off=%u len=%u rc=%d attempt=%d/%d; reopening",
-                                    (unsigned) slot, (unsigned) file_offset, (unsigned) available,
-                                    (int) got, attempt + 1, max_retries + 1);
-            }
-            if (!ok) return DVD_RESULT_FATAL_ERROR;
-        }
-        memset((u8*) output + available, 0, length - available);
-        return (s32) length;
+    if (overlay_idx >= 0) {
+        return melee_disc_overlay_read((u32) overlay_idx, output, length, offset) < 0
+                   ? DVD_RESULT_FATAL_ERROR
+                   : (s32) length;
     }
     return melee_disc_read(output, length, offset) < 0 ? DVD_RESULT_FATAL_ERROR : (s32) length;
 }
@@ -333,16 +198,16 @@ static void note_good_read(void)
     }
 }
 
-#define DVD_QUICK_ANSWERS 5        /* answers in a row that came with nobody there (no screen, or the screen's timeout) before the read is given up */
+#define DVD_QUICK_ANSWERS 2        /* answers in a row that came with nobody there (no screen, or the screen's timeout) before the read is given up */
 #define DVD_QUICK_ANSWER_US 400000u /* the screen takes no button before 0.5 s: a faster answer is not a person */
 
 /* The disc layer already retried (disc.c: 4 times, 24 after a resume) and still failed.  Instead of the GameCube's "turn the power OFF" screen
  * (which can never clear), the Vita error screen says what to check and offers Try again / Exit; a read that then works carries on as if
  * nothing happened.  A player is asked for as long as they choose Try again: an error handed to the game latches its disc queue for good (devcom.c
  * HSD_DevCom_804D7804: no load callback runs again, "Loading" for ever).  Only with nobody there (no screen, or DVD_QUICK_ANSWERS timeouts in a row:
- * 20 s in an unattended test run, 50 min on a player's console, which may then sleep) does the read fail and the drive status go FATAL.
+ * 8 s in an unattended test run, 20 min on a player's console, which may then sleep) does the read fail and the drive status go FATAL.
  * Runs on the thread that read (reader or game thread). */
-static s32 read_with_user_retry(void* output, u32 length, u32 offset, s32 first)
+static s32 read_with_user_retry(s32 overlay_idx, void* output, u32 length, u32 offset, s32 first)
 {
     char detail[120];
     int attempt, quick = 0;
@@ -350,8 +215,13 @@ static s32 read_with_user_retry(void* output, u32 length, u32 offset, s32 first)
     for (attempt = 0; r < 0 && quick < DVD_QUICK_ANSWERS; ++attempt) {
         u64 asked;
         int answer;
-        snprintf(detail, sizeof(detail), "%s read failed at 0x%08X (%u bytes)", (offset & VITA_DVD_OVERLAY_BASE) ? "overlay file" : melee_disc_mode_name(),
-                 (unsigned) offset, (unsigned) length);
+        if (overlay_idx >= 0) {
+            snprintf(detail, sizeof(detail), "overlay file #%d read failed at 0x%08X (%u bytes)",
+                     (int) overlay_idx, (unsigned) offset, (unsigned) length);
+        } else {
+            snprintf(detail, sizeof(detail), "%s read failed at 0x%08X (%u bytes)",
+                     melee_disc_mode_name(), (unsigned) offset, (unsigned) length);
+        }
         melee_vita_log_err("[DVD] %s; asking the player (try %d)", detail, attempt + 1);
         asked = mio_now_us();
         answer = melee_bootui_error(BUI_ERR_DISC_READ, detail, 1);
@@ -363,7 +233,7 @@ static s32 read_with_user_retry(void* output, u32 length, u32 offset, s32 first)
         }
         if (answer == BOOTUI_CONTINUE_TIMED_OUT || mio_now_us() - asked < DVD_QUICK_ANSWER_US) ++quick;
         else quick = 0;   /* a person pressed Try again */
-        r = read_at_raw(output, length, offset);
+        r = read_at_raw(overlay_idx, output, length, offset);
     }
     if (r < 0) note_fatal_read_error(offset, length);
     else note_good_read();
@@ -371,16 +241,19 @@ static s32 read_with_user_retry(void* output, u32 length, u32 offset, s32 first)
 }
 
 /* The GPU-side caches (vgx, write-tracked mode) learn that this memory changed. */
-static s32 read_at(void* output, u32 length, u32 offset)
+static s32 read_at(s32 overlay_idx, void* output, u32 length, u32 offset)
 {
-    s32 r = read_at_raw(output, length, offset);
-    if (r < 0) r = read_with_user_retry(output, length, offset, r);
+    s32 r = read_at_raw(overlay_idx, output, length, offset);
+    if (r < 0) r = read_with_user_retry(overlay_idx, output, length, offset, r);
     else if (__atomic_load_n(&s_fatal_read_error, __ATOMIC_RELAXED)) note_good_read();
     if (r > 0) melee_hd_renderer_notify_write(output, (size_t) r);
     return r;
 }
 
-static s32 read_at_async(void* output, u32 length, u32 offset) { return read_at(output, length, offset); }
+static s32 read_at_async(s32 overlay_idx, void* output, u32 length, u32 offset)
+{
+    return read_at(overlay_idx, output, length, offset);
+}
 
 static void lock_queues(void)
 {
@@ -435,12 +308,12 @@ static int dvd_reader_thread(SceSize args, void* argp)
         started = sceKernelGetProcessTimeWide();
 #endif
         if (melee_disc_fg_begin) melee_disc_fg_begin();
-        result = read_at_async(request.output, request.length, request.offset);
+        result = read_at_async(request.overlay_idx, request.output, request.length, request.offset);
         if (melee_disc_fg_end) melee_disc_fg_end();
         if (result < 0) {
             melee_vita_log_err(
-                "[DVD] async read failed off=0x%08X len=%u",
-                (unsigned) request.offset, (unsigned) request.length);
+                "[DVD] async read failed ov=%d off=0x%08X len=%u",
+                (int) request.overlay_idx, (unsigned) request.offset, (unsigned) request.length);
         }
         lock_queues();
         s_inflight_output = NULL;
@@ -538,21 +411,9 @@ void melee_vita_dvd_shutdown(void)
         sceKernelSignalSema(s_request_sema, 1);
         sceKernelWaitThreadEnd(s_dvd_thread, NULL, NULL);
     }
-    overlay_lock();
     if (s_dvd_thread >= 0) sceKernelDeleteThread(s_dvd_thread);
     if (s_queue_mutex >= 0) sceKernelDeleteLwMutex(&s_queue_lw);
     if (s_request_sema >= 0) sceKernelDeleteSema(s_request_sema);
-    {
-        u32 i;
-        for (i = 0; i < s_overlay_count; i++) {
-            if (s_overlays[i].fd >= 0) mio_close(s_overlays[i].fd);
-            s_overlays[i].fd = -1;
-            s_overlays[i].length = 0;
-            s_overlays[i].epoch = 0;
-        }
-        s_overlay_count = 0;
-    }
-    overlay_unlock();
     melee_disc_unmount();
     s_dvd_thread = s_queue_mutex = s_request_sema = -1;
     s_fst = NULL;
@@ -824,85 +685,15 @@ failure:
     s_fst_size = s_fst_count = 0;
 }
 
-/* An overlay file for `path`, opened on first use.  Returns the FST-like entry number (fst_count + slot) or -1. */
-static s32 find_overlay(const char* path)
-{
-    char host[200];
-    char key[96];
-    u32 i;
-    int64_t size;
-    size_t n;
-    uint32_t open_epoch;
-    mio_fd fd;
-    s32 slot_ret;
-    if (melee_disc_overlay_path(path, host, sizeof(host)) == NULL) return -1;
-    while (*path == '/') ++path;
-    n = strlen(path);
-    if (n >= sizeof(key)) return -1;
-    for (i = 0; i < n; i++) key[i] = (char) tolower((unsigned char) path[i]);
-    key[n] = '\0';
-
-    overlay_lock();
-    for (i = 0; i < s_overlay_count; i++) {
-        if (strcmp(s_overlays[i].path, key) == 0) {
-            slot_ret = s_overlays[i].length != 0u ? (s32) (s_fst_count + i) : -1;
-            overlay_unlock();
-            return slot_ret;
-        }
-    }
-    if (s_overlay_count >= VITA_DVD_OVERLAY_COUNT) {
-        overlay_unlock();
-        return -1;
-    }
-    overlay_unlock();
-
-    size = mio_size(host);
-    if (size <= 0 || (u64) size > (u64) VITA_DVD_OVERLAY_MAX_LEN) {
-        melee_vita_log_warn("[DVD] overlay %s refused (size %d KiB, limit %u bytes)",
-                            host, (int) (size >> 10), (unsigned) VITA_DVD_OVERLAY_MAX_LEN);
-        return -1;
-    }
-    open_epoch = dvd_resume_epoch();
-    fd = mio_open(host);
-    if (fd < 0) return -1;
-
-    overlay_lock();
-    for (i = 0; i < s_overlay_count; i++) {
-        if (strcmp(s_overlays[i].path, key) == 0) {
-            slot_ret = s_overlays[i].length != 0u ? (s32) (s_fst_count + i) : -1;
-            overlay_unlock();
-            mio_close(fd);
-            return slot_ret;
-        }
-    }
-    if (s_overlay_count >= VITA_DVD_OVERLAY_COUNT) {
-        overlay_unlock();
-        mio_close(fd);
-        return -1;
-    }
-    {
-        const u32 slot = s_overlay_count;
-        s_overlays[slot].fd = fd;
-        snprintf(s_overlays[slot].path, sizeof(s_overlays[0].path), "%s", key);
-        snprintf(s_overlays[slot].host, sizeof(s_overlays[0].host), "%s", host);
-        s_overlays[slot].length = (u32) size;
-        s_overlays[slot].epoch = open_epoch;
-        s_overlay_count = slot + 1u;
-        slot_ret = (s32) (s_fst_count + slot);
-    }
-    overlay_unlock();
-    melee_vita_log_info("[DVD] overlay: %s replaces the disc's %s", host, key);
-    return slot_ret;
-}
-
 s32 DVDConvertPathToEntrynum(const char* path)
 {
     s32 current;
     const char* cursor;
     if (!s_initialized || path == NULL) return -1;
     {
-        s32 overlay = find_overlay(path);
-        if (overlay >= 0) return overlay;
+        uint32_t ov_size = 0;
+        int32_t ov_idx = melee_disc_overlay_find_index(path, &ov_size);
+        if (ov_idx >= 0 && ov_size > 0u) return (s32) (s_fst_count + (u32) ov_idx);
     }
     current = path[0] == '/' ? 0 : s_current_dir;
     cursor = path + (path[0] == '/');
@@ -937,15 +728,11 @@ BOOL DVDFastOpen(s32 entry, DVDFileInfo* info)
 {
     if (!s_initialized || info == NULL || entry < 0) return FALSE;
     if ((u32) entry >= s_fst_count) {
-        u32 slot = (u32) entry - s_fst_count;
-        u32 ov_len = 0u;
-        overlay_lock();
-        if (slot < s_overlay_count) ov_len = s_overlays[slot].length;
-        overlay_unlock();
+        const u32 ov_idx = (u32) entry - s_fst_count;
+        const u32 ov_len = melee_disc_overlay_size(ov_idx);
         if (ov_len == 0u) return FALSE;
         memset(info, 0, sizeof(*info));
-        info->startAddr = VITA_DVD_OVERLAY_BASE |
-                          (slot << VITA_DVD_OVERLAY_SHIFT);
+        info->startAddr = VITA_DVD_OVERLAY_BASE | ov_idx;
         info->length = ov_len;
         info->cb.state = DVD_STATE_END;
         return TRUE;
@@ -982,9 +769,8 @@ static BOOL dvd_read_range_valid(const DVDFileInfo* info, s32 length, s32 offset
         (uint64_t) info->length + DVD_MIN_TRANSFER_SIZE - 1u)
         return FALSE;
     if (info->startAddr & VITA_DVD_OVERLAY_BASE) {
-        if ((u32) offset > VITA_DVD_OVERLAY_OFFSET_MASK ||
-            (uint64_t) (u32) offset + (uint64_t) (u32) length >
-                (uint64_t) VITA_DVD_OVERLAY_OFFSET_MASK + 1u)
+        if ((uint64_t) (u32) offset + (uint64_t) (u32) length >
+            UINT64_C(0x7FFFFFFF) + DVD_MIN_TRANSFER_SIZE - 1u)
             return FALSE;
     } else {
         if ((uint64_t) info->startAddr + (uint64_t) (u32) offset +
@@ -998,12 +784,18 @@ s32 DVDReadPrio(DVDFileInfo* info, void* output, s32 length, s32 offset,
                 s32 priority)
 {
     s32 result;
+    s32 ov_idx;
+    u32 read_off;
     (void) priority;
     if (!dvd_read_range_valid(info, length, offset))
         return DVD_RESULT_FATAL_ERROR;
+    ov_idx = (info->startAddr & VITA_DVD_OVERLAY_BASE)
+                 ? (s32) (info->startAddr & ~VITA_DVD_OVERLAY_BASE)
+                 : -1;
+    read_off = ov_idx >= 0 ? (u32) offset : info->startAddr + (u32) offset;
     info->cb.state = DVD_STATE_BUSY;
-    result = read_at(output, (u32) length, info->startAddr + (u32) offset);
-    if (result < 0) note_fatal_read_error(info->startAddr + (u32) offset, (u32) length);
+    result = read_at(ov_idx, output, (u32) length, read_off);
+    if (result < 0) note_fatal_read_error(read_off, (u32) length);
     info->cb.transferredSize = result >= 0 ? (u32) result : 0;
     info->cb.state = result >= 0 ? DVD_STATE_END : DVD_STATE_FATAL_ERROR;
     return result;
@@ -1014,6 +806,7 @@ BOOL DVDReadAsyncPrio(DVDFileInfo* info, void* output, s32 length, s32 offset,
 {
     VitaDvdRequest request;
     s32 result;
+    s32 ov_idx;
     if (!dvd_read_range_valid(info, length, offset)) {
         melee_vita_log_warn("[DVD] async read rejected start=0x%08x file_len=%u off=%d len=%d",
                             info != NULL ? (unsigned) info->startAddr : 0u,
@@ -1024,6 +817,9 @@ BOOL DVDReadAsyncPrio(DVDFileInfo* info, void* output, s32 length, s32 offset,
     /* Exiting: a read a completion callback asks for during the drain is accepted and never completes.  Refusing it made DevCom report a
      * cancelled load to callbacks that assert on one (lbfile, lbdvd): a panic on the way out. */
     if (s_async_stopping) return TRUE;
+    ov_idx = (info->startAddr & VITA_DVD_OVERLAY_BASE)
+                 ? (s32) (info->startAddr & ~VITA_DVD_OVERLAY_BASE)
+                 : -1;
     info->callback = callback;
     info->cb.state = DVD_STATE_BUSY;
     request.block = &info->cb;
@@ -1032,12 +828,13 @@ BOOL DVDReadAsyncPrio(DVDFileInfo* info, void* output, s32 length, s32 offset,
     request.file_callback = callback;
     request.output = output;
     request.length = (u32) length;
-    request.offset = info->startAddr + (u32) offset;
+    request.overlay_idx = ov_idx;
+    request.offset = ov_idx >= 0 ? (u32) offset : info->startAddr + (u32) offset;
     request.priority = priority;
     request.queued_at = sceKernelGetProcessTimeWide();
     if (queue_request(&request)) return TRUE;
     if (!s_async_ready) {
-        result = read_at(output, (u32) length, request.offset);
+        result = read_at(request.overlay_idx, output, (u32) length, request.offset);
         if (result < 0) note_fatal_read_error(request.offset, request.length);
         queue_completion_locked(&request, result);
         return TRUE;
@@ -1065,12 +862,13 @@ int DVDReadAbsAsyncPrio(DVDCommandBlock* block, void* output, s32 length,
     request.file_callback = NULL;
     request.output = output;
     request.length = (u32) length;
+    request.overlay_idx = -1;
     request.offset = (u32) offset;
     request.priority = priority;
     request.queued_at = sceKernelGetProcessTimeWide();
     if (queue_request(&request)) return TRUE;
     if (!s_async_ready) {
-        result = read_at(output, (u32) length, request.offset);
+        result = read_at(-1, output, (u32) length, request.offset);
         if (result < 0) note_fatal_read_error(request.offset, request.length);
         queue_completion_locked(&request, result);
         return TRUE;

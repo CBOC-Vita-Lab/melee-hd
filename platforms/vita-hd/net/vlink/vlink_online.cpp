@@ -85,14 +85,20 @@ void BuildConfig(OnlineConfig* cfg) {
     cfg->port = uint16_t(EnvInt("MLH_NET_PORT", kDefaultPort));
 #endif
     cfg->punch.intervalMs = uint32_t(EnvInt("MLH_NET_PUNCH_INTERVAL_MS", int(cfg->punch.intervalMs)));
+    cfg->punch.fastIntervalMs = uint32_t(EnvInt("MLH_NET_PUNCH_FAST_MS", int(cfg->punch.fastIntervalMs)));
     cfg->punch.timeoutMs = uint32_t(EnvInt("MLH_NET_PUNCH_TIMEOUT_MS", int(cfg->punch.timeoutMs)));
     cfg->punch.keepaliveMs = uint32_t(EnvInt("MLH_NET_KEEPALIVE_MS", int(cfg->punch.keepaliveMs)));
     cfg->punch.staleMs = uint32_t(EnvInt("MLH_NET_STALE_MS", int(cfg->punch.staleMs)));
     // the transport declares a member lost only after the game's own keep-alive limit has passed (MLH_LAN_KEEPALIVE_MS, 20 s), never before
     cfg->punch.lostMs = uint32_t(EnvInt("MLH_NET_PEER_LOST_MS", int(cfg->punch.lostMs)));
     cfg->forceTryLocal = EnvInt("MLH_NET_TRY_LOCAL", 0) != 0;
-    // A1/A12/A11: symmetric NAT policy, the fault shim, the stage limits (all in milliseconds, 0 = no limit)
-    cfg->punch.symmetricRelay = EnvInt("MLH_NET_SYM_RELAY", 1) != 0;
+    // Melee HD 1.2: relax symmetricRelay so one symmetric + one cone NAT still races direct punching in parallel while
+    // TURN allocates as fallback and seamlessly upgrades off TURN as soon as a direct PUNCH_ACK succeeds.
+    cfg->punch.symmetricRelay = EnvInt("MLH_NET_SYM_RELAY", 0) != 0;
+    // Melee HD 1.2: dedicated Online I/O worker thread (2 ms cadence off Core 0) and async UPnP/NAT-PMP port mapping.
+    cfg->ioThread = EnvInt("MLH_NET_IO_THREAD", 1) != 0;
+    cfg->ioPollMs = uint32_t(EnvInt("MLH_NET_IO_POLL_MS", int(cfg->ioPollMs)));
+    cfg->portMap = EnvInt("MLH_NET_PORTMAP", 1) != 0;
     // the relay (TURN) path: on by default; MLH_NET_RELAY_ONLY=1 is the player setting "Connection: Relay only" (Auto = unset / 0)
     cfg->relayEnabled = EnvInt("MLH_NET_RELAY", 1) != 0;
     cfg->relayOnly = (g_relayOnlyOverride >= 0 ? g_relayOnlyOverride : EnvInt("MLH_NET_RELAY_ONLY", 0)) != 0;
@@ -235,21 +241,14 @@ int NpNetAttach(const char* roomCode, int spectate, const char* playerName) {
 int NpNetSlotInfo(int slot, unsigned int* vip, char* name, int cap, int* connected) {
     if (name && cap > 0) name[0] = 0;
     if (connected) *connected = 0;
-    if (!g_net || slot < 0 || slot >= kMaxSlots) return 0;
-    Signal* sg = g_net->GetSignal();
-    if (!sg || sg->GetStatus() != Signal::IN_ROOM) return 0;
-    const SigMember& m = sg->Room().members[slot];
-    if (!m.present) return 0;
-    if (vip) *vip = m.vip;
-    if (name && cap > 0) snprintf(name, size_t(cap), "%s", m.name);
-    if (connected) *connected = (slot == g_net->MySlot()) ? 1 : (g_net->PeerAt(slot).GetState() == Peer::CONNECTED ? 1 : 0);
+    if (!g_net) return 0;
+    uint32_t v = 0;
+    if (!g_net->SlotInfo(slot, &v, name, cap, connected)) return 0;
+    if (vip) *vip = v;
     return 1;
 }
 int NpNetMySlot(void) { return g_net ? g_net->MySlot() : -1; }
-int NpNetHostSlot(void) {
-    if (!g_net || !g_net->GetSignal() || g_net->GetSignal()->GetStatus() != Signal::IN_ROOM) return -1;
-    return g_net->GetSignal()->Room().hostSlot;
-}
+int NpNetHostSlot(void) { return g_net ? g_net->CurrentHostSlot() : -1; }
 unsigned int NpNetMyVip(void) { return g_net ? g_net->MyVip() : 0; }
 int NpNetJoin(const char* inviteCode, const char* playerName) {
     if (!inviteCode || !*inviteCode) return 0;
@@ -261,7 +260,7 @@ int NpNetJoin(const char* inviteCode, const char* playerName) {
 
 void NpNetPoll(void) {
     HttpPump();   // requests that outlive a session (the leave message) are reaped here
-    if (g_net) g_net->Tick();
+    if (g_net && !g_net->IoThreadRunning()) g_net->Tick();
 }
 
 // beta diagnostics: the session's numbers the leave request carries ({"summary":...}); taken once by the next NpNetLeave.
@@ -306,26 +305,20 @@ int NpNetMemberCount(void) {
 // no well-formed code. Called by the session's pump (the thread that polls the signal), never logged.
 int NpNetMemberCode(int slot, unsigned int* vip, char* out, int cap) {
     if (out && cap > 0) out[0] = 0;
-    if (!g_net || !out || cap < 10 || slot < 0 || slot >= kMaxSlots) return 0;
-    Signal* sg = g_net->GetSignal();
-    if (!sg || sg->GetStatus() != Signal::IN_ROOM) return 0;
-    const SigMember& m = sg->Room().members[slot];
-    if (!m.present || !m.code[0] || m.slot != slot) return 0;
-    if (!SigPlayerCode(m.code, out)) return 0;
-    if (vip) *vip = m.vip;
+    if (!g_net) return 0;
+    uint32_t v = 0;
+    if (!g_net->MemberCode(slot, &v, out, cap)) return 0;
+    if (vip) *vip = v;
     return 1;
 }
 
 // svcfix3: see np_online_api.h. Only a shared name has a label to show; every other name stays what the members told each other.
 int NpNetMemberLabel(int slot, unsigned int* vip, char* out, int cap) {
     if (out && cap > 0) out[0] = 0;
-    if (!g_net || !out || cap < 16 || slot < 0 || slot >= kMaxSlots) return 0;
-    Signal* sg = g_net->GetSignal();
-    if (!sg || sg->GetStatus() != Signal::IN_ROOM) return 0;
-    const SigMember& m = sg->Room().members[slot];
-    if (!m.present || m.slot != slot || !m.nameDup || !m.label[0]) return 0;
-    snprintf(out, size_t(cap), "%s", m.label);
-    if (vip) *vip = m.vip;
+    if (!g_net) return 0;
+    uint32_t v = 0;
+    if (!g_net->MemberLabel(slot, &v, out, cap)) return 0;
+    if (vip) *vip = v;
     return 1;
 }
 
@@ -412,7 +405,7 @@ int NpNetRadioPoll(int request) {
         } else return -2;
         if (!g_net) return -1;
     }
-    g_net->Tick();
+    if (!g_net->IoThreadRunning()) g_net->Tick();
 #if !defined(NP_TARGET_VITA)
     // Test harness hand-over of the host's invite code to the joining process (MLH_NET_INVITE_FILE)
     if (const char* file = getenv("MLH_NET_INVITE_FILE")) {
@@ -449,6 +442,11 @@ int NpNetLocalEndpoint(unsigned int* ip, unsigned short* port) {
 }
 void NpNetSetMappedCandidate(unsigned int ip, unsigned short port) {
     if (g_net) g_net->SetMappedCandidate(NpNet::Addr(uint32_t(ip), uint16_t(port)));
+}
+int NpNetMatchId(char* out, int cap) {
+    if (out && cap > 0) out[0] = 0;
+    if (!g_net || !out || cap <= 0) return 0;
+    return g_net->MatchId(out, size_t(cap)) ? 1 : 0;
 }
 
 }  // extern "C"

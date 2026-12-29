@@ -22,7 +22,8 @@ def main(argv):
         m = re.match(r"(?:.*/)?[^/:]+\.a:([^:]+):[0-9a-f]+ ([WVTDBR]) (\S+)", line)
         if m:
             (weak if m[2] in "WV" else strong)[m[3]].add(m[1])
-    text = open(argv[1], errors="replace").read()
+    with open(argv[1], errors="replace") as f:
+        text = f.read()
     text = text[text.find("Memory Configuration"):]
     # " .text.<symbol>\n   0x<address>  0x<size> <archive>(<object>)": sections are one function or variable each; discarded ones have address 0
     linked = collections.defaultdict(set)

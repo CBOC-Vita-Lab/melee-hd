@@ -5,13 +5,18 @@
 #if defined(NP_TARGET_VITA)
 
 #include "np_net.h"
+#include "../vlink_rx_ring.h"
 #include "../vlink_vita_radio.h"
 
+#include <psp2/kernel/cpu.h>
+#include <psp2/kernel/error.h>
+#include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/net/net.h>
 #include <psp2/net/netctl.h>
 #include <psp2/sysmodule.h>
 
+#include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -99,8 +104,10 @@ uint32_t NetUpLocked() {
 
 class VitaUdp : public Udp {
 public:
-    VitaUdp() : sock_(-1), port_(0) {}
+    VitaUdp() : sock_(-1), port_(0), epoll_(-1), rxThread_(-1), rxRun_(false), wantRxThread_(false), rxWorkerActive_(false) {}
     ~VitaUdp() override { Close(); }
+
+    void EnableRxThread(bool on) override { wantRxThread_ = on; }
 
     bool Open(uint16_t port) override {
         if (sock_ >= 0) return true;
@@ -141,9 +148,18 @@ public:
             Close();
             return false;
         }
-        int rcv = 128 * 1024;   // the game drains the socket once a frame: room for a long frame's worth of datagrams
-        if (const int rc = sceNetSetsockopt(sock_, SCE_NET_SOL_SOCKET, SCE_NET_SO_RCVBUF, &rcv, sizeof rcv); rc < 0)   // Galaxy: checked and logged
-            NPN_LOG("SO_RCVBUF %d KiB refused 0x%08X (sceNet pool too small?): the system default is used\n", rcv / 1024, unsigned(rc));
+        int tos = 0xB8;   // DSCP EF (46 << 2) -> WMM Voice (AC_VO) for low-latency Wi-Fi queueing
+        if (const int trc = sceNetSetsockopt(sock_, SCE_NET_IPPROTO_IP, SCE_NET_IP_TOS, &tos, sizeof tos); trc < 0)
+            NPN_LOG("IP_TOS 0x%02X refused 0x%08X (ignored)\n", unsigned(tos), unsigned(trc));
+        else
+            NPN_LOG("IP_TOS 0x%02X set (WMM Voice)\n", unsigned(tos));
+        int rcv = 128 * 1024;   // room for bursts of datagrams; fall back to 64 KiB if pool is tight
+        if (const int rc = sceNetSetsockopt(sock_, SCE_NET_SOL_SOCKET, SCE_NET_SO_RCVBUF, &rcv, sizeof rcv); rc < 0) {
+            NPN_LOG("SO_RCVBUF %d KiB refused 0x%08X: trying 64 KiB\n", rcv / 1024, unsigned(rc));
+            rcv = 64 * 1024;
+            if (const int rc2 = sceNetSetsockopt(sock_, SCE_NET_SOL_SOCKET, SCE_NET_SO_RCVBUF, &rcv, sizeof rcv); rc2 < 0)
+                NPN_LOG("SO_RCVBUF 64 KiB refused 0x%08X: the system default is used\n", unsigned(rc2));
+        }
         SceNetSockaddrIn local;
         bool bound = false;
         for (int t = 0; t < kPortTries && !bound; ++t) {   // C3
@@ -200,9 +216,11 @@ public:
         }
         port_ = port;
         NPN_LOG("UDP socket bound to port %u\n", unsigned(port));   // mp74: the log never showed which port a successful online bind got
+        if (wantRxThread_) StartRxWorker();
         return true;
     }
     void Close() override {
+        StopRxWorker();
         if (sock_ >= 0) sceNetSocketClose(sock_);
         sock_ = -1;
     }
@@ -226,7 +244,21 @@ public:
     }
 
     int RecvFrom(Addr* from, void* buffer, size_t capacity) override {
+        return RecvFromTimed(from, buffer, capacity, nullptr);
+    }
+
+    int RecvFromTimed(Addr* from, void* buffer, size_t capacity, uint64_t* arrivalUs) override {
+        if (arrivalUs) *arrivalUs = 0;
         if (sock_ < 0) return -1;
+        if (rxWorkerActive_) {
+            uint32_t ip = 0;
+            uint16_t port = 0;
+            const int n = rxRing_.Pop(&ip, &port, buffer, capacity, arrivalUs);
+            if (n <= 0) return 0;
+            from->ip = ip;
+            from->port = port;
+            return n;
+        }
         for (int tries = 0; tries < 16; ++tries) {
             SceNetSockaddrIn src;
             memset(&src, 0, sizeof src);
@@ -234,6 +266,7 @@ public:
             const int n = sceNetRecvfrom(sock_, buffer, unsigned(capacity), SCE_NET_MSG_DONTWAIT, reinterpret_cast<SceNetSockaddr*>(&src), &srcLen);
             if (n < 0) return (unsigned(n) == unsigned(SCE_NET_ERROR_EAGAIN) || unsigned(n) == 0x80410104u) ? 0 : -1;
             if (n == 0) continue;
+            if (arrivalUs) *arrivalUs = sceKernelGetProcessTimeWide();
             from->ip = __builtin_bswap32(src.sin_addr.s_addr);
             from->port = __builtin_bswap16(src.sin_port);
             return n;
@@ -253,9 +286,129 @@ public:
     uint16_t LocalPort() override { return port_; }
 
 private:
+    static int RxWorkerEntry(SceSize args, void* argp) {
+        VitaUdp* self = nullptr;
+        if (args >= sizeof self && argp) memcpy(&self, argp, sizeof self);
+        if (self) self->RxWorkerLoop();
+        return 0;
+    }
+
+    void RxWorkerLoop() {
+        uint8_t scratch[VLinkIo::RxRing<128, 1500>::MaxBytes];
+        bool epollBroken = false;
+        while (rxRun_.load(std::memory_order_acquire)) {
+            if (epoll_ >= 0 && !epollBroken) {
+                SceNetEpollEvent ev;
+                memset(&ev, 0, sizeof ev);
+                const int rc = sceNetEpollWait(epoll_, &ev, 1, 2000);   // 2 ms timeout (microseconds)
+                if (!rxRun_.load(std::memory_order_acquire)) break;
+                if (rc == 0) continue;
+                if (rc < 0) {
+                    if (unsigned(rc) == unsigned(SCE_NET_ERROR_EBADF)) epollBroken = true;
+                    sceKernelDelayThread(1000);   // never hot-spin Core 2 on epoll error
+                    continue;
+                }
+            }
+            bool gotAny = false;
+            for (int burst = 0; burst < 64 && rxRun_.load(std::memory_order_acquire); ++burst) {
+                SceNetSockaddrIn src;
+                memset(&src, 0, sizeof src);
+                unsigned int srcLen = sizeof src;
+                const int n = sceNetRecvfrom(sock_, scratch, unsigned(sizeof scratch), SCE_NET_MSG_DONTWAIT,
+                                             reinterpret_cast<SceNetSockaddr*>(&src), &srcLen);
+                if (n < 0) {
+                    const unsigned u = unsigned(n);
+                    if (u == unsigned(SCE_NET_ERROR_EAGAIN) || u == 0x80410104u) break;
+                    // Avoid spinning on a transient/closed socket error
+                    sceKernelDelayThread(1000);
+                    break;
+                }
+                if (n == 0) continue;
+                gotAny = true;
+                const uint64_t arrivalUs = sceKernelGetProcessTimeWide();
+                const uint32_t ip = __builtin_bswap32(src.sin_addr.s_addr);
+                const uint16_t port = __builtin_bswap16(src.sin_port);
+                rxRing_.Push(ip, port, scratch, size_t(n), arrivalUs);
+            }
+            if ((epoll_ < 0 || epollBroken) && !gotAny) sceKernelDelayThread(1000);   // 1 ms non-blocking poll slice fallback
+        }
+    }
+
+    void StartRxWorker() {
+        if (rxWorkerActive_ || sock_ < 0) return;
+        if (!rxRing_.Alloc()) {
+            NPN_LOG("online RX ring allocation failed: falling back to direct recv\n");
+            return;
+        }
+        epoll_ = sceNetEpollCreate("mlh_onl_ep", 0);
+        if (epoll_ >= 0) {
+            SceNetEpollEvent ev;
+            memset(&ev, 0, sizeof ev);
+            ev.events = SCE_NET_EPOLLIN;
+            ev.data.fd = sock_;
+            if (sceNetEpollControl(epoll_, SCE_NET_EPOLL_CTL_ADD, sock_, &ev) < 0) {
+                sceNetEpollDestroy(epoll_);
+                epoll_ = -1;
+            }
+        }
+        rxThread_ = sceKernelCreateThread("mlh_onl_rx", RxWorkerEntry, 0x90, 32 * 1024, 0, SCE_KERNEL_CPU_MASK_USER_2, nullptr);
+        if (rxThread_ < 0) {
+            NPN_LOG("online RX thread create failed 0x%08X: falling back to direct recv\n", unsigned(rxThread_));
+            rxThread_ = -1;
+            if (epoll_ >= 0) { sceNetEpollDestroy(epoll_); epoll_ = -1; }
+            rxRing_.Free();
+            return;
+        }
+        rxRun_.store(true, std::memory_order_release);
+        VitaUdp* self = this;
+        const int rc = sceKernelStartThread(rxThread_, sizeof self, &self);
+        if (rc < 0) {
+            NPN_LOG("online RX thread start failed 0x%08X: falling back to direct recv\n", unsigned(rc));
+            rxRun_.store(false, std::memory_order_release);
+            sceKernelDeleteThread(rxThread_);
+            rxThread_ = -1;
+            if (epoll_ >= 0) { sceNetEpollDestroy(epoll_); epoll_ = -1; }
+            rxRing_.Free();
+            return;
+        }
+        rxWorkerActive_ = true;
+        NPN_LOG("online UDP RX thread started (core 2, prio 0x90, epoll %s)\n", epoll_ >= 0 ? "on" : "poll-fallback");
+    }
+
+    void StopRxWorker() {
+        if (rxWorkerActive_) {
+            rxRun_.store(false, std::memory_order_release);
+            if (epoll_ >= 0) sceNetEpollAbort(epoll_, 0);
+            if (sock_ >= 0) sceNetSocketAbort(sock_, 0);
+            for (;;) {
+                SceUInt slice = 500000;   // wait until thread actually exits before deleting thread / freeing rxRing_
+                const int wrc = sceKernelWaitThreadEnd(rxThread_, nullptr, &slice);
+                if (wrc >= 0 || uint32_t(wrc) != uint32_t(SCE_KERNEL_ERROR_WAIT_TIMEOUT)) break;
+                if (epoll_ >= 0) sceNetEpollAbort(epoll_, 0);
+                if (sock_ >= 0) sceNetSocketAbort(sock_, 0);
+            }
+            sceKernelDeleteThread(rxThread_);
+            NPN_LOG("online UDP RX thread stopped (ring peak %u/%u, dropped %u)\n",
+                    unsigned(rxRing_.Peak()), unsigned(rxRing_.Capacity), unsigned(rxRing_.Dropped()));
+            rxThread_ = -1;
+            rxWorkerActive_ = false;
+        }
+        if (epoll_ >= 0) {
+            sceNetEpollDestroy(epoll_);
+            epoll_ = -1;
+        }
+        rxRing_.Free();
+    }
+
     int sock_;
     uint16_t port_;
     const char* err_ = "";
+    int epoll_;
+    SceUID rxThread_;
+    std::atomic<bool> rxRun_;
+    bool wantRxThread_;
+    bool rxWorkerActive_;
+    VLinkIo::RxRing<128, 1500> rxRing_;
 };
 
 }  // namespace
