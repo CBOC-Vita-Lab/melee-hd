@@ -3592,7 +3592,7 @@
   },
   {
    "path": "platforms/vita-hd/tests/test_disc_views.py",
-   "sha256": "f22e1d8af22e271ecea94a8d2bc5e9201de44c61ad5fda15b4aae4e7a08b8ea8"
+   "sha256": "9d98ffeae6d753bbbff32ff9e20418914dc4037acd3bcd2ac5751dddf690a0d8"
   },
   {
    "path": "platforms/vita-hd/tests/test_display_thread.py",

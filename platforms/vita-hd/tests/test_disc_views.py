@@ -46,7 +46,7 @@ typedef unsigned char u8; typedef signed char s8; typedef unsigned short u16; ty
 struct coin_native { %s };
 %s
 union u8vec4 { struct { u8 r, g, b, a; } color; u32 packed; };
-%s data;
+%s
 int main(void) {
     int value = 0x240063, fail = 0; /* move ID 0x63 in the low byte */
     union Struct2070 punned, assigned;
