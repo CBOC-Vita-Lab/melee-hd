@@ -18,6 +18,7 @@
 #include "vlink_vita_bind.h"
 #include "vlink_vita_scan.h"
 #include "vlink_rx_ring.h"
+#include "np_linkwatch.h"
 #include "online/np_online_api.h"
 
 #include <psp2/apputil.h>
@@ -114,6 +115,9 @@ struct Wifi {
     bool rxWorkerActive = false;
     VLinkIo::RxRing<128, 1500> rxRing;
 } g_wifi;
+
+VlinkWatch::SocketCheck g_wifiSock;   // Same Wi-Fi: did the socket survive a drop that the match waited out?
+unsigned g_wifiRx = 0, g_wifiSendErr = 0;
 
 uint32_t ParseIp(const char* text)
 {
@@ -540,7 +544,9 @@ int WifiSend(void*, const VLink::PeerAddr* to, bool broadcast, const void* data,
         uint16_t port;
         std::memcpy(&ip, to->bytes, 4);
         std::memcpy(&port, to->bytes + 4, 2);
-        return WifiSendOne(ip, port, data, len);
+        const int sent = WifiSendOne(ip, port, data, len);
+        if (sent < 0) ++g_wifiSendErr;   // unicast only: some broadcast targets may always be refused
+        return sent;
     }
     int best = -1;
     for (int i = 0; i < g_wifi.targetCount; ++i) {
@@ -584,6 +590,7 @@ int WifiRecv(void*, VLink::PeerAddr* from, void* buffer, size_t capacity)
         uint16_t port = 0;
         const int n = g_wifi.rxRing.Pop(&ip, &port, buffer, capacity);
         if (n <= 0) return 0;
+        ++g_wifiRx;
         std::memset(from, 0, sizeof *from);
         std::memcpy(from->bytes, &ip, 4);
         std::memcpy(from->bytes + 4, &port, 2);
@@ -596,6 +603,7 @@ int WifiRecv(void*, VLink::PeerAddr* from, void* buffer, size_t capacity)
                                      reinterpret_cast<SceNetSockaddr*>(&src), &srcLen);
         if (n < 0) return uint32_t(n) == uint32_t(SCE_NET_ERROR_EAGAIN) ? 0 : (uint32_t(n) == 0x80410104u ? 0 : -1);
         if (n == 0) continue;
+        ++g_wifiRx;
         std::memset(from, 0, sizeof *from);
         const uint32_t ip = __builtin_bswap32(src.sin_addr.s_addr);
         const uint16_t port = __builtin_bswap16(src.sin_port);
@@ -617,6 +625,32 @@ uint32_t WifiVipOf(void*, const VLink::PeerAddr* from, uint32_t claimed)
     return ip;
 }
 
+// The socket died with the Wi-Fi drop (g_wifiSock): a new one on the same port. Targets, addresses and the direct peer stay.
+void WifiReopen()
+{
+    VLV_LOG("Same Wi-Fi: the socket did not survive the Wi-Fi drop: opening it again on port %u\n", unsigned(g_wifi.port));
+    StopWifiRxWorker();
+    if (g_wifi.socket >= 0) sceNetSocketClose(g_wifi.socket);
+    g_wifi.socket = -1;
+    const int s = sceNetSocket("mlh_lan", SCE_NET_AF_INET, SCE_NET_SOCK_DGRAM, 0);
+    if (s < 0) return;
+    SceNetSockaddrIn local{};
+    local.sin_len = sizeof local;
+    local.sin_family = SCE_NET_AF_INET;
+    local.sin_port = sceNetHtons(g_wifi.port);
+    int one = 1, tos = 0xB8, bytes = 65536;
+    if (sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_NBIO, &one, sizeof one) < 0 ||
+        sceNetBind(s, reinterpret_cast<SceNetSockaddr*>(&local), sizeof local) < 0) {
+        sceNetSocketClose(s);
+        return;
+    }
+    sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_BROADCAST, &one, sizeof one);
+    sceNetSetsockopt(s, SCE_NET_IPPROTO_IP, SCE_NET_IP_TOS, &tos, sizeof tos);
+    sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_RCVBUF, &bytes, sizeof bytes);
+    g_wifi.socket = s;
+    StartWifiRxWorker();
+}
+
 const VLink::Backend kWifi = {"wifi", 0, WifiVip, WifiSend, WifiRecv, WifiClose, 0, WifiVipOf};
 
 Mode g_active = Mode::Adhoc;
@@ -626,6 +660,7 @@ bool g_stopping = false;   // NpLanRadioStop is closing the radio: not a loss
 // ---- link watch and resume (wave 5 NET, MLH_LAN_LINKWATCH, default 1) -----------------------------------------------------------
 // Once per presented frame on the game thread (np_vita_radio_pump calls np_vita_lan_frame first):
 //   * Wi-Fi: sceNetCtlInetGetState once a second; two looks in a row that are not CONNECTED end the link (VitAdhoc's 2-strike watch).
+//     Melee HD: during a match it ends only when the Wi-Fi stays away for VlinkWatch::kMatchGraceUs (np_linkwatch.h).
 //   * Nearby: the radio closes itself when its cell is gone (vlink_vita_radio.cpp, the same 2-strike rule); that is reported here.
 //   * Resume: Galaxy (fix3): not here. Strikers registered a power callback on whichever thread first ran this function; in Galaxy
 //     that is the game thread or MpCore's helper thread (both pump), and a callback only fires on the thread that made it, so one
@@ -643,12 +678,17 @@ bool LinkWatchOn() {
     return on != 0;
 }
 uint64_t g_nextWifiLookUs = 0;
-int g_wifiStrikes = 0;
+VlinkWatch::WifiWatch g_wifiWatch;
 int g_lastRssi = -1;
 bool g_lossReported = false;
 NpRadioPhase g_lastPhase = NP_RADIO_DOWN;
 
 }  // namespace
+
+extern "C" bool hdnet_lockstep(void) __attribute__((weak));   // hdnet_core.cpp: a match is running
+
+// For the stall banner (hdnet_game.c): milliseconds left before a Wi-Fi that is gone ends the match, -1 while it is connected.
+extern "C" int np_vita_wifi_grace_left_ms(void) { return g_wifiWatch.GraceLeftMs(sceKernelGetProcessTimeWide()); }
 
 extern "C" int np_vita_online_ip_changed(void);   // online/np_udp_vita.cpp
 extern "C" int hd_vita_common_dialog_ensure_init(int*, int*, int*, int*) __attribute__((weak));
@@ -666,7 +706,7 @@ extern "C" void np_vita_lan_frame(void) {
     const bool onlineUp = NpNetActive() != 0;
     NpNetPoll();   // also pumps the HTTPS requests that outlive a session (the leave message)
     if (!LinkWatchOn()) return;
-    const bool wifiUp = onlineUp || (g_active == Mode::Wifi && g_wifi.socket >= 0);
+    const bool wifiUp = onlineUp || (g_active == Mode::Wifi && (g_wifi.socket >= 0 || g_wifiSock.armed));
     NpRadioSnapshot snap{};
     np_vita_radio_snapshot(&snap);
     const bool radioUp = !onlineUp && g_active == Mode::Adhoc && snap.phase != NP_RADIO_DOWN;
@@ -676,6 +716,8 @@ extern "C" void np_vita_lan_frame(void) {
         else g_lossReported = true;
     }
     if (!wifiUp && !radioUp) {
+        g_wifiWatch.Reset();
+        g_wifiSock.armed = false;
         g_lastPhase = snap.phase;
         return;
     }
@@ -690,12 +732,21 @@ extern "C" void np_vita_lan_frame(void) {
         return;
     }
     const uint64_t now = sceKernelGetProcessTimeWide();
+    if (!onlineUp && g_wifiSock.Step(now, g_wifiRx, g_wifiSendErr, g_wifi.socket >= 0)) WifiReopen();
     if (now < g_nextWifiLookUs) return;
     g_nextWifiLookUs = now + 1000000;
     int state = 0;
     const int rc = sceNetCtlInetGetState(&state);
-    if (rc >= 0 && state == SCE_NETCTL_STATE_CONNECTED) {
-        g_wifiStrikes = 0;
+    const bool connected = rc >= 0 && state == SCE_NETCTL_STATE_CONNECTED;
+    if (connected && g_wifiWatch.strikes >= 2 && !g_lossReported)
+        VLV_LOG("Wi-Fi is connected again after %u ms: the match carries on\n", unsigned((now - g_wifiWatch.downSince) / 1000u));
+    const bool inMatch = hdnet_lockstep && hdnet_lockstep();
+    if (connected && inMatch && g_wifiWatch.strikes && !g_lossReported && !(onlineUp && np_vita_online_ip_changed())) {   // waited out: is the socket still good?
+        if (onlineUp) NpNetOnLinkBack();
+        else g_wifiSock.Arm(now, g_wifiRx, g_wifiSendErr);
+    }
+    const bool lose = g_wifiWatch.Look(connected, inMatch, now);
+    if (connected) {
         if (onlineUp) {   // A10: signal strength once a second, kept for the log line of a loss (no network name is read or logged)
             SceNetCtlInfo ri;
             std::memset(&ri, 0, sizeof ri);
@@ -709,9 +760,10 @@ extern "C" void np_vita_lan_frame(void) {
         }
         return;
     }
-    if (++g_wifiStrikes == 2 && !g_lossReported) {
+    if (lose && !g_lossReported) {
         g_lossReported = true;
-        VLV_LOG("Wi-Fi is not connected (state %d, 0x%08X) at two looks a second apart; last signal strength %d%%\n", state, uint32_t(rc), g_lastRssi);
+        VLV_LOG("Wi-Fi is not connected (state %d, 0x%08X) for %u ms; last signal strength %d%%\n", state, uint32_t(rc),
+                unsigned((now - g_wifiWatch.downSince) / 1000u), g_lastRssi);
         NpLanLinkLost("Wi-Fi lost");
     }
 }
@@ -735,7 +787,8 @@ int NpLanRadioPoll(int request)
         g_active = ChosenMode();
         g_stopping = false;
         g_lossReported = false;
-        g_wifiStrikes = 0;
+        g_wifiSock.armed = false;
+        g_wifiWatch.Reset();
     }
     // C1: the radio is claimed by one mode at a time. A Same-Wi-Fi session does not start while the ad hoc radio of an earlier Nearby session is
     // still up or closing (infrastructure Wi-Fi and ad hoc cannot run together), and a Nearby session does not start while the Wi-Fi socket of an

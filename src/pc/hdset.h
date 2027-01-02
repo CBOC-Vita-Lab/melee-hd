@@ -49,6 +49,7 @@ typedef enum HdSetId {
     HDS_ONLINE_DELAY,    /* 0 Auto, 1..6 fixed frames */
     HDS_LOW_LAG_DRAIN,   /* 0 Off, 1 On (low-lag queue drain) */
     HDS_SHIELD_JUMP_GRAB,/* 0 Off, 1 Grab, 2 JC Grab (pure PADStatus chord; online-safe) */
+    HDS_TRAINING_BOXES,   /* 0/1: hitboxes and hurtboxes shown in Training mode; drawing only, for this session (not in settings.bin) */
     HDS_ID_COUNT
 } HdSetId;
 
@@ -60,6 +61,7 @@ int hdset_default(HdSetId id);           /* the shipped default of a setting */
 void hdset_restore(HdSetId id);          /* Restore Defaults for one row (also clears the 'player chose a multisampling level' flag) */
 bool hdset_save_busy(void);              /* a memory card (save data) write is in flight: the page does not open meanwhile */
 bool hdset_frametime_on(void);           /* the saved option, read every frame by the overlay */
+bool hdset_training_boxes(void);         /* HDS_TRAINING_BOXES, read by the fighter and item draw in Training mode */
 bool hdset_online(void);                /* an online match is running (the pause-screen entry stays out of it) */
 bool hdset_pause_select_triggered(void); /* the SELECT button went down this frame (physical SELECT; on the host the scripted Z) */
 bool hdset_locked(HdSetId id);           /* online match holds the room's value (ucf, widescreen) */

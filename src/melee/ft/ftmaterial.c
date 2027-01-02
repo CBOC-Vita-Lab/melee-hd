@@ -308,8 +308,14 @@ HSD_TExp* ftMaterial_800BF534(Fighter* fp, HSD_MObj* mobj, HSD_TExp* texp,
     if (overlay->x7C_flag2 && overlay->x7C_light_enable) {
         if (!(rendermode & RENDER_XLU) && !fp->x2223_b2) {
             texp->cnst = ftMaterial_803C6A44;
+#ifdef TARGET_PC
+            /* MWCC's bool is an int; a C99 bool turns every register above 0 into 1 (K1), and the glow's colour then overwrites what the
+             * material keeps there (the texture blend factor of Kirby's Falcon and Ganondorf hats). */
+            reg = lbGetFreeColorRegister(0, mobj, NULL);
+#else
             chk = lbGetFreeColorRegister(0, mobj, NULL);
             reg = chk;
+#endif
             if (reg == -1) {
                 HSD_ASSERTREPORT(240, 0, "can't find free color register!\n");
             }

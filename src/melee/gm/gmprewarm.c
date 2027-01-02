@@ -54,6 +54,10 @@ extern int melee_prewarm_mode(void) __attribute__((weak));
 extern void melee_prewarm_hold(int on) __attribute__((weak));
 extern void melee_hitch_mark(const char* what) __attribute__((weak));
 extern int gxglue_drain_ms(unsigned ms) __attribute__((weak));
+extern uint64_t gxglue_frontend_ns(void) __attribute__((weak));
+extern uint64_t gxglue_backend_ns(void) __attribute__((weak));
+extern void melee_prewarm_report(unsigned waited_ms, int done, unsigned fe_ms,
+                                 unsigned be_ms) __attribute__((weak));
 #ifndef GXGLUE_H   /* (the console build includes gxglue.h through its GX headers, the host harness does not) */
 typedef struct gxglue_texture {
     const void* image;
@@ -338,10 +342,20 @@ void gmPrewarm_MatchStart(void)
         const int cap = env_int("MELEE_PREWARM_WAIT_MS", PREWARM_WAIT_MS, 0,
                                 1000);
         const u64 t0 = pc_monotonic_ns();
-        while (!gxglue_drain_ms(4) &&
+        const u64 fe0 = gxglue_frontend_ns != NULL ? gxglue_frontend_ns() : 0;
+        const u64 be0 = gxglue_backend_ns != NULL ? gxglue_backend_ns() : 0;
+        int done;
+        while (!(done = gxglue_drain_ms(4)) &&
                pc_monotonic_ns() - t0 < (u64) cap * 1000000u)
         {
             pc_os_yield();
+        }
+        if (melee_prewarm_report != NULL) {
+            const u64 fe = gxglue_frontend_ns != NULL ? gxglue_frontend_ns() : 0;
+            const u64 be = gxglue_backend_ns != NULL ? gxglue_backend_ns() : 0;
+            melee_prewarm_report((unsigned) ((pc_monotonic_ns() - t0) / 1000000u),
+                                 done, (unsigned) ((fe - fe0) / 1000000u),
+                                 (unsigned) ((be - be0) / 1000000u));
         }
     }
     mark("prewarm done");

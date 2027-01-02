@@ -1221,6 +1221,19 @@ extern "C" void gxglue_irq_wait(void) {
     sGameWaitNs += static_cast<uint64_t>(NowNs() - t0);
 }
 
+// What gxglue_drain_ms would still wait for (a report only: read without a lock in the mutex build).
+extern "C" void gxglue_busy(unsigned* chunks, int* fe, unsigned* jobs, int* be) {
+    if (SpscOn()) {
+        *chunks = sChHeadAt.load(std::memory_order_acquire) - sChTailAt.load(std::memory_order_acquire);
+        *fe = sFeBusyAt.load(std::memory_order_acquire) ? 1 : 0;
+        *jobs = sJobHead.load(std::memory_order_acquire) - sJobTail.load(std::memory_order_acquire);
+        *be = sBeBusyAt.load(std::memory_order_acquire) ? 1 : 0;
+        return;
+    }
+    std::unique_lock<port::LwMutex> lk(sMtx);
+    *chunks = sChHead - sChTail; *fe = sFeBusy ? 1 : 0; *jobs = static_cast<unsigned>(sJobs.size()); *be = sBeBusy ? 1 : 0;
+}
+
 // Waits until the front end and the back end have finished everything the game wrote (tests, shutdown).
 // gxglue_drain_ms: the same, for at most `ms`; 1 when everything is finished (GXV_PREWARM: the match's first tick waits for its prewarm pictures, bounded).
 extern "C" int gxglue_drain_ms(unsigned ms) {

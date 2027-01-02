@@ -198,6 +198,7 @@ int main(int argc, char** argv)
         unsetenv("GXV_RENDER_MSAA"); unsetenv("GXV_RENDER_SIZE"); unsetenv("GXV_AUTOQ");
         melee_options_gfx_env();
         CHECK(melee_options_effective_msaa() == 4, "Max Quality runs 4x when msaa is the default");
+        CHECK(melee_options_msaa_rules() == 2, "... and the renderer is told to hold it");
         CHECK(getenv("GXV_AUTOQ") && !strcmp(getenv("GXV_AUTOQ"), "0") && getenv("GXV_RENDER_SIZE") && !strcmp(getenv("GXV_RENDER_SIZE"), "960x544"),
               "Max Quality: AutoQ off, fixed size");
         o = *melee_options_get();
@@ -208,6 +209,7 @@ int main(int argc, char** argv)
         unsetenv("GXV_RENDER_MSAA"); unsetenv("GXV_RENDER_SIZE"); unsetenv("GXV_AUTOQ");
         melee_options_gfx_env();
         CHECK(melee_options_effective_msaa() == 2, "Max Quality keeps an explicit 2x");
+        CHECK(melee_options_msaa_rules() == 0, "... as a fixed level");
         melee_options_defaults(&o);
         o.performance_mode = 0;
         melee_options_set(&o);
@@ -216,6 +218,26 @@ int main(int argc, char** argv)
         melee_options_gfx_env();
         CHECK(melee_options_effective_msaa() == 2 && getenv("GXV_RENDER_SIZE") && !strcmp(getenv("GXV_RENDER_SIZE"), "960x544"),
               "Auto 60: 2x at a fixed 960x544");
+        CHECK(melee_options_msaa_rules() == 1, "... by Auto 60's rules");
+        unsetenv("MELEE_AUTO_4X");
+        CHECK(melee_options_auto_4x() == 1, "Auto 60 starts scenes at 4x");
+        setenv("MELEE_AUTO_4X", "0", 1);
+        CHECK(melee_options_auto_4x() == 0, "Auto 60's 4x can be turned off (MELEE_AUTO_4X=0)");
+        setenv("MELEE_AUTO_4X", "1", 1);
+        CHECK(melee_options_auto_4x() == 1, "... and on");
+        CHECK(melee_options_release_cfg_allowed("MELEE_AUTO_4X"), "... in a player build too");
+        o = *melee_options_get();
+        o.msaa = 2; melee_options_set(&o);
+        o = *melee_options_get();
+        o.msaa = 1; melee_options_set(&o);
+        CHECK(melee_options_auto_4x() == 0, "... but 2x picked in HD Settings stays 2x");
+        melee_options_defaults(&o);
+        o.performance_mode = 1;
+        melee_options_set(&o);
+        CHECK(melee_options_auto_4x() == 0, "... and it is Auto 60's only");
+        melee_options_defaults(&o);
+        melee_options_set(&o);
+        unsetenv("MELEE_AUTO_4X");
     }
 
     /* Camera Zoom: sanitization/clamping, HDS_CAMERA_ZOOM round-trip, live apply, and online net-lock safety */

@@ -62,8 +62,12 @@ std::vector<gxm::PlanCmd> g_plan;
 std::vector<uint8_t> g_alphaDead;
 std::vector<uint8_t> g_alphaRd;
 std::vector<uint8_t> g_alphaKl;
-struct SortItem { uint64_t k[2]; uint32_t arg; uint32_t ord; };
-std::vector<SortItem> g_run;
+// A draw as the plan sees it. Its record (236 bytes) is read once, for this; a picture of 1000 draws used to have its records walked five times, and the
+// back end is the thread that decides whether the busiest screens hold 60 (docs/TECHNICAL.md "Draw plan").
+struct RunItem { uint32_t arg, ord, prog, vbuf, vtxOff, idxOff, idxCnt, cls; };
+std::vector<RunItem> g_run;
+struct SortItem { uint64_t k[2]; RunItem it; };
+std::vector<SortItem> g_sort;
 bool CpuSplitWanted() {   // GXM_CPU_SPLIT (on where [gxm-perf] is): the [gxm-cpu] phase times; a few clock reads per picture and two per scene
     static int on = -1;
     if (on < 0) { on = 1; if (const char* e = ML_TEST_ENV("GXM_CPU_SPLIT")) on = std::atoi(e) != 0; }
@@ -176,6 +180,116 @@ inline void Ahead(const CmdBuf& buf, const std::vector<gxm::PlanCmd>& plan, size
     }
 }
 
+// FIFA Street / vgx_hsrorder.h HSR win (GXM_AT_REORDER): within each eligible stretch of plain
+// depth-tested+written unblended draws (outside offscreen passes), stable-partition opaque non-discard
+// draws ahead of alpha-tested/discard draws while pinning any alpha-tested draw whose transform
+// (UB_PROJ, UB_MV, zNear, zFar) or CMP_LEQUAL static buffer matches a later opaque draw (coplanar tie safety).
+void ReorderRun(const CmdBuf& buf) {
+    using namespace gxm;
+    auto xformHash = [&](const DrawRec& d) -> uint64_t {
+        uint64_t h = 1469598103934665603ull;
+        static const int blks[2] = {UB_PROJ, UB_MV};
+        for (int b = 0; b < 2; ++b) {
+            const uint32_t off = d.ublock[blks[b]];
+            const uint32_t len = kUbSize[blks[b]] > 24u ? 24u : kUbSize[blks[b]];
+            if (off == kNoBlock || off > buf.uni.size() || buf.uni.size() - off < len) {
+                h = (h ^ 0xFFull) * 1099511628211ull;
+                continue;
+            }
+            const uint32_t* w = reinterpret_cast<const uint32_t*>(buf.uni.data() + off);
+            for (uint32_t m = 0; m < len; ++m) h = (h ^ w[m]) * 1099511628211ull;
+        }
+        uint32_t zn = 0, zf = 0;
+        std::memcpy(&zn, &d.rs.zNear, 4);
+        std::memcpy(&zf, &d.rs.zFar, 4);
+        h = (h ^ zn) * 1099511628211ull;
+        h = (h ^ zf) * 1099511628211ull;
+        return h ? h : 1ull;
+    };
+    static std::vector<uint64_t> s_xf;
+    static std::vector<uint8_t> s_isAt;
+    static std::vector<uint8_t> s_pinned;
+    for (size_t a0 = 0; a0 < g_run.size();) {
+        if (!(g_run[a0].cls & DC_REORDER)) { ++a0; continue; }
+        size_t a1 = a0;
+        bool hasOpa = false, hasAt = false;
+        while (a1 < g_run.size() && (g_run[a1].cls & DC_REORDER)) {
+            if (g_run[a1].cls & DC_DISCARD) hasAt = true; else hasOpa = true;
+            ++a1;
+        }
+        if (hasOpa && hasAt) {
+            const size_t len = a1 - a0;
+            s_xf.resize(len);
+            s_isAt.resize(len);
+            s_pinned.assign(len, 0u);
+            for (size_t idx = 0; idx < len; ++idx) {
+                s_xf[idx] = xformHash(buf.draws[g_run[a0 + idx].arg]);
+                s_isAt[idx] = (g_run[a0 + idx].cls & DC_DISCARD) ? 1u : 0u;
+            }
+            // Pin any alpha-tested draw that shares a transform (or CMP_LEQUAL static buffer) with a later opaque draw.
+            for (size_t idx = 0; idx < len; ++idx) {
+                if (!s_isAt[idx]) continue;
+                const DrawRec& atD = buf.draws[g_run[a0 + idx].arg];
+                const bool leq = (atD.rs.depthFunc == CMP_LEQUAL);
+                for (size_t later = idx + 1; later < len; ++later) {
+                    if (s_isAt[later]) continue;
+                    if (s_xf[idx] == s_xf[later] || (leq && atD.vbuf != 0 && atD.vbuf == g_run[a0 + later].vbuf)) {
+                        s_pinned[idx] = 1u;
+                        break;
+                    }
+                }
+            }
+            // Partition each unpinned sub-stretch [sub0, sub1) so no draw crosses a pinned tie barrier.
+            for (size_t sub0 = 0; sub0 < len;) {
+                if (s_pinned[sub0]) { ++sub0; continue; }
+                size_t sub1 = sub0 + 1;
+                bool subOpa = !s_isAt[sub0], subAt = s_isAt[sub0] != 0;
+                while (sub1 < len && !s_pinned[sub1]) {
+                    if (s_isAt[sub1]) subAt = true; else subOpa = true;
+                    ++sub1;
+                }
+                if (subOpa && subAt) {
+                    auto mid = std::stable_partition(g_run.begin() + a0 + sub0, g_run.begin() + a0 + sub1, [](const RunItem& s) { return !(s.cls & DC_DISCARD); });
+                    PC.atReordered += static_cast<uint32_t>((g_run.begin() + a0 + sub1) - mid);
+                }
+                sub0 = sub1;
+            }
+        }
+        a0 = a1;
+    }
+}
+void SortRun(const CmdBuf& buf) {                                                    // sort each stretch of sortable draws inside the run
+    using namespace gxm;
+    for (size_t s0 = 0; s0 < g_run.size();) {
+        if (!(g_run[s0].cls & DC_SORT)) { ++s0; continue; }
+        size_t s1 = s0 + 1;
+        while (s1 < g_run.size() && (g_run[s1].cls & DC_SORT)) ++s1;
+        if (s1 - s0 >= 2) {
+            bool sorted = true;
+            g_sort.resize(s1 - s0);
+            for (size_t k = s0; k < s1; ++k) {
+                SortItem& x = g_sort[k - s0];
+                x.it = g_run[k];
+                DrawSortKey(buf.draws[x.it.arg], x.k);
+                if (k > s0) {
+                    const SortItem& w = g_sort[k - s0 - 1];
+                    if (x.k[0] < w.k[0] || (x.k[0] == w.k[0] && x.k[1] < w.k[1])) sorted = false;
+                }
+            }
+            if (!sorted) {
+                std::sort(g_sort.begin(), g_sort.end(), [](const SortItem& a, const SortItem& b) {
+                    if (a.k[0] != b.k[0]) return a.k[0] < b.k[0];
+                    if (a.k[1] != b.k[1]) return a.k[1] < b.k[1];
+                    return a.it.ord < b.it.ord;
+                });
+                for (size_t k = s0; k < s1; ++k) g_run[k] = g_sort[k - s0].it;
+                PC.sorted += static_cast<uint32_t>(s1 - s0);
+            }
+        }
+        s0 = s1;
+    }
+}
+
 void BuildPlan(const CmdBuf& buf) {
     using namespace gxm;
     if (g_sortMode < 0) {
@@ -206,6 +320,16 @@ void BuildPlan(const CmdBuf& buf) {
     }
     g_plan.clear();
     g_plan.reserve(n);
+    // GXV_MASKFULL's facts per planned command, noted as it is planned: it may read the EFB's alpha, it overwrites all of it
+    const bool maskOn = g_maskFullMode != 0;
+    if (g_alphaRd.size() < n) { g_alphaRd.resize(n); g_alphaKl.resize(n); }
+    uint8_t* const alphaRd = g_alphaRd.data();
+    uint8_t* const alphaKl = g_alphaKl.data();
+    int efbW = EfbW(), efbH = EfbH();
+    auto wholeClear = [&](const ClearSpec& cl, bool elided, const EfbRect& r) {
+        return cl.enable && !elided && cl.alpha && r.x <= 0 && r.y <= 0 && r.w >= efbW && r.h >= efbH;
+    };
+    DrawClassBegin();
     // GXM_MERGE_REBASE: index space for merged draws whose vertices are at different offsets (GXV_ABSIDX=0: every dynamic draw). Each draw's
     // indices are written at most once, so buf.idx.size() covers a picture.
     uint16_t* scratch = nullptr;
@@ -213,248 +337,125 @@ void BuildPlan(const CmdBuf& buf) {
     bool scratchTried = false;
     bool inPass = false;
     for (size_t i = 0; i < n;) {
-        if (g_planPfMode) PlanAhead(buf, i);
         const Cmd& c = buf.cmds[i];
         if (c.type != CMD_DRAW) {
+            uint8_t rd = 0, kl = 0;
             if (c.type == CMD_PASS_BEGIN) inPass = true;
-            else if (c.type == CMD_COPY_TEX && c.arg < buf.copyTex.size() && buf.copyTex[c.arg].fromPass && !buf.copyTex[c.arg].passMore) inPass = false;
-            else if (c.type == CMD_COPY_DISP || c.type == CMD_SET_TARGET) inPass = false;
+            else if (c.type == CMD_COPY_TEX) {
+                if (c.arg < buf.copyTex.size()) {
+                    const CopyTexCmd& ct = buf.copyTex[c.arg];
+                    if (ct.fromPass && !ct.passMore) inPass = false;
+                    const bool readsEfb = !ct.skip && !ct.depth && !ct.fromPass && !ct.srcTex && !ct.dstTexW && ct.dstW && ct.dstH && !ct.fill;
+                    if (readsEfb) {
+                        for (int r = 0; r < 4; ++r) {
+                            if (ct.mat[r][3] != 0.0f) { rd = 1; break; }
+                        }
+                    }
+                    if (wholeClear(ct.clear, ct.clearElided, ct.src)) kl = 1;
+                }
+            } else if (c.type == CMD_COPY_DISP) {
+                inPass = false;
+                if (buf.presentAllowed) {
+                    const CopyDispCmd& cd = buf.copyDisp[c.arg];
+                    if (wholeClear(cd.clear, cd.clearElided, cd.src)) kl = 1;
+                }
+            } else if (c.type == CMD_SET_TARGET) {
+                inPass = false;
+                efbW = buf.targets[c.arg].efbW;
+                efbH = buf.targets[c.arg].efbH;
+                rd = 1;                             // (another target: what is live before it is not known)
+            }
+            alphaRd[g_plan.size()] = rd; alphaKl[g_plan.size()] = kl;
             g_plan.push_back(PlanCmd{c.type, c.arg, 0});
             ++i;
             continue;
         }
+        // the run of consecutive draws [i, j): what the passes below need of each, and whether the reordering and the sort would find anything to do.
+        // (In 46,500 pictures of 1.2's console logs they never did: the game's solid draws are depth LEQUAL without alpha writes.)
         size_t j = i;
-        while (j < n && buf.cmds[j].type == CMD_DRAW) {
-            if (g_planPfMode) PlanAhead(buf, j);
-            ++j;
-        }                      // the run of consecutive draws [i, j)
+        bool opa = false, at = false, reorder = false, sort = false;
+        uint32_t prev = 0;
         g_run.clear();
-        for (size_t k = i; k < j; ++k) {
-            SortItem it;
-            it.arg = buf.cmds[k].arg;
-            it.ord = static_cast<uint32_t>(k - i);
-            it.k[0] = it.k[1] = 0;
+        for (; j < n && buf.cmds[j].type == CMD_DRAW; ++j) {
+            if (g_planPfMode) PlanAhead(buf, j);
+            const DrawRec& d = buf.draws[buf.cmds[j].arg];
+            RunItem it;
+            it.arg = buf.cmds[j].arg;
+            it.ord = static_cast<uint32_t>(j - i);
+            it.prog = (static_cast<uint32_t>(d.vsId) << 16) | d.fsId;
+            it.vbuf = d.vbuf; it.vtxOff = d.vtxOffset; it.idxOff = d.idxOffset; it.idxCnt = d.idxCount;
+            it.cls = DrawClass(d, g_atReorderMode != 0 && !inPass, g_sortMode != 0);
+            if (it.cls & DC_REORDER) {
+                if (it.cls & DC_DISCARD) at = true; else opa = true;
+                reorder |= opa && at;
+            } else opa = at = false;
+            sort |= (it.cls & prev & DC_SORT) != 0;
+            prev = it.cls;
             g_run.push_back(it);
         }
-        // FIFA Street / vgx_hsrorder.h HSR win (GXM_AT_REORDER): within each eligible stretch of plain
-        // depth-tested+written unblended draws (outside offscreen passes), stable-partition opaque non-discard
-        // draws ahead of alpha-tested/discard draws while pinning any alpha-tested draw whose transform
-        // (UB_PROJ, UB_MV, zNear, zFar) or CMP_LEQUAL static buffer matches a later opaque draw (coplanar tie safety).
-        if (g_atReorderMode && !inPass && j - i >= 2) {
-            auto xformHash = [&](const DrawRec& d) -> uint64_t {
-                uint64_t h = 1469598103934665603ull;
-                static const int blks[2] = {UB_PROJ, UB_MV};
-                for (int b = 0; b < 2; ++b) {
-                    const uint32_t off = d.ublock[blks[b]];
-                    const uint32_t len = kUbSize[blks[b]] > 24u ? 24u : kUbSize[blks[b]];
-                    if (off == kNoBlock || off > buf.uni.size() || buf.uni.size() - off < len) {
-                        h = (h ^ 0xFFull) * 1099511628211ull;
-                        continue;
-                    }
-                    const uint32_t* w = reinterpret_cast<const uint32_t*>(buf.uni.data() + off);
-                    for (uint32_t m = 0; m < len; ++m) h = (h ^ w[m]) * 1099511628211ull;
-                }
-                uint32_t zn = 0, zf = 0;
-                std::memcpy(&zn, &d.rs.zNear, 4);
-                std::memcpy(&zf, &d.rs.zFar, 4);
-                h = (h ^ zn) * 1099511628211ull;
-                h = (h ^ zf) * 1099511628211ull;
-                return h ? h : 1ull;
-            };
-            static std::vector<uint64_t> s_xf;
-            static std::vector<uint8_t> s_isAt;
-            static std::vector<uint8_t> s_pinned;
-            for (size_t a0 = 0; a0 < g_run.size();) {
-                if (!DrawAtReorderEligible(buf, buf.draws[g_run[a0].arg], inPass)) { ++a0; continue; }
-                size_t a1 = a0 + 1;
-                bool hasOpa = !DrawHasDiscard(buf.draws[g_run[a0].arg]);
-                bool hasAt = !hasOpa;
-                while (a1 < g_run.size() && DrawAtReorderEligible(buf, buf.draws[g_run[a1].arg], inPass)) {
-                    if (DrawHasDiscard(buf.draws[g_run[a1].arg])) hasAt = true; else hasOpa = true;
-                    ++a1;
-                }
-                if (hasOpa && hasAt) {
-                    const size_t len = a1 - a0;
-                    s_xf.resize(len);
-                    s_isAt.resize(len);
-                    s_pinned.assign(len, 0u);
-                    for (size_t idx = 0; idx < len; ++idx) {
-                        const DrawRec& d = buf.draws[g_run[a0 + idx].arg];
-                        s_xf[idx] = xformHash(d);
-                        s_isAt[idx] = DrawHasDiscard(d) ? 1u : 0u;
-                    }
-                    // Pin any alpha-tested draw that shares a transform (or CMP_LEQUAL static buffer) with a later opaque draw.
-                    for (size_t idx = 0; idx < len; ++idx) {
-                        if (!s_isAt[idx]) continue;
-                        const DrawRec& atD = buf.draws[g_run[a0 + idx].arg];
-                        const bool leq = (atD.rs.depthFunc == CMP_LEQUAL);
-                        for (size_t later = idx + 1; later < len; ++later) {
-                            if (s_isAt[later]) continue;
-                            const DrawRec& opD = buf.draws[g_run[a0 + later].arg];
-                            if (s_xf[idx] == s_xf[later] || (leq && atD.vbuf != 0 && atD.vbuf == opD.vbuf)) {
-                                s_pinned[idx] = 1u;
-                                break;
-                            }
-                        }
-                    }
-                    // Partition each unpinned sub-stretch [sub0, sub1) so no draw crosses a pinned tie barrier.
-                    for (size_t sub0 = 0; sub0 < len;) {
-                        if (s_pinned[sub0]) { ++sub0; continue; }
-                        size_t sub1 = sub0 + 1;
-                        bool subOpa = !s_isAt[sub0], subAt = s_isAt[sub0] != 0;
-                        while (sub1 < len && !s_pinned[sub1]) {
-                            if (s_isAt[sub1]) subAt = true; else subOpa = true;
-                            ++sub1;
-                        }
-                        if (subOpa && subAt) {
-                            auto mid = std::stable_partition(g_run.begin() + a0 + sub0, g_run.begin() + a0 + sub1, [&](const SortItem& s) {
-                                return !DrawHasDiscard(buf.draws[s.arg]);
-                            });
-                            PC.atReordered += static_cast<uint32_t>((g_run.begin() + a0 + sub1) - mid);
-                        }
-                        sub0 = sub1;
-                    }
-                }
-                a0 = a1;
-            }
-        }
-        if (g_sortMode && j - i >= 2) {                                          // sort each stretch of sortable draws inside the run
-            for (size_t s0 = 0; s0 < g_run.size();) {
-                if (g_planPfMode && s0 + 4 < g_run.size()) {
-                    const char* r = reinterpret_cast<const char*>(&buf.draws[g_run[s0 + 4].arg]);
-                    Pld(r); Pld(r + 32); Pld(r + 64); Pld(r + 96);
-                }
-                if (!DrawSortable(buf, buf.draws[g_run[s0].arg])) { ++s0; continue; }
-                size_t s1 = s0 + 1;
-                while (s1 < g_run.size()) {
-                    if (g_planPfMode && s1 + 4 < g_run.size()) {
-                        const char* r = reinterpret_cast<const char*>(&buf.draws[g_run[s1 + 4].arg]);
-                        Pld(r); Pld(r + 32); Pld(r + 64); Pld(r + 96);
-                    }
-                    if (!DrawSortable(buf, buf.draws[g_run[s1].arg])) break;
-                    ++s1;
-                }
-                if (s1 - s0 >= 2) {
-                    bool sorted = true;
-                    for (size_t k = s0; k < s1; ++k) {
-                        if (g_planPfMode && k + 4 < s1) {
-                            const char* r = reinterpret_cast<const char*>(&buf.draws[g_run[k + 4].arg]);
-                            Pld(r + 128); Pld(r + 160); Pld(r + 192);
-                        }
-                        DrawSortKey(buf.draws[g_run[k].arg], g_run[k].k);
-                        if (k > s0 && (g_run[k].k[0] < g_run[k - 1].k[0] || (g_run[k].k[0] == g_run[k - 1].k[0] && g_run[k].k[1] < g_run[k - 1].k[1]))) sorted = false;
-                    }
-                    if (!sorted) {
-                        std::sort(g_run.begin() + s0, g_run.begin() + s1, [](const SortItem& a, const SortItem& b) {
-                            if (a.k[0] != b.k[0]) return a.k[0] < b.k[0];
-                            if (a.k[1] != b.k[1]) return a.k[1] < b.k[1];
-                            return a.ord < b.ord;
-                        });
-                        PC.sorted += static_cast<uint32_t>(s1 - s0);
-                    }
-                }
-                s0 = s1;
-            }
-        }
+        if (reorder) ReorderRun(buf);
+        if (reorder || sort) SortRun(buf);
         // merge neighbours
         size_t first = g_plan.size();
         const DrawRec* head = nullptr;
+        const RunItem* hi = nullptr;
         uint32_t headCount = 0;
         for (size_t ri = 0; ri < g_run.size(); ++ri) {
-            if (g_planPfMode && ri + 4 < g_run.size()) {
-                const char* r = reinterpret_cast<const char*>(&buf.draws[g_run[ri + 4].arg]);
-                Pld(r); Pld(r + 32); Pld(r + 64); Pld(r + 96); Pld(r + 128);
-            }
-            const SortItem& it = g_run[ri];
-            const DrawRec& d = buf.draws[it.arg];
-            if (g_mergeMode && head && !g_plan[first].idx && DrawsMergeable(buf, *head, headCount, d)) {
-                headCount += d.idxCount;
-                g_plan[first].idxCount = headCount;
-                ++PC.mergedAway;
-                continue;
-            }
-            if (g_rebaseMode && head) {
-                const int32_t delta = DrawRebaseDelta(buf, *head, d);
-                if (delta >= 0 && headCount % 3u == 0 && static_cast<size_t>(head->idxOffset) + (g_plan[first].idx ? 0u : headCount) <= buf.idx.size() &&
-                    DrawsSameState(buf, *head, d)) {
-                    if (!scratchTried) { scratchTried = true; scratch = DrawIdxScratch(buf.idx.size()); }
-                    PlanCmd& p = g_plan[first];
-                    const size_t need = (p.idx ? 0u : headCount) + d.idxCount;
-                    if (scratch && scratchUsed + need <= buf.idx.size()) {
-                        if (!p.idx) {                              // the group's list starts with what it holds so far (contiguous in buf.idx)
-                            std::memcpy(scratch + scratchUsed, buf.idx.data() + head->idxOffset, static_cast<size_t>(headCount) * 2u);
-                            p.idx = scratch + scratchUsed;
-                            scratchUsed += headCount;
+            const RunItem& it = g_run[ri];
+            // (both kinds of merging need the same two programs, and the same static buffer or none)
+            if (hi && it.prog == hi->prog && it.vbuf == hi->vbuf) {
+                const DrawRec& d = buf.draws[it.arg];
+                if (g_mergeMode && it.vtxOff == hi->vtxOff && it.idxOff == hi->idxOff + headCount && !g_plan[first].idx && DrawsMergeable(buf, *head, headCount, d)) {
+                    headCount += d.idxCount;
+                    g_plan[first].idxCount = headCount;
+                    ++PC.mergedAway;
+                    continue;
+                }
+                if (g_rebaseMode && !it.vbuf) {
+                    const int32_t delta = DrawRebaseDelta(buf, *head, d);
+                    if (delta >= 0 && headCount % 3u == 0 && static_cast<size_t>(head->idxOffset) + (g_plan[first].idx ? 0u : headCount) <= buf.idx.size() &&
+                        DrawsSameState(buf, *head, d)) {
+                        if (!scratchTried) { scratchTried = true; scratch = DrawIdxScratch(buf.idx.size()); }
+                        PlanCmd& p = g_plan[first];
+                        const size_t need = (p.idx ? 0u : headCount) + d.idxCount;
+                        if (scratch && scratchUsed + need <= buf.idx.size()) {
+                            if (!p.idx) {                              // the group's list starts with what it holds so far (contiguous in buf.idx)
+                                std::memcpy(scratch + scratchUsed, buf.idx.data() + head->idxOffset, static_cast<size_t>(headCount) * 2u);
+                                p.idx = scratch + scratchUsed;
+                                scratchUsed += headCount;
+                            }
+                            const uint16_t* src = buf.idx.data() + d.idxOffset;
+                            uint16_t* dst = scratch + scratchUsed;
+                            for (uint32_t k = 0; k < d.idxCount; ++k) dst[k] = static_cast<uint16_t>(src[k] + delta);
+                            scratchUsed += d.idxCount;
+                            headCount += d.idxCount;
+                            p.idxCount = headCount;
+                            ++PC.mergedAway; ++PC.rebased;
+                            continue;
                         }
-                        const uint16_t* src = buf.idx.data() + d.idxOffset;
-                        uint16_t* dst = scratch + scratchUsed;
-                        for (uint32_t k = 0; k < d.idxCount; ++k) dst[k] = static_cast<uint16_t>(src[k] + delta);
-                        scratchUsed += d.idxCount;
-                        headCount += d.idxCount;
-                        p.idxCount = headCount;
-                        ++PC.mergedAway; ++PC.rebased;
-                        continue;
                     }
                 }
             }
             first = g_plan.size();
+            alphaRd[first] = (it.cls & DC_ALPHA_READ) ? 1 : 0;
+            alphaKl[first] = (it.cls & DC_COVERS) && DrawCoversAlpha(buf.draws[it.arg], efbW, efbH) ? 1 : 0;
             g_plan.push_back(PlanCmd{CMD_DRAW, it.arg, 0});
-            head = &d;
-            headCount = d.idxCount;
+            head = &buf.draws[it.arg];
+            hi = &it;
+            headCount = it.idxCnt;
         }
         i = j;
     }
     // GXV_MASKFULL: backward alpha-liveness pass over the planned command stream so unblended opaque RGB-only draws
     // widen to RGBA (0xF -> blendInfo=nullptr) whenever destination alpha is dead before the next whole-EFB clear/frame end.
     const size_t pn = g_plan.size();
-    if (g_maskFullMode && pn > 0) {
-        g_alphaRd.assign(pn, 0);
-        g_alphaKl.assign(pn, 0);
-        int efbW = EfbW(), efbH = EfbH();
-        auto wholeClear = [&](const ClearSpec& cl, bool elided, const EfbRect& r) {
-            return cl.enable && !elided && cl.alpha && r.x <= 0 && r.y <= 0 && r.w >= efbW && r.h >= efbH;
-        };
-        for (size_t pi = 0; pi < pn; ++pi) {
-            const PlanCmd& pc = g_plan[pi];
-            if (pc.type == CMD_DRAW) {
-                const DrawRec& d = buf.draws[pc.arg];
-                const RenderState& rs = d.rs;
-                if (rs.blend) {
-                    const bool dstAlpha = rs.blendSrc == BF_DST_ALPHA || rs.blendSrc == BF_INV_DST_ALPHA ||
-                                          rs.blendDst == BF_DST_ALPHA || rs.blendDst == BF_INV_DST_ALPHA;
-                    if (vgx::maskfull::DrawReadsAlpha(true, rs.alphaWrite != 0, rs.dstAlphaZero != 0, dstAlpha)) g_alphaRd[pi] = 1;
-                } else if ((d.cover || d.coverCull) && d.idxCount > 0 && (!rs.depthTest || (rs.depthFunc & 7) == CMP_ALWAYS) &&
-                           (rs.alphaWrite || rs.dstAlphaZero) && d.exX <= 0 && d.exY <= 0 && d.exX + d.exW >= efbW && d.exY + d.exH >= efbH &&
-                           rs.scX <= 0 && rs.scY <= 0 && rs.scX + rs.scW >= efbW && rs.scY + rs.scH >= efbH && !d.stOp) {
-                    const Shader* fs = ShaderPeek(true, d.fsId);
-                    if (fs && !fs->failed && !fs->hasDiscard) g_alphaKl[pi] = 1;
-                }
-            } else if (pc.type == CMD_COPY_TEX) {
-                const CopyTexCmd& ct = buf.copyTex[pc.arg];
-                const bool readsEfb = !ct.skip && !ct.depth && !ct.fromPass && !ct.srcTex && !ct.dstTexW && ct.dstW && ct.dstH && !ct.fill;
-                if (readsEfb) {
-                    for (int r = 0; r < 4; ++r) {
-                        if (ct.mat[r][3] != 0.0f) { g_alphaRd[pi] = 1; break; }
-                    }
-                }
-                if (wholeClear(ct.clear, ct.clearElided, ct.src)) g_alphaKl[pi] = 1;
-            } else if (pc.type == CMD_COPY_DISP) {
-                if (buf.presentAllowed) {
-                    const CopyDispCmd& cd = buf.copyDisp[pc.arg];
-                    if (wholeClear(cd.clear, cd.clearElided, cd.src)) g_alphaKl[pi] = 1;
-                }
-            } else if (pc.type == CMD_SET_TARGET) {
-                efbW = buf.targets[pc.arg].efbW;
-                efbH = buf.targets[pc.arg].efbH;
-            }
-        }
-        g_alphaDead.assign(pn, 0);
+    if (maskOn && pn > 0) {
+        g_alphaDead.resize(pn);
         uint8_t live = 1;
         for (size_t pi = pn; pi-- > 0;) {
             g_alphaDead[pi] = live ? 0 : 1;
-            if (g_alphaKl[pi]) live = 0;
-            if (g_alphaRd[pi]) live = 1;
-            if (g_plan[pi].type == CMD_SET_TARGET) live = 1;
+            if (alphaKl[pi]) live = 0;
+            if (alphaRd[pi]) live = 1;
         }
     } else {
         g_alphaDead.clear();

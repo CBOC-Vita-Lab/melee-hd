@@ -64,6 +64,7 @@ uint32_t g_peakV = 0, g_peakF = 0;           // peak bytes of uniform ring one p
 uint32_t g_loadedV = 0, g_loadedF = 0, g_savedV = 0, g_savedF = 0;
 std::string g_sizingPath;
 int g_logEvery = 300;
+uint32_t g_lines = 0;                        // "[gxm-perf]" lines written (PerfLines)
 
 inline void Lock() { while (__sync_lock_test_and_set(&g_lock, 1)) {} }
 inline void Unlock() { __sync_lock_release(&g_lock); }
@@ -117,6 +118,7 @@ void PerfWatchStop() {
 }
 
 void PerfHold(bool on) { if (on) Lock(); else Unlock(); }
+uint32_t PerfLines() { return g_lines; }
 bool PerfOn() { return g_on.load(std::memory_order_relaxed); }
 void PerfAutoQEnable(bool on) {
     g_autoqTiming.store(on, std::memory_order_release);
@@ -314,6 +316,7 @@ void PerfFrameEnd(double cpuMs) {
         W.draws / n, W.merged / n, W.precomp / n, W.sorted / n, W.atReordered / n, W.skipped / n, W.scenes / n, W.swaps / n, W.copies / n, W.noDepthScenes / n, W.depthLoads / n, W.depthStores / n, W.depthSkips / n,
         W.uploads / n, W.upBytes / n / 1024.0, W.uniV / n / 1024.0, W.uniF / n / 1024.0, freeKb >> 10, MsaaActive(), W.held / g, W.heldMax, W.clearFwd / n, W.copyBatched / n);
     Log("%s", line);
+    ++g_lines;
     if (g_sceneLog) {
         int o = std::snprintf(line, sizeof line, "[gxm-scenes] GPU ms a picture (of it before the vertex half was done), draws:");
         Lock();

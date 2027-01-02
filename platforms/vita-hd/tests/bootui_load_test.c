@@ -115,6 +115,20 @@ int main(void)
     { unsigned n; for (n = 1; n <= 40; ++n) { bootui_ctl_shader_compiled(n); run(20.0); } }   /* 800 s, a shader every 20 s */
     assert(stuck_logged == 0 && slow_logged == 0);
     bootui_ctl_shutdown();
+    /* 7. time in the background (the process clock jumps between two turns of the screen thread) is not "no progress" */
+    stuck_logged = slow_logged = 0;
+    bootui_ctl_defaults(&c);
+    T = 2000.0; bootui_ctl_init(&ops, &c);
+    bootui_ctl_stage(BUI_STAGE_GAME);
+    run(20); T += 900.0; run(20);
+    assert(stuck_logged == 0 && slow_logged == 0);
+    run(220); assert(stuck_logged == 1);            /* 240 s of running without progress still counts */
+    /* 8. ... and it does not answer an error screen for the player (the default of one that cannot continue is Exit) */
+    aborted = 0;
+    T += 5000.0; run(1.0); assert(aborted == 0 && bootui_ctl_owned());
+    T += 5000.0; run(1.0); assert(aborted == 0 && bootui_ctl_owned());
+    btn = 1; run(1.0); assert(aborted == 0);
+    bootui_ctl_shutdown();
     printf("bootui load test ok (%u pictures)\n", nshow);
     return 0;
 }

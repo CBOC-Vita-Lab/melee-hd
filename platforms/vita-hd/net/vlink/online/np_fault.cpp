@@ -73,6 +73,7 @@ public:
         Release();
         return inner_->RecvFrom(from, buffer, capacity);
     }
+    unsigned SendErrors() const override { return inner_->SendErrors(); }
     uint32_t LocalIp() override { return inner_->LocalIp(); }
     uint32_t GatewayIp() override { return inner_->GatewayIp(); }
     uint16_t LocalPort() override { return inner_->LocalPort(); }

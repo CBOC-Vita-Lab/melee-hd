@@ -236,6 +236,7 @@ public:
         sa.sin_addr.s_addr = __builtin_bswap32(to.ip);
         const int n = sceNetSendto(sock_, data, unsigned(len), 0, reinterpret_cast<SceNetSockaddr*>(&sa), sizeof sa);
         if (n >= 0) return n;
+        if (unsigned(n) != unsigned(SCE_NET_ERROR_EAGAIN) && unsigned(n) != unsigned(SCE_NET_ERROR_ENOBUFS)) ++sendErrors_;
         // a full send buffer or a transient route error is a lost datagram, not a dead socket
         return (unsigned(n) == unsigned(SCE_NET_ERROR_EAGAIN) || unsigned(n) == unsigned(SCE_NET_ERROR_ENOBUFS) || unsigned(n) == unsigned(SCE_NET_ERROR_EHOSTUNREACH) ||
                 unsigned(n) == unsigned(SCE_NET_ERROR_ENETUNREACH))
@@ -274,6 +275,7 @@ public:
         return 0;
     }
 
+    unsigned SendErrors() const override { return sendErrors_; }
     const char* Error() const override { return err_; }
     uint32_t LocalIp() override { return g_state.ip; }
     uint32_t GatewayIp() override {
@@ -403,6 +405,7 @@ private:
     int sock_;
     uint16_t port_;
     const char* err_ = "";
+    unsigned sendErrors_ = 0;
     int epoll_;
     SceUID rxThread_;
     std::atomic<bool> rxRun_;

@@ -651,7 +651,12 @@ Item_GObj* it_8027CC88(Item_GObj* item_gobj_arg)
     Item* var_item;
     u32 pad[20];
     Vec3 sp44;
+#ifdef TARGET_PC
+    /* Each of the two tyDisplay_8031C354 calls below can write 10 entries. */
+    s32 sp1C[20];
+#else
     s32 sp1C[10];
+#endif
     u32 pad2[4];
 
     item_gobj_var = NULL;

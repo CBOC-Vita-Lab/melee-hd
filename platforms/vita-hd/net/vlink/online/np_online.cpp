@@ -613,6 +613,25 @@ void OnlineNet::CheckResolver() {
     BeginStun();
 }
 
+void OnlineNet::OnNetworkBack() {
+    VLinkIo::LockGuard lk(io_->mu);
+    if (!started_ || rebuild_ || phase_ == FAILED || !udp_) return;
+    if (signal_ && !signalLost_) {
+        signal_->PollNow();
+        nextSignalPoll_ = 0;
+    }
+    if (AnyLinkUp()) sock_.Arm(env_.Now() * 1000u, peerRx_, udp_->SendErrors() + recvErrors_);
+}
+
+void OnlineNet::CheckSocketLocked(uint64_t now) {
+    if (!sock_.armed || rebuild_ || !udp_) return;
+    if (!sock_.Step(now * 1000u, peerRx_, udp_->SendErrors() + recvErrors_, udp_->IsOpen())) return;
+    const uint16_t port = udp_->LocalPort();
+    NPN_LOG("the socket did not survive the Wi-Fi drop: opening it again on port %u\n", unsigned(port));
+    udp_->Close();
+    if (!udp_->Open(port)) NPN_LOG("reopening the socket failed (%s): trying again\n", udp_->Error()[0] ? udp_->Error() : "?");
+}
+
 void OnlineNet::CloseSocket() {
     if (udp_) udp_->Close();
 }
@@ -733,6 +752,7 @@ void OnlineNet::PumpSocket() {
         Addr from;
         uint64_t arrivalUs = 0;
         const int n = udp_->RecvFromTimed(&from, rxBuf_, sizeof rxBuf_, &arrivalUs);
+        if (n < 0) ++recvErrors_;
         if (n <= 0) break;
         const PacketClass c = Classify(rxBuf_, size_t(n));
         if (c == PKT_STUN) {
@@ -750,7 +770,7 @@ void OnlineNet::PumpSocket() {
             }
         } else if ((c == PKT_PUNCH || c == PKT_DATA || c == PKT_CTRL) && n >= 2) {
             const int slot = rxBuf_[1];
-            if (slot < kMaxSlots && slot != mySlot_ && peerBegun_[slot]) peers_[slot].OnPacket(from, rxBuf_, size_t(n), false, arrivalUs);
+            if (slot < kMaxSlots && slot != mySlot_ && peerBegun_[slot] && peers_[slot].OnPacket(from, rxBuf_, size_t(n), false, arrivalUs)) ++peerRx_;
         } else if (c == PKT_CHANNEL && n >= 4 + 2) {
             const uint16_t chan = uint16_t(rxBuf_[0] << 8 | rxBuf_[1]);
             const size_t len = size_t(rxBuf_[2] << 8 | rxBuf_[3]);
@@ -1057,6 +1077,7 @@ void OnlineNet::TickLocked(DeferredCallbacks* cb) {
     }
     CheckResolver();
     PumpSocket();
+    CheckSocketLocked(env_.Now());
     stun_.Tick();
     if (!published_ && stunStarted_ && stun_.GetState() == StunClient::FAILED) TryStunFallback();
     lastTick_ = env_.Now();
@@ -1414,6 +1435,7 @@ void OnlineNet::OnLinkLost(const char* why) {
 }
 
 void OnlineNet::OnLinkLostLocked(const char* why) {
+    sock_.armed = false;
     if (!started_ || rebuild_ || phase_ == FAILED) return;
     NPN_LOG("link lost (%s): closing it\n", why ? why : "?");
     {

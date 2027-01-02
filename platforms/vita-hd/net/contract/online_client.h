@@ -85,12 +85,6 @@ void oc_delete_account(void);
  * add friend, ...). OC_READY: it worked. OC_ERROR: oc_error(). */
 OcState oc_op(void);
 
-/* ---- system keyboard (the Vita IME dialog; env-driven on the host) ---- */
-/* Opens the keyboard; poll until it answers. `max_len` includes no NUL. */
-void oc_keyboard_open(const char* title, const char* initial, int max_len);
-/* 0 = still open, 1 = OK (text in `out`), -1 = cancelled. */
-int oc_keyboard_poll(char* out, int out_size);
-
 /* ---- profile (GET /v1/me, /v1/players/{code}) -------------------------- */
 #define OC_TIER_UNRANKED (-1)
 enum { OC_BRONZE, OC_SILVER, OC_GOLD, OC_PLATINUM, OC_DIAMOND, OC_MASTER, OC_GRANDMASTER, OC_TIERS };
@@ -273,7 +267,8 @@ typedef struct OcFriend {
 } OcFriend;
 typedef struct OcInvite { char from_name[16], from_code[20], room[8]; int age_sec; } OcInvite;
 #define OC_MAX_FRIENDS 64
-#define OC_MAX_REQUESTS 8
+#define OC_MAX_REQUESTS 50 /* the service keeps at most this many unanswered */
+#define OC_MAX_BLOCKED 100 /* the service's block list limit */
 typedef struct OcFriends {
     OcState state;
     int count;
@@ -285,6 +280,9 @@ typedef struct OcFriends {
     int invite_count;
     OcInvite invites[4];
     int blocked_count;
+    OcFriend blocked[OC_MAX_BLOCKED]; /* name and code only, newest first */
+    int sent_count;      /* requests sent and not answered yet; the first few names */
+    char sent[4][16];
     uint32_t rev; /* increments when anything changes: toasts key off it */
 } OcFriends;
 void oc_friends_request(void);
@@ -294,6 +292,7 @@ void oc_friend_accept(const char* code);
 void oc_friend_decline(const char* code);
 void oc_friend_remove(const char* code);
 void oc_friend_block(const char* code);
+void oc_friend_unblock(const char* code);
 void oc_friend_invite(const char* code);
 void oc_friend_set_status(const char* text);
 /* A pending toast ("KIRA invited you to a 1v1 room"), consumed once. */

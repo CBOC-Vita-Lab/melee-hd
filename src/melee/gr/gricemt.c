@@ -806,7 +806,7 @@ void stageGObj10_GObjProc(Ground_GObj* arg0)
     f32 cur;
     f32 step;
     f32 ratio;
-    s32 var_r30;
+    s32 var_r30 = false;
     s32 r;
     PAD_STACK(8);
 
@@ -846,6 +846,16 @@ void stageGObj10_GObjProc(Ground_GObj* arg0)
         }
         sp30 += gp->u.icemt10.x20;
     } else {
+        if (!gp->u.icemt10.x14_b3) {
+            /* At the summit before the Ice Climbers were due: the original
+             * stops the scroll script here and tests a leftover register, so
+             * they would never come. Keep the script's clock going (only the
+             * clock: the summit sets its own speed below). */
+            cur = gp->u.icemt10.x0.state.cur;
+            var_r30 = grIceMt_801FA364(&gp->u.icemt10.x0.state, &sp30,
+                                       fn_801F9150, arg0);
+            gp->u.icemt10.x0.state.cur = cur;
+        }
         mgobj = Ground_GetMapGObj(gp->u.icemt10.x0.ids.upper);
         HSD_ASSERT(1219, mgobj);
         jobj = mgobj->hsd_obj;
@@ -2147,7 +2157,10 @@ void onJointCollision(void* user_data, int joint_id, CollData* coll,
         if (gobj != NULL) {
             gp2 = gobj->user_data;
             if (gp2 != NULL) {
-                ((UnkFlagStruct*) &gp2->u.icemt.x14)->x0.b4 = 1;
+                /* The PPC view of this byte (UnkFlagStruct, b0 = MSB) is not the
+                 * one icemt10 has here: b4 through it lands on x14_b3, "the
+                 * Ice Climbers have been called in", so they never came. */
+                gp2->u.icemt10.x14_b4 = true;
             }
         }
     }

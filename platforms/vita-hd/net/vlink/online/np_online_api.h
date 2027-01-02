@@ -65,6 +65,7 @@ int NpNetRelayState(void);
 const char* NpNetRelayText(void);
 int NpNetUsingRelay(void);
 int NpNetReconnect(void);            // phase 9 (link lost): rebuild the link in the same room; 1 when it started
+void NpNetOnLinkBack(void);               // Wi-Fi back during a match, link kept: poll the service now, watch the socket
 void NpNetOnLinkLost(const char* why);   // the platform lost the network / resumed from sleep (np_lan.cpp NpLanLinkLost calls this)
 // For NpLanRadioPoll: -2 online play was not selected, 0 idle, 1 connecting, 2 ready, -1 failed. request=1 starts a session from the
 // MLH_NET_MODE environment on the desktop (host | join, MLH_NET_INVITE) when none was started through the API.

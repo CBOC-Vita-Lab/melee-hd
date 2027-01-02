@@ -61,6 +61,7 @@ enum SceneKind : uint8_t { SK_EFB = 0, SK_COPY = 1, SK_DISPLAY = 2 };
 void PerfInit(const MlGxmConfig& cfg);
 void PerfShutdown();
 bool PerfOn();
+uint32_t PerfLines();                           // "[gxm-perf]" lines written so far
 void PerfFrameBegin();
 void PerfFrameEnd(double cpuMs);
 void PerfPoll();
@@ -186,7 +187,7 @@ struct Surface {
 bool CoreInit(const MlGxmConfig& cfg);
 void CoreShutdown();
 void CoreBeginFrame();
-void CoreSceneChanged(const char* name);
+void CoreSceneChanged(uint32_t id);              // game thread: another scene begins (MsaaMatchId / MsaaScreenId, gxm_msaa_policy.h)
 void CoreIdleScene();
 bool CoreRtWarm(int w, int h, unsigned count, bool efb);
 bool CorePatcherRoom();
@@ -211,6 +212,7 @@ bool SceneBeginSurfaceDepth(Surface& s, bool loadDepth, bool storeDepth);
 bool EfbSwapColorTo(Surface& out);
 bool EfbSpareFits();
 int  MsaaActive();
+int  MsaaMax();                                    // the most multisampling this run can use (1 = off for good)
 void DisplayBegin();
 void DisplayEndAndQueue();
 void DisplayRequeueLast();
@@ -234,7 +236,7 @@ struct Tex {
     uint16_t w = 0, h = 0;
     uint8_t levels = 1;
     uint8_t format = 0;
-    bool swizzled = false, hasMips = false, autoMip = false, valid = false;
+    bool swizzled = false, hasMips = false, autoMip = false, valid = false, alphaOne = false;
     Surface* surf = nullptr;
     uint64_t lastFrame = 0;
     SceGxmTexture drawn, drawnBase;
@@ -245,6 +247,7 @@ void TexUploadCmd(const vgx::TexUpload& u);
 void TexFree(uint32_t id);
 Tex* TexGet(uint32_t id);
 Tex* TexCreateTarget(uint32_t id, int w, int h, bool r8 = false);
+bool TexReadAlphaOne(Tex& t);
 Surface* TexCreateTargetStack(const uint32_t* ids, const int* hs, int n, int w);
 Tex* TexSwapTarget(uint32_t id);
 void TexShutdown();
@@ -273,9 +276,11 @@ int DrawPairDiffers(const CmdBuf& buf, const DrawRec& a, const DrawRec& b);
 bool DrawsSameState(const CmdBuf& buf, const DrawRec& a, const DrawRec& b);
 int32_t DrawRebaseDelta(const CmdBuf& buf, const DrawRec& head, const DrawRec& b);
 uint16_t* DrawIdxScratch(size_t count);
-bool DrawSortable(const CmdBuf& buf, const DrawRec& r);
-bool DrawAtReorderEligible(const CmdBuf& buf, const DrawRec& r, bool inPass);
-bool DrawHasDiscard(const DrawRec& r);
+// What the plan asks of a draw, in one look at its record (DrawClassBegin first, once a plan: it forgets what the programs were)
+enum DrawClassBits : uint32_t { DC_REORDER = 1, DC_DISCARD = 2, DC_SORT = 4, DC_ALPHA_READ = 8, DC_COVERS = 16 };
+void DrawClassBegin();
+uint32_t DrawClass(const DrawRec& r, bool reorder, bool sort);
+bool DrawCoversAlpha(const DrawRec& r, int efbW, int efbH);
 void DrawSortKey(const DrawRec& r, uint64_t out[2]);
 void BufUploadCmd(const vgx::BufUpload& b);
 void BufFree(uint32_t id);
@@ -284,9 +289,7 @@ void WarmNoteRt(int w, int h, unsigned count, bool efb);
 extern uint16_t g_warmSerial;
 void WarmIdleStep();
 void ProgramWarm(const CmdBuf& buf, uint16_t vsId, uint16_t fsId);
-void MsaaPrep(int mode);
-void MsaaPrepPicture();
-bool MsaaPrepDone();
+void MsaaTwin(int mode);                         // every program made for a 4x picture is also made for this mode (-1: no): the step down then costs nothing
 void VariantWarm(const CmdBuf& buf, const VariantCmd& v);
 void SetEfbRenderState();
 void InvalidateState();

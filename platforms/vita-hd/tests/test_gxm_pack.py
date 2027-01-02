@@ -576,6 +576,11 @@ class TestPostFxCgShadersAndCppHelpers(unittest.TestCase):
         self.assertIn("-0.16666667f", shaders["kEdgeAaCasFs"])
         self.assertIn("tex2Dlod(", shaders["kEdgeAaCasFs"])
         self.assertIn("rsqrt(", shaders["kEdgeAaCasFs"])
+        # the cheap one stays cheap: five reads, each at a coordinate straight from the vertex program, and no branch
+        fs = shaders["kEdgeSmoothFs"]
+        self.assertEqual(sorted(re.findall(r"tex2D\(u_src, (\w+)\)", fs)), ["v_tex1", "v_tex2", "v_tex3", "v_tex4", "v_uv"])
+        self.assertEqual(fs.count("tex2D"), 5)
+        self.assertNotRegex(fs, r"\bif\b|\?")
 
     def test_cpp20_compile_and_helper_behavior(self) -> None:
         gxx = shutil.which("g++")
@@ -605,6 +610,8 @@ int main() {
     assert(GetPostFxDesc(PostFxId::EdgeAaCas)->fs_fast_precision);
     assert(GetPostFxDesc(PostFxId::EdgeAaCas)->require_linear_filter);
     assert(GetPostFxDesc(PostFxId::CasSharpen)->fs_fast_precision);
+    assert(GetPostFxDesc(PostFxId::EdgeSmooth)->fs_fast_precision);
+    assert(GetPostFxDesc(PostFxId::EdgeSmooth)->require_linear_filter);
     assert(!GetPostFxDesc(PostFxId::BlitOverlay)->fs_fast_precision);
     assert(!GetPostFxDesc(PostFxId::EfbCopyMatrix)->fs_fast_precision);
     assert(!GetPostFxDesc(PostFxId::SolidColor)->fs_fast_precision);
@@ -636,6 +643,16 @@ int main() {
     PackEdgeAaCasUniforms(0, 0, 640, 480, 640, 480, true, 0.5f, 0.125f, 0.0625f, 8.0f, true, false, eu);
     assert(std::fabs(eu.vs_u_a[1] - 1.0f) < 1e-6f && std::fabs(eu.vs_u_a[3] + 1.0f) < 1e-6f);
     assert(std::fabs(eu.fs_u_d[1] - (1.0f / 255.0f)) < 1e-6f);
+
+    // EdgeSmooth: the whole texture; a difference of 0.32 x the slider's threshold is where it starts, 0.05 more is full strength
+    for (int strength = 1; strength <= 10; ++strength) {
+        EdgeSmoothUniforms su{};
+        PackEdgeSmoothUniforms(960, 544, ComputeEdgeAaThreshold(strength), su);
+        assert(su.vs_u_a[0] == 0.0f && su.vs_u_a[1] == 0.0f && su.vs_u_a[2] == 1.0f && su.vs_u_a[3] == 1.0f);
+        assert(std::fabs(su.vs_u_b[2] * 960.0f - 1.0f) < 1e-6f && std::fabs(su.vs_u_b[3] * 544.0f - 1.0f) < 1e-6f);
+        const float start = 0.32f * ComputeEdgeAaThreshold(strength), sum = su.fs_u_a[0] + su.fs_u_a[1] + su.fs_u_a[2];
+        assert(std::fabs(start * sum + su.fs_u_a[3]) < 1e-4f && std::fabs((start + 0.05f) * sum + su.fs_u_a[3] - 1.0f) < 1e-4f);
+    }
 
     // CasSharpen packs sub-rect clamp bounds in fs_u_a (lim) and sharpness in fs_u_b.x
     CasSharpenUniforms cu{};

@@ -1905,7 +1905,13 @@ void grStadium_801D3BBC(Ground_GObj* arg0)
         gp2->win_dynamic_p->default_kerning = 1;
     }
     colors.s.presets = grPs_803B7F8C;
+#ifdef TARGET_PC
+    /* `packed` is the preset's four bytes read as one word: on the GameCube the alpha (r, g and b are 0), here alpha << 24, which put every
+     * name about 1.3 billion units below the screen. Drawing only. */
+    vertical_offset = colors.entries[player_num].color.a;
+#else
     vertical_offset = colors.entries[player_num].packed;
+#endif
     text_offset = 0;
     for (player_num = 0; player_num < 6; player_num++) {
         if (Player_GetPlayerSlotType(player_num) != Gm_PKind_NA &&

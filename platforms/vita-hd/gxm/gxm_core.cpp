@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <string>
 #include <psp2/common_dialog.h>
 
 namespace vgx { namespace gxm {
@@ -94,12 +95,11 @@ bool g_rtWarming = false;         // CoreRtWarm: made ahead, not (yet) used by t
 
 bool g_autoqOn = false;
 int g_wantMsaa = SCE_GXM_MULTISAMPLE_NONE;
-bool g_tier4x = false;            // GXM_4X: the EFB depth is sized for 4x and light scenes use it (gxm_msaa_policy.h)
-int g_pinMsaa = 0;                // test builds: GXM_MSAA_PIN=1|2|4 (or GXM_4X=2): this level in every scene, whatever it costs (to measure)
-int g_prepPics = 0;               // pictures the programs of the level asked for have been prepared over
+bool g_tier4x = false;            // over a 2x picture: the EFB depth is sized for 4x, scenes may use it (gxm_msaa_policy.h)
+int g_pinMsaa = 0;                // test builds: GXM_MSAA_PIN=1|2|4: this level in every scene, whatever it costs (to measure)
+bool g_abMsaa = false;            // test builds: GXM_MSAA_AB=1: 2x and 4x in turn, one "[gxm-perf]" line each (it names the level): lines side by side are 4x's cost
 MsaaPolicy g_policy;
-uint32_t g_sceneId = 0;           // the game's scene (overlay), written by the game thread
-char g_sceneName[24] = "";        // ... its name, for the log only (an unsynchronised copy)
+uint32_t g_sceneId = 0;           // the game's scene (MsaaMatchId / MsaaScreenId), written by the game thread
 uint32_t g_patchBufSize = 0, g_patchFragSize = 0;
 bool g_nextSurfaceCpuRead = false;
 bool g_nextSurfaceRepeat = false;
@@ -404,6 +404,7 @@ PerfCounters PC;
 bool g_cpuSplit = false;
 DrawProf g_drawProf;
 uint32_t g_totalSwaps = 0, g_totalCopies = 0;
+int MsaaMax() { return g_policy.maxLevel; }   // the most the scenes of this run can get; 1: multisampling is off for good
 int MsaaActive() { return G.msaa == SCE_GXM_MULTISAMPLE_4X ? 4 : G.msaa == SCE_GXM_MULTISAMPLE_2X ? 2 : 1; }
 
 bool CoreInit(const MlGxmConfig& cfg) {
@@ -440,26 +441,31 @@ bool CoreInit(const MlGxmConfig& cfg) {
 
     // ---- VRAM headroom gate: MSAA costs a second sample plane of depth (+2.1 MB at 2x) and, more to the point, the pool the textures live in must stay big enough
     // (a pool the system granted smaller than asked, a bubble with less memory). Below the headroom MSAA is dropped before anything is allocated.
+    g_tier4x = false; g_pinMsaa = 0; g_abMsaa = false;
     if (G.msaa != SCE_GXM_MULTISAMPLE_NONE) {
         uint32_t usedKb, lpKb, freeKb;
         MemStats(usedKb, lpKb, freeKb);
         const uint32_t headroomKb = (cfg.min_texture_headroom_mb ? cfg.min_texture_headroom_mb : 40u) << 10;
-        const uint32_t fixedKb = FixedSurfacesKb(G.msaa, D.count) + 10u * 1024u;       // + ~8 copy targets of 640x480 (1.2 MB each)
+        uint32_t fixedKb = FixedSurfacesKb(G.msaa, D.count) + 10u * 1024u;       // + ~8 copy targets of 640x480 (1.2 MB each)
+        if (G.msaa == SCE_GXM_MULTISAMPLE_4X && freeKb < fixedKb + headroomKb) {   // no room for 4x: 2x, if that fits
+            Log("[gxm] MSAA gate: CDRAM free %u KB < fixed surfaces %u KB + texture headroom %u KB: 4x -> 2x", freeKb, fixedKb, headroomKb);
+            G.msaa = SCE_GXM_MULTISAMPLE_2X;
+            fixedKb = FixedSurfacesKb(G.msaa, D.count) + 10u * 1024u;
+        }
         if (freeKb < fixedKb + headroomKb) {
             Log("[gxm] MSAA gate: CDRAM free %u KB < fixed surfaces %u KB + texture headroom %u KB: MSAA off", freeKb, fixedKb, headroomKb);
             G.msaa = SCE_GXM_MULTISAMPLE_NONE;
         } else Log("[gxm] MSAA gate: CDRAM free %u KB, fixed surfaces %u KB, headroom %u KB left for textures: MSAA %dx", freeKb, fixedKb, freeKb - fixedKb, MsaaActive());
-        // 4x for scenes measured light (gxm_msaa_policy.h; GXM_4X=0 off). Needs the automatic step-down (GXM_AUTOQ / GXV_AUTOQ not 0) and 4 MB more depth.
-        const char* x4 = std::getenv("GXM_4X");
-        const char* aq = std::getenv("GXM_AUTOQ");
-        const char* aqV = std::getenv("GXV_AUTOQ");
-        const bool aqOff = (aq && std::atoi(aq) == 0) || (aqV && std::atoi(aqV) == 0);
-        const bool want4x = G.msaa == SCE_GXM_MULTISAMPLE_2X && !(x4 && std::atoi(x4) == 0) && !aqOff;
-        g_tier4x = want4x && freeKb >= FixedSurfacesKb(SCE_GXM_MULTISAMPLE_4X, D.count) + 10u * 1024u + headroomKb;
-        g_pinMsaa = x4 && std::atoi(x4) == 2 ? 4 : 0;
+        // Auto 60's 4x (MlGxmConfig::tier_4x, gxm_msaa_policy.h): 4 MB more depth, and room for a scene's programs twice. GXM_4X=0|1 (test builds): without / with it.
         if (const char* e = ML_TEST_ENV("GXM_MSAA_PIN")) g_pinMsaa = std::atoi(e);
-        if (g_pinMsaa != 1 && g_pinMsaa != 2 && !(g_pinMsaa == 4 && g_tier4x)) g_pinMsaa = 0;
+        if (const char* e = ML_TEST_ENV("GXM_MSAA_AB")) g_abMsaa = std::atoi(e) != 0;
+        const char* x4 = ML_TEST_ENV("GXM_4X");
+        const bool want4x = G.msaa == SCE_GXM_MULTISAMPLE_2X && (x4 ? std::atoi(x4) != 0 : cfg.tier_4x != 0 || g_pinMsaa == 4 || g_abMsaa);
+        g_tier4x = want4x && freeKb >= FixedSurfacesKb(SCE_GXM_MULTISAMPLE_4X, D.count) + 10u * 1024u + headroomKb;
         if (want4x && !g_tier4x) Log("[gxm-msaa] no 4x tier: CDRAM free %u KB is too little for the 4x depth plus the texture headroom", freeKb);
+        const bool can4x = g_tier4x || G.msaa == SCE_GXM_MULTISAMPLE_4X;
+        if (g_pinMsaa != 1 && g_pinMsaa != 2 && !(g_pinMsaa == 4 && can4x)) g_pinMsaa = 0;
+        if (!can4x) g_abMsaa = false;
     }
 
     // ---- context: rings. The vertex / fragment rings hold the default uniform buffers of every draw of the frames in flight; they go to CDRAM (the GPU reads them
@@ -502,8 +508,9 @@ bool CoreInit(const MlGxmConfig& cfg) {
 
     // shader patcher
     {
-        // the 4x tier patches a scene's fragment programs a second time (they are never released): twice the room for them
-        const uint32_t bufSize = g_tier4x ? 2u << 20 : 1u << 20, vSize = 2u << 20, fSize = g_tier4x ? 4u << 20 : 2u << 20;
+        // with 4x, every fragment program of the scene picture is patched twice (4x and 2x; they are never released): twice the room for them
+        const bool twice = g_tier4x || G.msaa == SCE_GXM_MULTISAMPLE_4X;
+        const uint32_t bufSize = twice ? 2u << 20 : 1u << 20, vSize = 2u << 20, fSize = twice ? 4u << 20 : 2u << 20;
         g_patchBufSize = bufSize; g_patchFragSize = fSize;
         Mem buf;
         uint32_t vOff = 0, fOff = 0;
@@ -550,6 +557,11 @@ bool CoreInit(const MlGxmConfig& cfg) {
     // EFB colour (A8B8G8R8, stored resolved), its depth and render target; if the MSAA surfaces do not fit after all, one clean retry without MSAA
     bool efbOk = EfbAlloc();
     if (!efbOk && g_tier4x) { g_tier4x = false; efbOk = EfbAlloc(); }   // the 4x-sized depth did not fit: the usual one
+    if (!efbOk && G.msaa == SCE_GXM_MULTISAMPLE_4X) {
+        Log("[gxm] EFB with MSAA 4x did not fit in CDRAM: 2x");
+        G.msaa = SCE_GXM_MULTISAMPLE_2X;
+        efbOk = EfbAlloc();
+    }
     if (!efbOk) {
         if (G.msaa == SCE_GXM_MULTISAMPLE_NONE) { CoreCleanupResources(); return false; }
         Log("[gxm] EFB with MSAA %dx did not fit in CDRAM: MSAA off", MsaaActive());
@@ -557,6 +569,7 @@ bool CoreInit(const MlGxmConfig& cfg) {
         if (!EfbAlloc()) { CoreCleanupResources(); return false; }
     }
     if (g_tier4x) g_tier4x = RtAcquire(G.rtW, G.rtH, SCE_GXM_MULTISAMPLE_4X, kMaxScenesPerRt) != nullptr;   // the other levels' render targets are made now, not in the middle of the game
+    if (G.msaa == SCE_GXM_MULTISAMPLE_4X) RtAcquire(G.rtW, G.rtH, SCE_GXM_MULTISAMPLE_2X, kMaxScenesPerRt);
     if (G.msaa != SCE_GXM_MULTISAMPLE_NONE) RtAcquire(G.rtW, G.rtH, SCE_GXM_MULTISAMPLE_NONE, kMaxScenesPerRt);
     RtResetBudgets();
     g_policy = MsaaPolicy{};
@@ -583,14 +596,8 @@ bool CoreInit(const MlGxmConfig& cfg) {
     ArenaInit();
     CopyBench();
     G.up = true;
-    g_autoqOn = (cfg.msaa >= 2) && (G.msaa == SCE_GXM_MULTISAMPLE_2X);
-    if (const char* e = std::getenv("GXM_AUTOQ")) {   // also in player builds: Safe Start / Settings row "Auto-60 MSAA: off"
-        if (std::atoi(e) == 0) g_autoqOn = false;
-    }
-    if (const char* e = std::getenv("GXV_AUTOQ")) {
-        if (std::atoi(e) == 0) g_autoqOn = false;
-    }
-    if (g_tier4x) Log("[gxm] 4x MSAA tier on (GXM_4X=0 off): scenes start at 2x and get 4x when measured clearly light%s", g_pinMsaa ? " (PINNED for a measurement)" : "");
+    g_autoqOn = false;                        // (ml_gxm_set_autoq turns the rules on)
+    if (g_tier4x) Log("[gxm] 4x MSAA tier on%s", g_pinMsaa || g_abMsaa ? " (PINNED for a measurement)" : "");
     __atomic_store_n(&g_wantMsaa, static_cast<int>(G.msaa), __ATOMIC_RELEASE);
     PerfAutoQEnable(g_autoqOn);
     PerfWatchStart();
@@ -598,11 +605,41 @@ bool CoreInit(const MlGxmConfig& cfg) {
     return true;
 }
 
+namespace {
+// Auto 60's results, a small text file beside the others. Written at a scene change (the game is loading), only when something is new.
+std::string g_msaaPath;
+void MsaaLoad() {
+    g_msaaPath.clear();
+    if (!G.cfg.shader_cache_path) return;
+    g_msaaPath = G.cfg.shader_cache_path;
+    const size_t slash = g_msaaPath.find_last_of("/:");
+    g_msaaPath = (slash == std::string::npos ? std::string() : g_msaaPath.substr(0, slash + 1)) + "gxm_msaa.txt";
+    FILE* f = std::fopen(g_msaaPath.c_str(), "rb");
+    if (!f) return;
+    std::string t(8192, '\0');
+    t.resize(std::fread(&t[0], 1, t.size(), f));
+    std::fclose(f);
+    Log("[gxm-msaa] results of earlier runs %s", g_policy.read(t.c_str()) ? "read" : "dropped (another version)");
+}
+void MsaaSave() {
+    if (!g_policy.dirty || g_policy.quality || g_msaaPath.empty()) return;
+    g_policy.dirty = false;
+    std::string t(8192, '\0');
+    PerfHold(true);
+    t.resize(g_policy.text(&t[0], t.size()));
+    PerfHold(false);
+    FILE* f = std::fopen(g_msaaPath.c_str(), "wb");
+    if (!f) { g_msaaPath.clear(); return; }                  // (no card: not asked again)
+    std::fwrite(t.data(), 1, t.size(), f);
+    std::fclose(f);
+}
+}
 void CoreShutdown() {
     if (!G.up) return;
     WaitIdle();
     PerfSizingSave();
     PerfShutdown();
+    if (g_autoqOn) { g_policy.leave(); MsaaSave(); }
     g_autoqOn = false;
     __atomic_store_n(&g_wantMsaa, static_cast<int>(SCE_GXM_MULTISAMPLE_NONE), __ATOMIC_RELEASE);
     for (auto& kv : g_rtBySize) RtDestroySet(kv.second);
@@ -629,22 +666,19 @@ volatile uint32_t* PerfVtxWordBase() { return g_notifBase + kOwnWordBase + kOwnW
 namespace {
 inline int SamplesOf(SceGxmMultisampleMode m) { return m == SCE_GXM_MULTISAMPLE_4X ? 4 : m == SCE_GXM_MULTISAMPLE_2X ? 2 : 1; }
 inline SceGxmMultisampleMode ModeOf(int samples) { return samples >= 4 ? SCE_GXM_MULTISAMPLE_4X : samples == 2 ? SCE_GXM_MULTISAMPLE_2X : SCE_GXM_MULTISAMPLE_NONE; }
-float g_stepMs = 0.f, g_stepPred = 0.f;   // what the policy saw when it asked for the last step (log only)
+float g_stepMs = 0.f;             // what the policy saw when it asked for the last step (log only)
 }
 // One measured picture (PerfPoll, under its lock, any thread): the policy says which level the scene should have; CoreBeginFrame makes the step.
 void CoreAutoQStep(float gpuMs, int samples, unsigned splits) {
-    if (!g_autoqOn || g_pinMsaa) return;
-    const float fast = g_policy.fast, pred = g_policy.peakPred;
+    if (!g_autoqOn) return;
+    const float fast = g_policy.fast;
     const int before = g_policy.level, want = g_policy.picture(gpuMs, samples, static_cast<float>(splits));
     if (want == before) return;
-    g_stepMs = fast; g_stepPred = pred;
+    g_stepMs = fast;
     __atomic_store_n(&g_wantMsaa, static_cast<int>(ModeOf(want)), __ATOMIC_RELEASE);
 }
 
-void CoreSceneChanged(const char* name) {
-    std::snprintf(g_sceneName, sizeof g_sceneName, "%s", name ? name : "");
-    __atomic_store_n(&g_sceneId, MsaaSceneId(name), __ATOMIC_RELEASE);
-}
+void CoreSceneChanged(uint32_t id) { __atomic_store_n(&g_sceneId, id, __ATOMIC_RELEASE); }      // (game thread)
 
 namespace {
 // The shader patcher must have room for a scene's programs at another level: a refused program drops its draws.
@@ -670,6 +704,7 @@ void RtMatch(int w, int h, SceGxmMultisampleMode from, SceGxmMultisampleMode to)
 // the depth memory was sized at start for the largest mode, the render targets stay (no allocation, no sceGxmDestroyRenderTarget stall).
 // Nothing waits for the GPU: pictures in flight took their copies of the surface descriptions at sceGxmBeginScene, scenes run in order, and no scene of the
 // new level loads what the old one left in the depth memory. GXM_MSAA_IDLE=1: the older full stop (up to three refreshes) at every step.
+int PinnedMsaa() { return g_abMsaa ? (PerfLines() & 1u ? 4 : 2) : g_pinMsaa; }      // (test builds)
 bool SetMsaa(SceGxmMultisampleMode want) {
     static const bool idle = [] { const char* e = ML_TEST_ENV("GXM_MSAA_IDLE"); return e && std::atoi(e) != 0; }();
     if (idle) WaitIdle();
@@ -692,51 +727,41 @@ bool SetMsaa(SceGxmMultisampleMode want) {
 } // namespace
 
 static void SceneMsaaStep() {
-    if (!g_sceneOpen && (g_autoqOn || G.msaa == SCE_GXM_MULTISAMPLE_4X)) {   // (4x with the row just switched off still goes back)
+    const int pin = PinnedMsaa();
+    if (g_sceneOpen || !(g_autoqOn || pin || G.msaa == SCE_GXM_MULTISAMPLE_4X)) return;      // (4x with the rules just switched off still goes back)
+    bool atOnce = !g_autoqOn;
+    if (g_autoqOn) {
         const uint32_t scene = __atomic_load_n(&g_sceneId, __ATOMIC_ACQUIRE);
-        bool atOnce = !g_autoqOn;
-        if (g_autoqOn && scene && scene != g_policy.cur) {   // a new scene starts at 2x, or at what it held the last time (gxm_msaa_policy.h)
+        if (scene && scene != g_policy.cur) {                 // the level a scene starts with: gxm_msaa_policy.h
             PerfHold(true);                                   // (completions reach the policy from other threads)
             const float peak = g_policy.peak, pred = g_policy.peakPred;
             const int measured = g_policy.measured, left = g_policy.level;
-            int start = g_policy.enter(scene);
-            if (g_pinMsaa) start = g_pinMsaa;
+            const uint32_t was = g_policy.cur;
+            const int start = g_policy.enter(scene);
             __atomic_store_n(&g_wantMsaa, static_cast<int>(ModeOf(start)), __ATOMIC_RELEASE);
             PerfHold(false);
             atOnce = true;                                    // (a load: the new scene brings its own programs anyway)
-            Log("[gxm-msaa] scene %s starts at %dx (the scene left: %dx, %d pictures measured, worst stretch %.1f ms, next level predicted %.1f ms)", g_sceneName, start, left, measured, peak, pred);
-        }
-        const SceGxmMultisampleMode want = static_cast<SceGxmMultisampleMode>(__atomic_load_n(&g_wantMsaa, __ATOMIC_ACQUIRE));
-        if (want == G.msaa) { if (g_prepPics) { MsaaPrep(-1); g_prepPics = 0; } }
-        else {
-            const int fromX = MsaaActive(), toX = SamplesOf(want);
-            const bool room = PatcherRoom(toX < fromX);
-            // the draws' programs for the new level are patched a few per picture first, so that the step itself costs nothing; 20 pictures at most
-            bool go = atOnce || !room;
-            if (!go) {
-                if (!g_prepPics) MsaaPrep(static_cast<int>(want));
-                go = (g_prepPics >= 2 && MsaaPrepDone()) || g_prepPics >= 20;
-                if (!go) { ++g_prepPics; MsaaPrepPicture(); }
-            }
-            if (go) {
-                MsaaPrep(-1);
-                const int prepped = g_prepPics;
-                g_prepPics = 0;
-                const double t0 = NowMs();
-                if (!room || !SetMsaa(want)) {
-                    if (room && want == SCE_GXM_MULTISAMPLE_4X) g_tier4x = false;
-                    PerfHold(true);
-                    if (!g_tier4x && g_policy.maxLevel > 2) g_policy.maxLevel = 2;
-                    g_policy.refused(MsaaActive());
-                    PerfHold(false);
-                    Log("[gxm-autoq] MSAA %dx -> %dx refused (%s): staying at %dx", fromX, toX, room ? "surface" : "no room for the programs", MsaaActive());
-                    __atomic_store_n(&g_wantMsaa, static_cast<int>(G.msaa), __ATOMIC_RELEASE);
-                } else if (atOnce) Log("[gxm-autoq] MSAA %dx -> %dx (scene start), %.1f ms", fromX, toX, NowMs() - t0);
-                else Log("[gxm-autoq] MSAA %dx -> %dx in %s (GPU %.1f ms at %dx%s; prepared over %d pictures, step %.1f ms)", fromX, toX, g_sceneName, g_stepMs, fromX,
-                         toX > fromX ? ", clearly light" : ", over the 60 pictures a second budget", prepped, NowMs() - t0);
-            }
+            Log("[gxm-msaa] scene %08x starts at %dx (the scene left, %08x: %dx, %d pictures measured, worst stretch %.1f ms, at 4x %.1f ms)", static_cast<unsigned>(scene), start,
+                static_cast<unsigned>(was), left, measured, peak, pred);
+            MsaaSave();
         }
     }
+    if (pin) __atomic_store_n(&g_wantMsaa, static_cast<int>(ModeOf(pin)), __ATOMIC_RELEASE);
+    const SceGxmMultisampleMode want = static_cast<SceGxmMultisampleMode>(__atomic_load_n(&g_wantMsaa, __ATOMIC_ACQUIRE));
+    if (want == G.msaa) return;
+    // (nothing to prepare: a program of a 4x picture is patched for 2x at the same moment, MsaaTwin)
+    const int fromX = MsaaActive(), toX = SamplesOf(want);
+    const bool room = PatcherRoom(toX < fromX);
+    const double t0 = NowMs();
+    if (!room || !SetMsaa(want)) {
+        PerfHold(true);
+        if (room && want == SCE_GXM_MULTISAMPLE_4X) { g_tier4x = false; g_policy.maxLevel = 2; }       // (the surfaces refused: not asked again in this run)
+        g_policy.refused(MsaaActive());
+        PerfHold(false);
+        Log("[gxm-autoq] MSAA %dx -> %dx refused (%s): staying at %dx", fromX, toX, room ? "surface" : "no room for the programs", MsaaActive());
+        __atomic_store_n(&g_wantMsaa, static_cast<int>(G.msaa), __ATOMIC_RELEASE);
+    } else if (atOnce) Log("[gxm-autoq] MSAA %dx -> %dx (scene start), %.1f ms", fromX, toX, NowMs() - t0);
+    else Log("[gxm-autoq] MSAA %dx -> %dx in scene %08x (GPU %.1f ms at %dx: over the 60 pictures a second budget; step %.1f ms)", fromX, toX, static_cast<unsigned>(g_policy.cur), g_stepMs, fromX, NowMs() - t0);
 }
 void CoreIdleScene() {
     if (g_autoqOn && __atomic_load_n(&g_sceneId, __ATOMIC_ACQUIRE) != g_policy.cur) SceneMsaaStep();
@@ -745,15 +770,15 @@ bool CorePatcherRoom() { return PatcherRoom(false); }
 bool CoreRtWarm(int w, int h, unsigned count, bool efb) {
     const SceGxmMultisampleMode ms = efb ? G.msaa : SCE_GXM_MULTISAMPLE_NONE;
     const uint32_t was = PC.rtMade;
+    const RtSet& s = g_rtBySize[(static_cast<uint64_t>(static_cast<uint16_t>(w)) << 32) | (static_cast<uint64_t>(static_cast<uint16_t>(h)) << 16) | static_cast<uint64_t>(ms)];
     g_rtWarming = true;
     for (unsigned i = 0; i < 8u * kMaxScenesPerRt && PC.rtMade == was; ++i) {
-        const RtSet& s = g_rtBySize[(static_cast<uint64_t>(static_cast<uint16_t>(w)) << 32) | (static_cast<uint64_t>(static_cast<uint16_t>(h)) << 16) | static_cast<uint64_t>(ms)];
         if (s.rt.size() >= count) break;
         RtAcquire(w, h, ms, efb ? kMaxScenesPerRt : 8);
     }
     g_rtWarming = false;
     RtResetBudgets();
-    return PC.rtMade != was;
+    return PC.rtMade != was && s.rt.back() != nullptr;      // (rtMade counts a refused one too: "made" for that one would have the caller ask for ever)
 }
 // Bounded 50 us backoff fence wait + 2-second watchdog guard -> sceGxmFinish recovery.
 // Optional hardware IRQ blocking via sceGxmNotificationWait (GXM_NOTIFY_WAIT=1, opt-in for lab/benchmarking):
@@ -1370,14 +1395,24 @@ extern "C" int ml_gxm_is_power_suspended(void) {
     return g_powerSuspended.load(std::memory_order_acquire) ? 1 : 0;
 }
 
+// The scene that begins: what the multisampling's results are kept by (gxm_msaa_policy.h).
+extern "C" void ml_gxm_scene_match(int stage, int players, int items) { if (stage > 0) CoreSceneChanged(MsaaMatchId(stage, players, items)); }
+extern "C" void ml_gxm_scene_screen(int kind) { CoreSceneChanged(MsaaScreenId(kind)); }
+
 extern "C" int ml_gxm_scene_open(void) {
     return g_sceneOpen ? 1 : 0;
 }
 
+// 0 off; 1 Auto 60's rules; 2 Max Quality's: 4x unless the scene is too heavy for it (gxm_msaa_policy.h). Called once, after ml_gxm_init.
 extern "C" void ml_gxm_set_autoq(int on) {
     if (!G.up) return;
-    const bool enable = (on != 0) && (G.cfg.msaa >= 2) && g_policy.maxLevel >= 2;
+    if (const char* e = ML_TEST_ENV("GXM_AUTOQ")) if (std::atoi(e) == 0) on = 0;
+    const bool can4x = g_policy.maxLevel >= 4, enable = (on == 1 || on == 2) && can4x && !PinnedMsaa();     // (without 4x there is nothing to decide, and the GPU need not be timed)
+    g_policy.quality = on == 2;
+    g_policy.start4 = on == 1 && can4x;      // (Auto 60 with the memory for 4x, or the player's own 4x)
     g_autoqOn = enable;
+    if (enable && on == 1) MsaaLoad();
+    MsaaTwin(can4x ? static_cast<int>(SCE_GXM_MULTISAMPLE_2X) : -1);
     const SceGxmMultisampleMode keep = (!enable && G.msaa == SCE_GXM_MULTISAMPLE_4X) ? SCE_GXM_MULTISAMPLE_2X : G.msaa;   // no 4x without its guard
     __atomic_store_n(&g_wantMsaa, static_cast<int>(keep), __ATOMIC_RELEASE);
     PerfAutoQEnable(enable);

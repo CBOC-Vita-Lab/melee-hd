@@ -16,12 +16,15 @@
 #ifndef MELEE_HD_LAUNCH_GUARD_H
 #define MELEE_HD_LAUNCH_GUARD_H
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define MELEE_LAUNCH_GUARD_CLEAR_FRAMES 300u
 #define MELEE_LAUNCH_GUARD_SAFE_MAX 2
+#define MELEE_LAUNCH_GUARD_RUNNING_FRAMES 60u   /* pictures after which leaving through the LiveArea is the player's own choice */
 
 enum { MELEE_LAUNCH_NORMAL = 0, MELEE_LAUNCH_SAFE = 1, MELEE_LAUNCH_GAVE_UP = 2, MELEE_LAUNCH_OFF = 3 };
 
@@ -39,6 +42,10 @@ void melee_launch_guard_frame(void);
 /* A deliberate exit (the player chose Exit on an error screen, or closed the game): this start did not fail, so the file is removed now and the next
  * start is a normal one.  Not for a crash or a fatal error (those stay counted).  Safe to call more than once or when the guard is off. */
 void melee_launch_guard_disarm(void);
+/* The system reports the game suspended (PS button).  It disarms like melee_launch_guard_disarm, but only while the game is running: at least
+ * MELEE_LAUNCH_GUARD_RUNNING_FRAMES pictures shown and the last one under 2 s ago.  Some consoles send such a report while the game is still
+ * starting (before the loading screen is up), and a player also presses PS to leave a start that hangs: both must stay counted (Galaxy 3.2). */
+void melee_launch_guard_suspend(void);
 /* Around a set-up error screen (no game file, low space, ...): closing the game from the LiveArea while it waits for the player is not a start that failed.
  * 1 = the file is gone while the screen is up, 0 = the player goes on: armed again with the same count. */
 void melee_launch_guard_hold(int on);

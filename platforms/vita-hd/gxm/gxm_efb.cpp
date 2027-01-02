@@ -37,6 +37,7 @@ struct PassState {
     Surface scratch;           // owned scratch surface when directTex == 0 && atlasTex == 0
     uint32_t directTex = 0;
     bool directR8 = false;     // directTex is a 1-byte U8_R / U8_RRRR shadow surface
+    bool directRgb1 = false;   // directTex is read with alpha 1 (a copy to RGB565)
     uint32_t atlasTex = 0;
     EfbRect rect{};            // pass rect in EFB pixels
     int cellX = 0, cellY = 0, cellW = 0, cellH = 0;
@@ -433,6 +434,49 @@ bool IsRrrr(const CopyTexCmd& c) {
     }
     return true;
 }
+// The picture as it is with alpha 1: what a copy to GX_TF_RGB565 gives. A texture drawn into directly reads the same through X8U8U8U8_1BGR.
+bool IsRgb1(const CopyTexCmd& c) {
+    for (int i = 0; i < 4; ++i) {
+        if (c.add[i] != (i == 3 ? 1.f : 0.f)) return false;
+        for (int j = 0; j < 4; ++j) if (c.mat[i][j] != (i == j && i < 3 ? 1.f : 0.f)) return false;
+    }
+    return true;
+}
+// The copy that ends the isolated pass beginning at cmdIndex, when it is the only one, takes the whole pass one to one, and nothing in between reads, replaces
+// or frees its texture; nullptr otherwise.
+const CopyTexCmd* OnlyCopyOfPass(const CmdBuf& buf, const PassCmd& ps, size_t cmdIndex, size_t& at) {
+    if (ps.directTex != 0 || ps.atlasTex != 0 || !g_cmds) return nullptr;
+    size_t j = cmdIndex + 1;
+    for (; j < g_n; ++j) {
+        const uint8_t ty = g_cmds[j].type;
+        if (ty == CMD_COPY_TEX) break;
+        if (ty == CMD_PASS_BEGIN || ty == CMD_COPY_DISP || ty == CMD_SET_TARGET || ty == CMD_PRESENT) return nullptr;
+    }
+    if (j >= g_n) return nullptr;
+    const CopyTexCmd& c = buf.copyTex[g_cmds[j].arg];
+    if (!c.fromPass || c.passMore || c.skip || c.depth || c.fill || c.soft || c.cpuRead || c.srcTex || c.dstTexW || c.texId == 0) return nullptr;
+    if (c.dstW != ps.rect.w || c.dstH != ps.rect.h) return nullptr;
+    if (c.src.x != ps.rect.x || c.src.y != ps.rect.y || c.src.w != ps.rect.w || c.src.h != ps.rect.h) return nullptr;
+    for (size_t i = cmdIndex + 1; i < j; ++i) {
+        const uint8_t ty = g_cmds[i].type;
+        if (ty == CMD_TEX_FREE && g_cmds[i].arg == c.texId) return nullptr;
+        if (ty == CMD_TEX_UPLOAD && buf.uploads[g_cmds[i].arg].texId == c.texId) return nullptr;
+        if (ty != CMD_DRAW) continue;
+        const DrawRec& d = buf.draws[g_cmds[i].arg];
+        for (int u = 0; u < 8; ++u)
+            if ((d.texMask & (1u << u)) && d.tex[u].texId == c.texId) return nullptr;
+    }
+    at = j;
+    return &c;
+}
+// A pass copied to RGB565 (Fountain of Dreams' reflection) is drawn straight into the copy's texture, which then reads as alpha 1: the same pixels
+// without the copy's scene (0.54 to 0.69 ms of GPU time there). GXM_PASS_RGB1=0 (test builds): through the copy, as before.
+uint32_t FindDirectRgb1Tex(const CmdBuf& buf, const PassCmd& ps, size_t cmdIndex) {
+    static const bool on = [] { const char* e = ML_TEST_ENV("GXM_PASS_RGB1"); return !e || std::atoi(e) != 0; }();
+    size_t at = 0;
+    const CopyTexCmd* c = on && CopyFullRes() ? OnlyCopyOfPass(buf, ps, cmdIndex, at) : nullptr;
+    return c && IsRgb1(*c) ? c->texId : 0;
+}
 // Direct 1-byte shadow pass (GXM_SHADOW_R8, default 1): when an isolated offscreen pass ends with a single 1:1
 // GX_CTF_R4/R8 (R,R,R,R) copy and none of its draws sample the destination texture or rely on destination RGBA
 // channels (dstAlphaZero or DST_ALPHA/DST_COLOR blend factors), render straight into a U8_R / U8_RRRR target
@@ -442,32 +486,17 @@ uint32_t FindDirectR8Tex(const CmdBuf& buf, const PassCmd& ps, size_t cmdIndex) 
         const char* e = ML_TEST_ENV("GXM_SHADOW_R8");
         return !e || std::atoi(e) != 0;
     }();
-    if (!on || !SurfaceR8Supported() || ps.directTex != 0 || ps.atlasTex != 0 || !g_cmds) return 0;
-    size_t j = cmdIndex + 1;
-    for (; j < g_n; ++j) {
-        const uint8_t ty = g_cmds[j].type;
-        if (ty == CMD_COPY_TEX) break;
-        if (ty == CMD_PASS_BEGIN || ty == CMD_COPY_DISP || ty == CMD_SET_TARGET || ty == CMD_PRESENT) return 0;
-    }
-    if (j >= g_n) return 0;
-    const CopyTexCmd& c = buf.copyTex[g_cmds[j].arg];
-    if (!c.fromPass || c.passMore || c.skip || c.depth || c.fill || c.soft || c.cpuRead || c.srcTex || c.dstTexW || c.texId == 0) return 0;
-    if (!IsRrrr(c)) return 0;
-    if (c.dstW != ps.rect.w || c.dstH != ps.rect.h) return 0;
-    if (c.src.x != ps.rect.x || c.src.y != ps.rect.y || c.src.w != ps.rect.w || c.src.h != ps.rect.h) return 0;
+    if (!on || !SurfaceR8Supported()) return 0;
+    size_t j = 0;
+    const CopyTexCmd* const only = OnlyCopyOfPass(buf, ps, cmdIndex, j);
+    if (!only || !IsRrrr(*only)) return 0;
+    const CopyTexCmd& c = *only;
     auto usesDst = [](uint8_t f) {
         return f == BF_DST_ALPHA || f == BF_INV_DST_ALPHA || f == BF_DST_COLOR || f == BF_INV_DST_COLOR;
     };
     for (size_t i = cmdIndex + 1; i < j; ++i) {
-        const uint8_t ty = g_cmds[i].type;
-        if (ty == CMD_TEX_FREE && g_cmds[i].arg == c.texId) return 0;
-        if (ty == CMD_TEX_UPLOAD && buf.uploads[g_cmds[i].arg].texId == c.texId) return 0;
-        if (ty == CMD_PRESENT) return 0;
-        if (ty != CMD_DRAW) continue;
+        if (g_cmds[i].type != CMD_DRAW) continue;
         const DrawRec& d = buf.draws[g_cmds[i].arg];
-        for (int u = 0; u < 8; ++u) {
-            if ((d.texMask & (1u << u)) && d.tex[u].texId == c.texId) return 0;
-        }
         if (d.rs.dstAlphaZero != 0) return 0;
         if (d.rs.blend && (usesDst(d.rs.blendSrc) || usesDst(d.rs.blendDst))) return 0;
     }
@@ -574,7 +603,7 @@ void PassBegin(const CmdBuf& buf, const PassCmd& ps, size_t cmdIndex) {
     const int rw = std::max<int>(1, ps.rect.w), rh = std::max<int>(1, ps.rect.h);
     Surface* surf = nullptr;
     uint32_t directTex = ps.directTex;
-    bool directR8 = false;
+    bool directR8 = false, directRgb1 = false;
     int targetW = 0, targetH = 0;
     int cellX = 0, cellY = 0, cellW = 0, cellH = 0;
     int clearX0 = 0, clearY0 = 0, clearX1 = 0, clearY1 = 0;
@@ -608,6 +637,13 @@ void PassBegin(const CmdBuf& buf, const PassCmd& ps, size_t cmdIndex) {
                     surf = t->surf;
                     directTex = r8Tex;
                     directR8 = true;
+                }
+            } else if (const uint32_t rgb1Tex = FindDirectRgb1Tex(buf, ps, cmdIndex)) {
+                Tex* t = TexCreateTarget(rgb1Tex, targetW, targetH);
+                if (t && t->surf && TexReadAlphaOne(*t)) {
+                    surf = t->surf;
+                    directTex = rgb1Tex;
+                    directRgb1 = true;
                 }
             }
         }
@@ -672,6 +708,7 @@ void PassBegin(const CmdBuf& buf, const PassCmd& ps, size_t cmdIndex) {
     g_pass.surf = surf;
     g_pass.directTex = directTex;
     g_pass.directR8 = directR8;
+    g_pass.directRgb1 = directRgb1;
     g_pass.atlasTex = ps.atlasTex;
     g_pass.rect = ps.rect;
     g_pass.cellX = cellX; g_pass.cellY = cellY; g_pass.cellW = cellW; g_pass.cellH = cellH;
@@ -686,7 +723,7 @@ void PassCloseIfOpen() {
     g_pass.hasSurface = false;
     g_pass.surf = nullptr;
     g_pass.directTex = 0;
-    g_pass.directR8 = false;
+    g_pass.directR8 = g_pass.directRgb1 = false;
     g_pass.atlasTex = 0;
 }
 
@@ -849,7 +886,7 @@ void CopyTex(const CmdBuf& buf, const CopyTexCmd& c, size_t cmdIndex) {
             g_pass.active = false;
         }
         if (wantsPixels && c.dstW && c.dstH && g_pass.hasSurface && g_pass.surf) {
-            const bool directHit = (g_pass.directTex != 0 && g_pass.directTex == c.texId && !c.cpuRead && (g_pass.directR8 ? IsRrrr(c) : Identity(c)));
+            const bool directHit = (g_pass.directTex != 0 && g_pass.directTex == c.texId && !c.cpuRead && (g_pass.directR8 ? IsRrrr(c) : g_pass.directRgb1 ? IsRgb1(c) : Identity(c)));
             if (!directHit) {
                 ++PC.copies; ++g_totalCopies;
                 const bool intoAtlas = (c.dstTexW != 0 && c.dstTexH != 0);
@@ -887,7 +924,7 @@ void CopyTex(const CmdBuf& buf, const CopyTexCmd& c, size_t cmdIndex) {
             g_pass.hasSurface = false;
             g_pass.surf = nullptr;
             g_pass.directTex = 0;
-            g_pass.directR8 = false;
+            g_pass.directR8 = g_pass.directRgb1 = false;
             g_pass.atlasTex = 0;
         }
         if (c.clear.enable && !c.clearElided) ScheduleClear(c.clear, c.src);
@@ -1199,7 +1236,7 @@ void EfbPresent(const CmdBuf&) {}
 void EfbShutdown() {
     if (g_pass.active) { DrawResetTargetXform(); g_pass.active = false; }
     if (g_pass.scratch.mem) { SurfaceDestroy(g_pass.scratch); g_pass.scratch = Surface{}; }
-    g_pass.hasSurface = false; g_pass.surf = nullptr; g_pass.directTex = 0; g_pass.directR8 = false; g_pass.atlasTex = 0;
+    g_pass.hasSurface = false; g_pass.surf = nullptr; g_pass.directTex = 0; g_pass.directR8 = g_pass.directRgb1 = false; g_pass.atlasTex = 0;
     g_picRing.Release();
     g_videoRing.Release();
     g_open = false; g_pendingClear2 = false; g_fwdAt = static_cast<size_t>(-1); g_hasContent = false; g_pendingClear = false; g_depthLive = false; g_buf = nullptr; g_cmds = nullptr; g_n = 0;

@@ -1395,7 +1395,9 @@ void HandleDrawPobj(const uint8_t* pktBytes) {
             workload::FeScope part(workload::FeHsdnState);
             FastTook(fastAt);
             if (g_fastPf) FastAhead(fastAt);
-            if (FastDraw(pkt, fastAt, frame, hsdn_bridge::UniEpoch(), fastUb)) {
+            const FastResult got = FastDraw(pkt, fastAt, frame, hsdn_bridge::UniEpoch(), fastUb);
+            if (got == kUnseen) return; // (GXV_NATIVECULL)
+            if (got == kDraw) {
                 ++g_fastStats.kept;
                 if (__builtin_expect(fast != 2, 1)) {
                     part.Move(workload::FeHsdnEmit);

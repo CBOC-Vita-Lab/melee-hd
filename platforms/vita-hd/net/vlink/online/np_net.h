@@ -73,6 +73,7 @@ public:
     // The default-route gateway's address (host order) where the platform can tell, else 0. UPnP prefers the SSDP answer that comes from it.
     virtual uint32_t GatewayIp() { return 0; }
     virtual uint16_t LocalPort() = 0;       // the port other consoles on the same LAN reach us on (the port actually bound: Open falls back to the next few)
+    virtual unsigned SendErrors() const { return 0; }   // sends that failed for good since the start (a socket that died under us)
     virtual const char* Error() const { return ""; }   // a sentence for the player when Open() failed
 };
 const int kPortTries = 8;                  // Open(port) tries port .. port + 7 (C3: the Vita sometimes refuses the first bind)

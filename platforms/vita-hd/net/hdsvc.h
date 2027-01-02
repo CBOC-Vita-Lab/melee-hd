@@ -52,6 +52,9 @@ bool hdsvc_keep_awake_active(void); /* lock-free: true while searching in queue,
  * false without an account. The account's name and its two match options (relay only, input delay 0 auto / 1 2 3 4 6). */
 bool hdsvc_prepare_transport(void);
 const char* hdsvc_account_name(void);
+/* The service's answer to the last oc_friend_add / oc_friend_accept (valid once oc_op() is READY): 1 the two are friends now, 0 a request was sent,
+ * -1 none. `name` gets the other player's name. */
+int hdsvc_friend_added(char* name, int cap);
 /* Direct connect by connect code (POST /v1/call): the caller's private room, answered like oc_room_join (oc_op(), then oc_room()); the callee gets a toast
  * "NAME is calling you" through the friends poll and joins that room. false without an account. Hang up = oc_room_leave(). */
 bool hdsvc_call(const char* code);

@@ -1,6 +1,24 @@
 # Source Record
 
-Versions are plain numbers: the game's `APP_VER` is `01.30` for 1.3, `cboc-release.json` says `"version": "1.3"`, and the release is tagged `v1.3`. Every release is one VPK, `Melee-HD-Vita.vpk` (title ID `MLHD00001`), and one install ZIP, `Melee-HD-Vita-install.zip` (the VPK, the guides, `SHA256SUMS` and the full source from `git archive`).
+Versions are plain numbers: the game's `APP_VER` is `01.40` for 1.4, `cboc-release.json` says `"version": "1.4"`, and the release is tagged `v1.4`. Every release is one VPK, `Melee-HD-Vita.vpk` (title ID `MLHD00001`), and one install ZIP, `Melee-HD-Vita-install.zip` (the VPK, the guides, `SHA256SUMS` and the full source from `git archive`).
+
+## Version 1.4 (`melee-v1.4`)
+
+| Item | Value |
+| --- | --- |
+| Package | `Melee-HD-Vita.vpk` |
+| Title ID | `MLHD00001` |
+| `APP_VER` | `01.40` |
+| Source commit | the one tagged `v1.4` |
+| Executable SHA-256 (`eboot.bin`) | 0dc4dddc5ce1d8aa0a39645df10bffcdc4f1e1d13c4dc170f43464b939f729c3 |
+| VPK SHA-256 | a8449f8490252873961f02c667e198556a2d04d9ac954e07c51fa4dc88b53c40 |
+| Shader pack | `app0:shaderpack/melee-hd.gxp`: 3,659 programs, generation 3, text word `d35f6a56cdb05b0a`, SHA-256 301e7635102ad313abccceaa3b3e1ca1cdc2d0d8c8f44643bd38611a4d635096 (the 1.2 pack, unchanged) |
+| Player build | `TC_PLAYER=1` (`MELEE_VITA_RELEASE=1`), `HD_BACKEND=gxm`, GCC + Clang ThinLTO with PGO profiles taken from 1.4 on a PS Vita, scripts in `platforms/vita-hd/build-hd/` |
+| Toolchain | VitaSDK GCC 15.2.0, Clang 18.1.3 |
+
+An update to 1.0, 1.1, 1.2 and 1.3: `appUpdateFrom` holds their executables.
+
+Hardware verification: on a PS Vita (PSVshell 500 MHz profile, CapUnlocker, fourth core) on 2 January 2027, with the release build unless named otherwise: 1.2 was installed and started, 1.4 installed over it, and 14 of 14 starts with no settings file and the launch guard on went past the 300th picture, where 1.2 crashed, with no crash dump. With a test build of the same source: all 29 stages at the default settings (four computer players, items on Very High, 18-second matches, the first 5 seconds after each load left out) averaged 59.4 to 60 pictures a second, 21 stages at 4x multisampling and eight at 2x; 12 more matches in one start with level memory use; two lockstep matches against a PC build, 4,513 frames with 1.4 and 4,481 with 1.3, with the same checksum for every frame. Not tested on real hardware: a match between two Vitas, a PS TV, stock clocks, a real controller, and the Wi-Fi drop, sleep and charger fixes (those ran in simulation)
 
 ## Version 1.3 (`melee-v1.3`)
 

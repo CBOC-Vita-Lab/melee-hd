@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "forward.h"
+#include "gm_1601.h"
 #include "gm_1884.h"
 #include "gm_18A1.h"
 #include "gm_unsplit.h"
@@ -53,6 +54,7 @@
 #include "pc/pc.h"
 #include "pc/file_cache.h"
 #include <melee/mn/mnhdset.h>
+#include "pc/net.h"
 #endif
 
 static u32 lbl_803D5620[] = {
@@ -1053,6 +1055,11 @@ void fn_8016C7F0(void)
     for (var_r29 = 0; var_r29 < PAD_MAX_CONTROLLERS; var_r29++) {
         HSD_PadRumbleOn(var_r29);
     }
+#ifdef TARGET_PC
+    if (gm_GetCurrentGameMode() == GM_VS) {
+        gm_PcPrefetchResults(); /* PORT: the results screen's files, during GAME! */
+    }
+#endif
     if (!controller.start.x1_5) {
         lbAudioAx_800236DC();
     }
@@ -1114,6 +1121,37 @@ void fn_8016C7F0(void)
     }
 }
 
+#ifdef TARGET_PC
+extern u32 melee_vita_app_resume_epoch(void) __attribute__((weak));   /* clocks.c: returns from the LiveArea and from sleep */
+extern void melee_keep_awake_note_match(void) __attribute__((weak));  /* pace.c */
+static bool s_resume_pause; /* this frame is the first since such a return */
+
+/* Once a frame of a VS scene, paused or not, so that a return seen while paused cannot pause again later. */
+static bool pc_resume_take(void)
+{
+    static u32 seen;
+    u32 const now = melee_vita_app_resume_epoch != NULL ? melee_vita_app_resume_epoch() : 0;
+    bool const returned = now != seen;
+    seen = now;
+    return returned;
+}
+
+/* Pauses for the first human player, for gm_DoPauseChecksAndRoutine only: the match must be one that can be paused right now. */
+static int pc_resume_pauser(void)
+{
+    int slot;
+    for (slot = 0; slot < 6; slot++) {
+        if (Player_GetPlayerSlotType(slot) == Gm_PKind_Human && Player_GetEntity(slot) != NULL && Player_8003219C(slot) == 0) {
+            int const port = Player_GetPadPort(slot);
+            if (port >= 0 && port < PAD_MAX_CONTROLLERS && HSD_PadCopyStatus[(u8) port].err == 0) {
+                return port;
+            }
+        }
+    }
+    return -1;
+}
+#endif
+
 static inline s8 gm_GetSlotByPlayerId(int pauserId)
 {
     int slot;
@@ -1141,6 +1179,14 @@ void gm_DoPauseChecksAndRoutine(VsSceneController* arg0, int arg1)
         } else {
             pauser = gm_DefaultVSGetPauser();
         }
+#ifdef TARGET_PC
+        /* Back from the LiveArea or sleep: the game's own pause, offline only (arg1 == 1: not Training; no override: not Camera mode). */
+        if (pauser == -1 && arg1 == 1 && s_resume_pause && arg0->start.check_for_pauser_override == NULL && !pc_net_active() &&
+            !pc_net_deterministic()) {
+            pauser = pc_resume_pauser();
+        }
+        s_resume_pause = false;
+#endif
         if (pauser != -1) {
             lbAudioAx_80024E84(1);
             lbAudioAx_80024030(5);
@@ -1385,6 +1431,9 @@ void fn_8016CFE0(void)
 
     fn_8016A4C8();
     fn_8016758C();
+#ifdef TARGET_PC
+    s_resume_pause = pc_resume_take();
+#endif
     if (gm_GetDbPauseFlag(1) != 0) {
         unpauser_slot = gm_GetPlayerPressingUnpause();
         if (DbLevel >= DbLKind_DebugRom) {
@@ -1448,6 +1497,11 @@ void fn_8016CFE0(void)
     } else {
         tmp->state.match_result = gm_GetMatchOutcome();
         if (tmp->state.match_result == OUTCOME_NONE) {
+#ifdef TARGET_PC
+            if (melee_keep_awake_note_match != NULL && !tmp->start.disable_pausing && !pc_net_active()) {
+                melee_keep_awake_note_match();
+            }
+#endif
             gm_DoPauseChecksAndRoutine(tmp, 1);
             if (tmp->state.unpause_timer != 0) {
                 tmp->state.unpause_timer--;

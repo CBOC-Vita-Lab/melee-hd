@@ -37,6 +37,12 @@ gcc $CF tests/pad_latch_test.c -lpthread -o "$T/pad_latch_test"
 echo "== keep-awake policy"
 gcc $CF tests/keep_awake_test.c -o "$T/keep_awake_test"
 "$T/keep_awake_test"
+gcc $CF tests/suspend_watch_test.c -o "$T/suspend_watch_test"
+gcc $CF tests/power_flags_test.c -o "$T/power_flags_test"
+"$T/power_flags_test"
+gcc $CF -Wno-unused-variable -ffunction-sections -Wl,--gc-sections tests/power_net_test.c -o "$T/power_net_test"
+"$T/power_net_test"
+"$T/suspend_watch_test"
 # The body font of the screens is generated (git-ignored): made here when the tree has none, and never skipped.
 if [ ! -f src/bootui_font.inc ]; then
     FONT=${MELEE_BOOT_FONT:-/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf}
@@ -71,6 +77,22 @@ echo "== DevCom queue with the RAM-cache DVD->ARAM fast path (the game's devcom.
 gcc -O1 -g -std=gnu11 -fpermissive -w -fsigned-char -DMELEE_HOST32=1 -DMELEE_PC=1 -DTARGET_PC=1 -include "$REPO/src/pc/compat.h" -I"$REPO/extern/aurora/include" \
     -I"$REPO/src" -I"$REPO/src/sdk_include" -I"$REPO/sdk-gx/include" tests/devcom_test.c -ffunction-sections -Wl,--gc-sections -o "$T/devcom_test"
 "$T/devcom_test"
+echo "== UCF: dash back and shield drop in the game's own code, the switch, the room rule"
+gcc -O1 -g -std=gnu11 -fpermissive -w -fsigned-char -DMELEE_HOST32=1 -DMELEE_PC=1 -DTARGET_PC=1 -include "$REPO/src/pc/compat.h" -I"$REPO/extern/aurora/include" \
+    -I"$REPO/src" -I"$REPO/src/sdk_include" -I"$REPO/sdk-gx/include" -ffunction-sections -c tests/ucf_test.c -o "$T/ucf_test.o"
+gcc $CF -I"$REPO/vgx/include" -DMELEE_HD_ROOT="\"$T/ucfroot\"" -c src/options.c -o "$T/ucf_options.o"
+gcc $CF -c tests/stubs/log_stub.c -o "$T/ucf_log_stub.o"
+gcc "$T/ucf_test.o" "$T/ucf_options.o" "$T/ucf_log_stub.o" -Wl,--gc-sections -o "$T/ucf_test"
+"$T/ucf_test"
+echo "== results screen: a player's camera leaves out only fighters it cannot see (gm_1798.c)"
+gcc -O1 -g -std=gnu11 -fpermissive -w -fsigned-char -DMELEE_HOST32=1 -DMELEE_PC=1 -DTARGET_PC=1 -include "$REPO/src/pc/compat.h" -I"$REPO/extern/aurora/include" \
+    -I"$REPO/src" -I"$REPO/src/sdk_include" -I"$REPO/sdk-gx/include" -ffunction-sections -Wl,--gc-sections tests/results_view_test.c -lm -o "$T/results_view_test"
+"$T/results_view_test"
+echo "== multisampling per scene: Auto 60's steps, Max Quality's 4x"
+g++ -O1 -std=c++17 -Wall -Wextra tests/msaa_policy_test.cpp -o "$T/msaa_policy_test"
+"$T/msaa_policy_test"
+echo "== shader pack tool, present shaders (Edge Smoothing: five plain reads, no branch)"
+python3 -I tests/test_gxm_pack.py 2> "$T/gxm_pack.log" || { cat "$T/gxm_pack.log"; exit 1; }
 echo "== release config.txt allow-list (KNOWN-ISSUES.md Recovery Switches), Max Quality / Auto 60 switches"
 mkdir -p "$T/optroot"
 gcc $CF -I"$REPO/vgx/include" -DMELEE_OPTIONS_FORCE_RELEASE_CFG -DMELEE_HD_ROOT="\"$T/optroot\"" -DMELEE_OPTIONS_CONFIG_PATH="\"$T/optroot/config.txt\"" \
@@ -162,4 +184,13 @@ gcc $CF -DMELEE_HD_BACKEND_GXM=1 -DMELEE_HD_ROOT="\"$T/pstvroot\"" -I"$REPO/vgx/
     -include stdint.h -include stdbool.h -include dolphin/types.h \
     tests/hdset_pstv_restore_test.c src/hdset.c src/options.c tests/stubs/log_stub.c -o "$T/hdset_pstv_restore_test"
 "$T/hdset_pstv_restore_test"
+echo "== flags: no GameCube-order view of a native bit field"
+python3 -I tests/test_flag_views.py
+echo "== disc views: move ID and Coin Battle flags read right, offline or when every console agreed"
+python3 -I tests/test_disc_views.py
+echo "== a queued sound effect counts as playing"
+python3 -I tests/test_queued_sfx.py
+echo "== online screens: every stand-in function has a real one; the screens and the keyboard"
+python3 -I tests/test_online_stub.py
+bash net/tests/run_hub_test.sh "$T/hub"
 echo "all host tests passed"

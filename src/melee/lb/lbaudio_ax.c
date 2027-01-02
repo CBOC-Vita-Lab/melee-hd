@@ -746,7 +746,10 @@ static inline int lbAudioAx_80023F28_helper1(const char* filename)
 #ifdef TARGET_PC
         lbAudioAx_80028B90();
         fn_80024654(1);
-        HSD_SynthSFXUpdateAllVolume(0xFF, 0, 1);
+        /* Group 1 is the music: at once (no fade) to the level fn_80024654
+         * just worked out, which holds the player's Options > Sound balance.
+         * A fixed 0xFF here put every new track back to full volume. */
+        HSD_SynthSFXUpdateAllVolume((u8) lbl_804D3888, 0, 1);
         HSD_SynthStreamSetVolume(1.0F);
         pc_music_stream_set_volume(1.0F);
 #endif

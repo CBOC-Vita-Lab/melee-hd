@@ -82,6 +82,7 @@ typedef struct gxglue_texture {
 } gxglue_texture;
 void gxglue_prewarm_texture(const gxglue_texture* t);
 int gxglue_drain_ms(unsigned ms);                    /* gxglue_drain for at most ms milliseconds; 1 when everything is finished */
+void gxglue_busy(unsigned* chunks, int* fe, unsigned* jobs, int* be);  /* what gxglue_drain_ms still waits for */
 void gxglue_pipe_reset(void);                        /* gx_fifo_gc.c: the unpublished tail was thrown away (GXAbortFrame) */
 void gxglue_set_thread_init(void (*fn)(int role));   /* role 0 front end, 1 back end: called on the new thread first (core, priority) */
 uint64_t gxglue_game_wait_ns(void);                  /* game thread's time waiting for the pipeline (segments, interrupts) */

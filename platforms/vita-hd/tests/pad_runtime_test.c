@@ -110,7 +110,8 @@ int sceTouchPeek(int a, SceTouchData* d, unsigned n)
     return 1;
 }
 const MeleeOptions* melee_options_get(void) { return &f_opts; }
-int melee_options_ucf_enabled(void) { return 1; }
+static int f_ucf = 1;
+int melee_options_ucf_enabled(void) { return f_ucf; }
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { ++fails; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -523,6 +524,30 @@ int main(void)
     f_type[2] = SCE_CTRL_TYPE_UNPAIRED;
     for (i = 0; i < 8; ++i) PADRead(st);
     CHECK(st[1].err == PAD_ERR_NO_CONTROLLER && st[1].button == 0, "unplugged pad leaves");
+
+    /* UCF is read by the game only: the pad samples, which are what a networked match sends, are the same bytes with it on or off */
+    {
+        static PADStatus sent[2][17 * 17][PAD_MAX_CONTROLLERS];
+        int pass, k, j;
+        f_type[2] = SCE_CTRL_TYPE_DS4;
+        for (pass = 0; pass < 2; ++pass) {
+            f_ucf = pass == 0;
+            neutral();
+            for (k = 0; k < 8; ++k) PADRead(st);
+            for (k = 0; k < 17; ++k)
+                for (j = 0; j < 17; ++j) {
+                    f_pad[1].lx = (unsigned char) (k * 255 / 16);
+                    f_pad[1].ly = (unsigned char) (j * 255 / 16);
+                    f_pad[1].buttons = (j & 4) ? SCE_CTRL_L2 : 0;
+                    memset(st, 0, sizeof st);
+                    PADRead(st);
+                    memcpy(sent[pass][k * 17 + j], st, sizeof st);
+                }
+        }
+        CHECK(memcmp(sent[0], sent[1], sizeof sent[0]) == 0, "UCF on/off changes the pad sample");
+        CHECK(sent[0][0][0].stickX != 0 || sent[0][0][0].stickY != 0, "the sweep reaches port 1");
+        f_ucf = 1;
+    }
 
     printf("pad runtime: %s (%d failures)\n", fails ? "FAILED" : "all passed", fails);
     return fails != 0;

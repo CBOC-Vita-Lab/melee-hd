@@ -21,11 +21,25 @@
 //
 //   GXV_FE_FAST=0  off   =1  on    =2  check: the kept record is made too, compared with the ordinary one field by field and block by block, thrown away ("wrong" must be 0)
 //   GXV_FE_FASTPF=<n>  (default 3) how many draws ahead the next draws' lines are asked for; 0: not at all
+//
+// GXV_NATIVECULL (default 1): a kept draw whose box (a skinned part's: every matrix's box) lies outside the view is not sent on at all: pieces of the stage, and
+// the fighters' mirror images at Fountain of Dreams. vgx's own test for that, GXV_STATICCULL (_PAL), never saw a native draw ("static runs culled 0.0 of 0.0" in every
+// console log), so they went through the rest of the front end, the back end and the GPU's vertex stage to be clipped away there. The picture is the same bit for
+// bit (GXV_STATICCULL has the reasons). Only kept draws: a part's first draw, and the one after its material changed, goes the ordinary way wherever it is, so that its programs are there when it comes into view. Its
+// textures are stamped as used like a drawn one's. Not between the HUD markers, not with GXV_FE_FAST=2.
 // Re-read between matches (MELEE_AB). Log: "[fe2] fast" every 600 pictures (test builds).
 
 struct MobjHot { uint32_t gen = 0, blocks = 0; uint32_t chan[4] = {}; }; // [mobj handle]; gen 0: no material
 std::vector<MobjHot> g_mobjHot;
 std::vector<uint32_t> g_pobjGen; // [buf handle]; 0: no geometry
+struct NativeBox {
+    float mn[3], mx[3];   // the geometry's box
+    const RowBox* rows;   // not null: its vertices name their matrix, and these are the boxes of each (PobjEntry::rowBoxes from [1])
+    uint32_t n;           // boxes; 0: not known
+};
+std::vector<NativeBox> g_pobjBox; // [buf handle]; a line each on the console
+port::AbKnob g_nativeCullKnob("GXV_NATIVECULL", 1);
+bool g_nativeCull = false;
 uint32_t g_hotGen = 0;
 inline uint32_t NewHotGen() { if (++g_hotGen == 0) g_hotGen = 1; return g_hotGen; }
 void TouchMobj(uint32_t h) { if (h < g_mobjHot.size()) g_mobjHot[h].gen = NewHotGen(); }
@@ -33,6 +47,16 @@ inline void TouchBlocks(uint32_t h) { if (h < g_mobjHot.size()) g_mobjHot[h].blo
 inline void TouchPobj(uint32_t h, bool valid) {
     if (h >= g_pobjGen.size()) g_pobjGen.resize(h + 1u, 0u);
     g_pobjGen[h] = valid ? NewHotGen() : 0u;
+    if (h >= g_pobjBox.size()) g_pobjBox.resize(h + 1u, NativeBox{});
+    NativeBox& b = g_pobjBox[h];
+    b = NativeBox{};
+    if (!valid) return;
+    const PobjEntry& pe = g_pobjs[h];
+    if (pe.rowBoxes.size() < 2u) return;
+    std::memcpy(b.mn, pe.rowBoxes[0].mn, sizeof b.mn);
+    std::memcpy(b.mx, pe.rowBoxes[0].mx, sizeof b.mx);
+    b.rows = (pe.vcdMtxMask & 1u) ? &pe.rowBoxes[1] : nullptr; // (the entry's until its geometry is replaced or freed, and then this is called)
+    b.n = static_cast<uint32_t>(pe.rowBoxes.size()) - 1u;
 }
 
 constexpr uint32_t kFastMax = 1536, kFastSlots = 4096; // draws kept (a match has 750, the results 1,060); index slots
@@ -48,7 +72,7 @@ int g_fastMode = 0, g_fastPf = 0;
 unsigned g_fastGen = 0;
 bool g_fastDead = false;         // (no memory: off for the run)
 port::AbKnob g_fastPfKnob("GXV_FE_FASTPF", 3);
-struct FastStats { uint32_t pics = 0, draws = 0, kept = 0, told = 0, moved = 0, tex = 0, state = 0, block = 0, made = 0, resets = 0, checked = 0, wrong = 0, not_[6] = {}, near_ = 0, packs = 0; } g_fastStats;
+struct FastStats { uint32_t pics = 0, draws = 0, kept = 0, told = 0, moved = 0, tex = 0, state = 0, block = 0, made = 0, resets = 0, checked = 0, wrong = 0, not_[6] = {}, near_ = 0, packs = 0, boxes = 0, culled = 0, culledRows = 0; } g_fastStats;
 uint64_t g_fastPic = 0;
 uint32_t g_fastStamp = 0; // which pictures stamp a kept draw's textures as used: all (0) or every 8th (7)
 
@@ -137,8 +161,9 @@ void FastReport() {
         if (g_fastMode)
             port_log_summary("[fe2] fast=%d pf=%d, %u pictures; a picture: native draws %.0f, kept %.0f (in order %.0f, next record in memory %.0f, values moving %.0f), not: material or geometry changed %.1f, textures %.1f, state %.1f, "
                              "no record %.1f (palette %.1f, hd %.1f, many textures %.1f, state %.1f, matrices %.1f); records %u, started over %u, packed %u; checked %u, WRONG %u", g_fastMode, g_fastPf, s.pics, s.draws / n,
-                             s.kept / n, s.told / n, s.near_ / n, s.block / n, s.moved / n, s.tex / n, s.state / n, (s.draws - s.kept - s.moved - s.tex - s.state) / n, s.not_[1] / n, s.not_[2] / n, s.not_[3] / n,
+                             s.kept / n, s.told / n, s.near_ / n, s.block / n, s.moved / n, s.tex / n, s.state / n, (s.draws - s.kept - s.culled - s.moved - s.tex - s.state) / n, s.not_[1] / n, s.not_[2] / n, s.not_[3] / n,
                              s.not_[4] / n, s.not_[5] / n, g_fastN - 1u, s.resets, s.packs, s.checked, s.wrong);
+        if (g_nativeCull) port_log_summary("[fe2] cull=1: a picture: draws looked at %.0f, outside the view %.0f (skinned %.0f)", s.boxes / n, s.culled / n, s.culledRows / n);
         port_log_summary("[fe2] keep=%d: a picture: blocks written %.0f, looked up %.1f, moving %.1f; %u different ones kept, %u KiB; table full %u, WRONG %u", g_keepMode, g_keepStats.written / n,
                          g_keepStats.looked / n, g_keepStats.moving / n, g_keep.Live(), g_keep.Bytes() >> 10, g_keepStats.full, g_keepStats.wrong);
     }
@@ -153,6 +178,7 @@ inline int FastMode(uint64_t frame) {
         FastReport();
         g_fastMode = g_fastDead ? 0 : g_fastKnob.get();
         g_fastPf = std::clamp(g_fastPfKnob.get(), 0, 6);
+        g_nativeCull = g_nativeCullKnob.get() != 0 && g_fastMode == 1;
         if (g_fastMode && !g_fast) {
             g_fast = static_cast<fefast::Draw*>(std::malloc(2u * kFastMax * sizeof(fefast::Draw) + 32u));
             g_fastSeen = static_cast<uint16_t*>(std::malloc(kFastMax * sizeof(uint16_t)));
@@ -233,24 +259,36 @@ inline void FastTook(uint32_t at) {
     if (__builtin_expect(g_fastNote, 0) && g_fastSeenN < kFastMax) g_fastSeen[g_fastSeenN++] = static_cast<uint16_t>(at);
     g_fastLast = at;
 }
-// The kept draw's blocks and record; false: something moved, the ordinary path draws it (nothing was recorded).
-bool FastDraw(const HsdNativeDrawPobjPkt* pkt, uint32_t at, uint64_t frame, uint64_t epoch, uint32_t ub[UB_COUNT]) {
+// The kept draw's blocks and record; kMoved: something moved, the ordinary path draws it (nothing was recorded); kUnseen: outside the view, nothing to draw.
+enum FastResult : int { kMoved = 0, kDraw = 1, kUnseen = 2 };
+FastResult FastDraw(const HsdNativeDrawPobjPkt* pkt, uint32_t at, uint64_t frame, uint64_t epoch, uint32_t ub[UB_COUNT]) {
     fefast::Draw& f = g_fast[at];
     const uint32_t mh = f.mobj;
-    if (mh >= g_mobjHot.size() || f.pobj >= g_pobjGen.size() || g_mobjHot[mh].gen != f.mobjGen || g_pobjGen[f.pobj] != f.pobjGen) { ++g_fastStats.moved; return false; }
+    if (mh >= g_mobjHot.size() || f.pobj >= g_pobjGen.size() || g_mobjHot[mh].gen != f.mobjGen || g_pobjGen[f.pobj] != f.pobjGen) { ++g_fastStats.moved; return kMoved; }
     LiveVpSc(frame);
     uint32_t ctx;
-    if (!hsdn_bridge::FastContext(ctx, g_liveEfbAlpha) || ctx != f.ctx) { ++g_fastStats.state; return false; }
-    if (!TexGensCurrent()) { ++g_fastStats.tex; return false; }
+    if (!hsdn_bridge::FastContext(ctx, g_liveEfbAlpha) || ctx != f.ctx) { ++g_fastStats.state; return kMoved; }
+    if (!TexGensCurrent()) { ++g_fastStats.tex; return kMoved; }
     if (__builtin_expect(f.texGen != g_texGen || f.texEpoch != static_cast<uint32_t>(GuestWriteEpochFe()) || ((static_cast<uint32_t>(frame) + at) & g_fastStamp) == 0, 0)) {
         MobjEntry& me = g_mobjs[mh];
         MobjCold& mc = g_mobjCold[mh];
-        if (f.var >= me.variants.size()) { ++g_fastStats.moved; return false; }
+        if (f.var >= me.variants.size()) { ++g_fastStats.moved; return kMoved; }
         MobjVariant& v = me.variants[f.var];
         EnsureMobjTextures(me, mc, v, mc.variantsCold[f.var]);
-        if (g_mobjHot[mh].gen != f.mobjGen || me.usesGlobalTlut || (mc.texHdWaitMask & v.texMask) || me.texWriteEpoch == ~0ull || !TexGensCurrent()) { ++g_fastStats.tex; return false; }
+        if (g_mobjHot[mh].gen != f.mobjGen || me.usesGlobalTlut || (mc.texHdWaitMask & v.texMask) || me.texWriteEpoch == ~0ull || !TexGensCurrent()) { ++g_fastStats.tex; return kMoved; }
         f.texGen = g_texGen;
         f.texEpoch = static_cast<uint32_t>(me.texWriteEpoch);
+    }
+    if (g_nativeCull && g_pobjBox[f.pobj].n && !IsSkinPal(f.perVtxPos) && !hsdn_bridge::InHud()) { // (IsSkinPal: the shader blends its matrices)
+        const NativeBox& b = g_pobjBox[f.pobj];
+        const float* const at0 = reinterpret_cast<const float*>(pkt + 1);
+        ++g_fastStats.boxes;
+        if (!b.rows) {
+            if (hsdn_bridge::NativeOutside(b.mn, b.mx, at0)) { ++g_fastStats.culled; return kUnseen; }
+        } else if (hsdn_bridge::NativeOutsideRows(b.rows, b.n, at0, pkt->mtx_mode == HSDN_MTX_RIGID ? 1u : std::min<uint32_t>(pkt->pal_count, HSDN_MAX_PAL_MTX))) {
+            ++g_fastStats.culled; ++g_fastStats.culledRows;
+            return kUnseen;
+        }
     }
     // The two blocks by their numbers, while nothing wrote the material's values; else from the material, as the ordinary path has them.
     if (__builtin_expect(f.blocks == g_mobjHot[mh].blocks && f.tevId && g_keep.At(f.tevId).serial == f.tevSerial && (!(f.flags & fefast::kTexm) || (f.texmId && g_keep.At(f.texmId).serial == f.texmSerial)), 1)) {
@@ -260,7 +298,7 @@ bool FastDraw(const HsdNativeDrawPobjPkt* pkt, uint32_t at, uint64_t frame, uint
         ++g_fastStats.block;
         MobjEntry& me = g_mobjs[mh];
         MobjCold& mc = g_mobjCold[mh];
-        if (f.var >= me.variants.size()) { ++g_fastStats.moved; return false; }
+        if (f.var >= me.variants.size()) { ++g_fastStats.moved; return kMoved; }
         MobjVariant& v = me.variants[f.var];
         MobjVariantCold& vc = mc.variantsCold[f.var];
         v.tevOff = ub[UB_TEV] = KeepTev(mc, v, vc, epoch, static_cast<uint32_t>(frame));
@@ -290,7 +328,7 @@ bool FastDraw(const HsdNativeDrawPobjPkt* pkt, uint32_t at, uint64_t frame, uint
     uint32_t noTexm = kNoBlock;
     hsdn_bridge::BuildLocalHsdnMtx(g_localMtxState, k, hasNrm, pos, hasNrm ? pos + k * 12u : nullptr, (f.flags & fefast::kNeedMv) != 0, (f.flags & fefast::kNeedPal) != 0,
                                    f.posRows, f.nrmRows, (f.flags & fefast::kNrmTex) != 0, nullptr, 0u, 0ull, ub[UB_MV], noTexm, ub[UB_PAL]);
-    return true;
+    return kDraw;
 }
 
 // After the ordinary path drew it: the record for next time. `rs`, `useFs`, `chunk` are what it was drawn with.
@@ -402,7 +440,8 @@ inline void FastAheadPackets(const uint8_t* ahead, const uint8_t* end) {
 
 // The lines the draws after this one will read: their kept records (by the order of the last picture) one step ahead of their use.
 inline void FastAhead(uint32_t at) {
-    uint32_t i = at;
-    for (int d = 0; d < g_fastPf && i; ++d) i = g_fast[i].next; // (each step's first line was asked for a draw ago)
+    uint32_t i = at, before = 0;
+    for (int d = 0; d < g_fastPf && i; ++d) { before = i; i = g_fast[i].next; } // (each step's first line was asked for a draw ago)
     if (i) FastPld(&g_fast[i], 128);
+    if (g_nativeCull && before && g_fast[before].pobj < g_pobjBox.size()) __builtin_prefetch(&g_pobjBox[g_fast[before].pobj], 0, 3);
 }

@@ -4,6 +4,7 @@
 #include "gxm_internal.h"
 #include "gxm_copy.h"
 #include "vgx_keys27.h"
+#include "vgx_maskfull.h"
 #include <algorithm>
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -74,6 +75,7 @@ bool TevRowsSafe(const Shader& fs, uint32_t ubRows) {
     return fs.nTev <= ubRows;
 }
 void StandInRecord(uint16_t vsId, Shader* fs) {
+    if (SmartFallbackMode() < 2) return;      // (only mode 2's StandInPick reads the list)
     if (!fs || fs->failed || !fs->prog || fs->vgxId == 0xFFFF) return;
     const uint64_t stamp = ((G.frame + 1u) << 16) | vsId;
     if (fs->standInStamp == stamp && StandInMemoOn()) return;
@@ -126,20 +128,25 @@ Shader* StandInPick(uint16_t vsId, const Shader* wantFs, uint32_t ubRows) {
 
 // ---- pipelines
 constexpr size_t kFrontCacheSize = 1024;
-inline size_t FrontIdx64(uint64_t k) {
-    uint32_t h = (static_cast<uint32_t>(k) * 0x9E3779B1u) ^ (static_cast<uint32_t>(k >> 32) * 0x85EBCA6Bu);     // (32-bit: a 64-bit multiply is three on this core)
-    h ^= h >> 15;
-    return static_cast<size_t>(h) & (kFrontCacheSize - 1u);
-}
+// The maps behind the front tables need a hash of their own: std::hash<uint64_t> is the value cut to size_t, 32 bits on the console, and the low 32 bits of these keys
+// hold no shader id at all (VpKey, FpKey: layout / blend bits). Every program of a blend state stood in one bucket, and a look-up that missed the front table walked
+// that list, with a software division a step (melee_hd.elf of 1.2 to 1.4: __aeabi_uidivmod on the low word).
+struct ProgKeyHash {
+    size_t operator()(uint64_t k) const noexcept {
+        uint32_t h = (static_cast<uint32_t>(k) * 0x9E3779B1u) ^ (static_cast<uint32_t>(k >> 32) * 0x85EBCA6Bu);
+        return static_cast<size_t>(h ^ (h >> 15));      // (32-bit: a 64-bit multiply is three on this core)
+    }
+};
+inline size_t FrontIdx64(uint64_t k) { return ProgKeyHash{}(k) & (kFrontCacheSize - 1u); }
 struct VpFront { uint64_t key = 0; SceGxmVertexProgram* vp = nullptr; };
 struct FpFront { uint64_t key = 0; SceGxmFragmentProgram* fp = nullptr; };
 VpFront g_vpFront[kFrontCacheSize];
 FpFront g_fpFront[kFrontCacheSize];
-std::unordered_map<uint64_t, SceGxmVertexProgram*> g_vp;
-std::unordered_map<uint64_t, SceGxmFragmentProgram*> g_fp;
+std::unordered_map<uint64_t, SceGxmVertexProgram*, ProgKeyHash> g_vp;
+std::unordered_map<uint64_t, SceGxmFragmentProgram*, ProgKeyHash> g_fp;
 // A program the patcher refused is NOT cached as null: it is logged once per key (with the sceGxm error) and tried again after kProgRetryPictures pictures,
 // so a transient refusal (patcher memory) does not remove the draw for the rest of the run. Until then its draws are dropped (counted as skipped).
-std::unordered_map<uint64_t, uint64_t> g_progFail;      // (key, kind bit) -> picture of the last failure
+std::unordered_map<uint64_t, uint64_t, ProgKeyHash> g_progFail;      // (key, kind bit) -> picture of the last failure
 constexpr uint64_t kProgRetryPictures = 300;
 bool ProgThrottled(uint64_t key) {
     auto it = g_progFail.find(key);
@@ -152,7 +159,14 @@ void ProgFailed(uint64_t key, const char* what, int err) {
 Mem g_constMem;            // 64 bytes: the values of attributes a layout does not supply (nrm 0,0,1; colours 1,1,1,1; tex 0,0; tmi 60)
 constexpr uint32_t kConstStride = 0;
 
-struct StaticBuf { Mem vtx, idx; uint32_t gen = 0; };
+struct PcRec;
+struct StaticBuf {
+    Mem vtx, idx; uint32_t gen = 0;
+    // the precomputed draw this buffer was drawn with last, and what makes it that one (PcGet): a model part is a buffer with one draw, the same one every picture
+    PcRec* pc = nullptr;
+    const void* pcVp = nullptr;
+    uint32_t pcVtxOff = 0, pcIdxOff = 0, pcIdxCnt = 0, pcPrim = 0;
+};
 std::vector<StaticBuf> g_static;
 
 // ---- precomputed draws for static buffers (cached display lists): the vertex-stream / draw-parameter words of a (buffer, range, program) are encoded once
@@ -182,6 +196,7 @@ constexpr size_t kPcMax = 4096;       // Melee 4096
 int g_pcMode = -1;                    // 1 on, 0 off (config / GXM_PRECOMP / an error from the GPU library)
 void PcClear() {
     for (PcFront& f : g_pcFront) f = PcFront{};
+    for (StaticBuf& b : g_static) b.pc = nullptr;
     for (auto& kv : g_pc) { MemFreeLater(kv.second->mem); delete kv.second; }
     g_pc.clear();
 }
@@ -294,6 +309,7 @@ SceGxmVertexProgram* GetVertexProgram(Shader& vs, uint32_t layoutMask, bool util
     return vp;
 }
 
+int g_twinMode = -1;             // MsaaTwin
 SceGxmFragmentProgram* FragmentProgramFor(Shader& vs, Shader& fs, uint32_t blendKey, SceGxmMultisampleMode ms, bool utility) {
     const uint64_t key = FpKey(vs.uid, fs.uid, blendKey, ms, utility);
     FpFront& fc = g_fpFront[FrontIdx64(key)];
@@ -334,27 +350,12 @@ SceGxmFragmentProgram* FragmentProgramFor(Shader& vs, Shader& fs, uint32_t blend
     g_progFail.erase(key ^ 0x8000000000000000ull);
     g_fp[key] = fp;
     fc.key = key; fc.fp = fp;
+    // (about 15 us a program; the scene that has to leave 4x finds all of them there: gxm_core.cpp SceneMsaaStep)
+    if (ms == SCE_GXM_MULTISAMPLE_4X && g_twinMode >= 0 && CorePatcherRoom()) FragmentProgramFor(vs, fs, blendKey, static_cast<SceGxmMultisampleMode>(g_twinMode), utility);
     return fp;
 }
 
-// A step to another MSAA level needs every fragment program patched for it. MsaaPrep has the draws of the pictures before the step ask for both, within a time
-// budget per picture, so that the step itself is no hitch.
-int g_prepMode = -1;
-bool g_prepMissing = true;
-double g_prepSpent = 0.0;
 SceGxmFragmentProgram* GetFragmentProgram(Shader& vs, Shader& fs, uint32_t blendKey, bool msaa, bool utility = false) {
-    if (__builtin_expect(g_prepMode >= 0 && msaa, 0)) {
-        const SceGxmMultisampleMode ms = static_cast<SceGxmMultisampleMode>(g_prepMode);
-        const uint64_t key = FpKey(vs.uid, fs.uid, blendKey, ms, utility);
-        if (g_fp.find(key) == g_fp.end()) {
-            g_prepMissing = true;
-            if (g_prepSpent < 2.0) {
-                const double t0 = NowMs();
-                FragmentProgramFor(vs, fs, blendKey, ms, utility);
-                g_prepSpent += NowMs() - t0;
-            }
-        }
-    }
     return FragmentProgramFor(vs, fs, blendKey, msaa ? G.msaa : SCE_GXM_MULTISAMPLE_NONE, utility);
 }
 
@@ -736,9 +737,7 @@ SceGxmFragmentProgram* g_maskFp = nullptr;      // the mask-update program of th
 void DrawSetMaskFull(bool on) { g_maskFull = on; }
 void DrawSetTargetXform(const DrawTargetXform& xf) { g_xform = xf; InvalidateState(); }
 void DrawResetTargetXform() { if (g_xform.active) { g_xform = DrawTargetXform{}; InvalidateState(); } }
-void MsaaPrep(int mode) { g_prepMode = mode; g_prepMissing = true; g_prepSpent = 0.0; }
-void MsaaPrepPicture() { g_prepMissing = false; g_prepSpent = 0.0; }
-bool MsaaPrepDone() { return !g_prepMissing; }
+void MsaaTwin(int mode) { g_twinMode = mode; }
 
 // ============================================================================================================================ public
 void UtilInit() {
@@ -913,7 +912,7 @@ void RegisterShaderSource(const ShaderSource* s) {
 void BufUploadCmd(const vgx::BufUpload& b) {
     if (g_static.size() <= b.bufId) g_static.resize(b.bufId + 64u);
     StaticBuf& sb = g_static[b.bufId];
-    ++sb.gen;
+    ++sb.gen; sb.pc = nullptr;
     ++PC.bufUploads; PC.bufBytes += static_cast<uint32_t>(b.vtx.size() + b.idx.size() * 2);
     MemFreeLater(sb.vtx); MemFreeLater(sb.idx);
     // Vertices of static buffers of 4 KB and more live in video memory, which the GPU reads faster (OpenSK's hardware bench: 5.5 against 7.2 ms for 500k triangles)
@@ -933,7 +932,7 @@ void BufUploadCmd(const vgx::BufUpload& b) {
 }
 void BufFree(uint32_t id) {
     if (id >= g_static.size()) return;
-    ++g_static[id].gen;
+    ++g_static[id].gen; g_static[id].pc = nullptr;
     MemFreeLater(g_static[id].vtx); MemFreeLater(g_static[id].idx);
 }
 
@@ -963,6 +962,7 @@ const WarmRt kCommonRt[] = {{480, 272, 1, false}, {288, 218, 1, false}, {360, 27
 size_t g_commonAt = sizeof kCommonRt / sizeof kCommonRt[0];
 double g_lastPicMs = 0.0;                               // when the last picture was finished: a render target takes 15 - 25 ms, so none is made between two pictures
 constexpr double kRtQuietMs = 40.0;
+bool g_meleeRtMade = false;                             // (MeleeRtStep)
 bool WarmAddRt(const char* scene, unsigned w, unsigned h, unsigned count, bool efb) {
     if (!w || !h || w > 2048 || h > 2048 || !count || count > 8) return false;
     std::vector<WarmRt>& v = g_warmList[scene].rt;
@@ -991,6 +991,7 @@ void WarmRead(const char* path, size_t& programs, size_t& targets) {
 void WarmLoad() {
     g_warmList.clear(); g_warmNow = nullptr; g_warmScene[0] = 0;
     g_seenPath.clear(); g_seenNew.clear();
+    g_meleeRtMade = false; g_lastPicMs = 0.0;
     const char* e = ML_TEST_ENV("GXM_WARM");
     if (e && std::atoi(e) == 0) return;
     auto beside = [](const char* file, const char* name) {
@@ -1062,7 +1063,21 @@ bool WarmOne(bool idle) {                               // the next thing that i
     g_warmNow = nullptr;
     return false;
 }
+// Melee's own copy sizes (shadows, reflections, the Stadium screen). A new render target costs 13 - 19 ms, and the console met these in the middle of
+// matches (v1.2 logs: one late picture each). The lists above never run here (no shader scene names, since gmscene.c's go to the
+// multisampling rules only, and nothing calls the idle step), so they are all made once,
+// on the first picture that follows a pause in drawing: a load.
+const WarmRt kMeleeRt[] = {{384, 290, 2, false}, {480, 272, 1, false}, {375, 181, 1, false}, {128, 91, 1, false}, {330, 231, 1, false}};
+constexpr double kRtLoadGapMs = 300.0;
+void MeleeRtStep() {
+    if (g_meleeRtMade || g_lastPicMs == 0.0 || NowMs() - g_lastPicMs < kRtLoadGapMs) return;
+    g_meleeRtMade = true;
+    if (G.rtW != 960 || G.rtH != 544) return;           // (the sizes above are this picture's)
+    for (const WarmRt& k : kMeleeRt)
+        while (CoreRtWarm(k.w, k.h, k.count, k.efb)) {}
+}
 void WarmStep() {                                       // once a picture: at most about 4 ms
+    MeleeRtStep();
     WarmSceneCheck();
     if (!g_warmNow) return;
     const double start = NowMs();
@@ -1197,32 +1212,57 @@ void DrawPipelineCounts(uint32_t& vertex, uint32_t& fragment) { vertex = static_
 bool DrawAnisoOn() { AnisoInit(); return g_anisoFilter != 0; }
 
 // ---- sorting and merging (the plan is made in vgx_backend_gxm.cpp; the rules follow vgx's own GXV_BE_OPA_SORT / GXV_BE_MERGE for the GL back end)
-bool DrawSortable(const CmdBuf&, const DrawRec& r) {
-    if (r.prim != PRIM_TRIANGLES || r.stOp || r.occ || r.clearQ || r.depthMark || r.hud || r.fuseFs || r.cover || r.coverCull) return false;
-    const RenderState& rs = r.rs;
-    if (rs.blend || !rs.depthTest || !rs.depthWrite || !rs.colorWrite) return false;
-    if (rs.depthFunc != CMP_LESS) return false;
-    const Shader* fs = r.fsId < g_fsById.size() ? g_fsById[r.fsId] : nullptr;
-    const Shader* vs = r.vsId < g_vsById.size() ? g_vsById[r.vsId] : nullptr;
-    if (!fs || !vs || fs->failed || vs->failed || fs->hasDiscard) return false;       // an alpha-tested fragment may only be drawn after what it must be tested against
-    return true;
+// DC_SORT: a solid draw whose place among its solid neighbours cannot be seen (depth LESS: no ties; an alpha-tested fragment may only be drawn after what it
+// must be tested against). DC_REORDER: FIFA Street / vgx_hsrorder.h HSR win (at_reorder): plain draws (depth test+write, unblended, both colour+alpha
+// written, outside offscreen passes) that may be partitioned opaque before alpha-tested (DC_DISCARD) when the coplanar tie pinning of the plan guarantees
+// no depth-tie order change. DC_ALPHA_READ / DC_COVERS: GXV_MASKFULL's liveness of the EFB's alpha.
+namespace {
+// per program id: what the plan reads of its Shader, looked up once a plan (a Shader is big and there are fewer of them than draws)
+constexpr uint32_t kProgOk = 1, kProgDiscard = 2;
+std::vector<uint32_t> g_progMemo[2];      // stamp << 2 | bits
+uint32_t g_progStamp = 0;
+inline uint32_t ProgBits(bool fragment, uint16_t id) {
+    std::vector<uint32_t>& m = g_progMemo[fragment ? 1 : 0];
+    if (id < m.size() && (m[id] >> 2) == g_progStamp) return m[id] & 3u;
+    const std::vector<Shader*>& v = fragment ? g_fsById : g_vsById;
+    const Shader* s = id < v.size() ? v[id] : nullptr;
+    const uint32_t bits = s ? (s->failed ? 0u : kProgOk) | (s->hasDiscard ? kProgDiscard : 0u) : 0u;
+    if (id >= m.size()) m.resize(static_cast<size_t>(id) + 64u, 0u);
+    m[id] = (g_progStamp << 2) | bits;
+    return bits;
 }
-// FIFA Street / vgx_hsrorder.h HSR win (at_reorder): eligible plain draws (depth test+write, unblended,
-// both colour+alpha written, outside offscreen passes) may partition opaque before alpha-tested when
-// coplanar tie pinning in BuildPlan guarantees no depth-tie order change.
-bool DrawAtReorderEligible(const CmdBuf&, const DrawRec& r, bool inPass) {
-    if (inPass || r.idxCount == 0 || r.prim != PRIM_TRIANGLES || r.stOp || r.occ || r.clearQ || r.depthMark || r.hud || r.fuseFs || r.cover || r.coverCull) return false;
-    const RenderState& rs = r.rs;
-    if (rs.blend || !rs.depthTest || !rs.depthWrite || !rs.colorWrite || (!rs.alphaWrite && !rs.rgb8Efb)) return false;
-    if (rs.depthFunc != CMP_LESS && rs.depthFunc != CMP_LEQUAL) return false;
-    const Shader* fs = r.fsId < g_fsById.size() ? g_fsById[r.fsId] : nullptr;
-    const Shader* vs = r.vsId < g_vsById.size() ? g_vsById[r.vsId] : nullptr;
-    if (!fs || !vs || fs->failed || vs->failed) return false;
-    return true;
 }
-bool DrawHasDiscard(const DrawRec& r) {
-    const Shader* fs = r.fsId < g_fsById.size() ? g_fsById[r.fsId] : nullptr;
-    return fs != nullptr && fs->hasDiscard;
+void DrawClassBegin() {
+    if (++g_progStamp >= (1u << 30)) { g_progStamp = 1; for (auto& m : g_progMemo) std::fill(m.begin(), m.end(), 0u); }
+}
+uint32_t DrawClass(const DrawRec& r, bool reorder, bool sort) {
+    const RenderState& rs = r.rs;
+    uint32_t c = 0;
+    if (rs.blend) {
+        const bool dstAlpha = rs.blendSrc == BF_DST_ALPHA || rs.blendSrc == BF_INV_DST_ALPHA || rs.blendDst == BF_DST_ALPHA || rs.blendDst == BF_INV_DST_ALPHA;
+        return vgx::maskfull::DrawReadsAlpha(true, rs.alphaWrite != 0, rs.dstAlphaZero != 0, dstAlpha) ? DC_ALPHA_READ : 0u;
+    }
+    if (r.cover || r.coverCull) return DC_COVERS;
+    if (!rs.depthTest || !rs.depthWrite || !rs.colorWrite) return 0;
+    sort = sort && rs.depthFunc == CMP_LESS;
+    reorder = reorder && (rs.alphaWrite || rs.rgb8Efb) && (rs.depthFunc == CMP_LESS || rs.depthFunc == CMP_LEQUAL) && r.idxCount != 0;
+    if (!sort && !reorder) return 0;
+    if (r.prim != PRIM_TRIANGLES || r.stOp || r.occ || r.clearQ || r.depthMark || r.hud || r.fuseFs) return 0;
+    const uint32_t fs = ProgBits(true, r.fsId);
+    if (!(fs & kProgOk) || !(ProgBits(false, r.vsId) & kProgOk)) return 0;
+    if (fs & kProgDiscard) c |= DC_DISCARD;
+    else if (sort) c |= DC_SORT;
+    if (reorder) c |= DC_REORDER;
+    return c;
+}
+// An unblended DC_COVERS draw that leaves a known alpha on every pixel of the EFB.
+bool DrawCoversAlpha(const DrawRec& d, int efbW, int efbH) {
+    const RenderState& rs = d.rs;
+    if (!(d.idxCount > 0 && (!rs.depthTest || (rs.depthFunc & 7) == CMP_ALWAYS) &&
+          (rs.alphaWrite || rs.dstAlphaZero) && d.exX <= 0 && d.exY <= 0 && d.exX + d.exW >= efbW && d.exY + d.exH >= efbH &&
+          rs.scX <= 0 && rs.scY <= 0 && rs.scX + rs.scW >= efbW && rs.scY + rs.scH >= efbH && !d.stOp)) return false;
+    const Shader* fs = ShaderPeek(true, d.fsId);
+    return fs && !fs->failed && !fs->hasDiscard;
 }
 void DrawSortKey(const DrawRec& r, uint64_t out[2]) {
     const uint32_t* w = reinterpret_cast<const uint32_t*>(&r.rs);
@@ -1330,11 +1370,17 @@ static bool PcOn() {
     return g_pcMode != 0;
 }
 static PcRec* PcGet(const DrawRec& r, SceGxmVertexProgram* vp, const void* vtxBase, const void* idxBase, uint32_t idxCount, SceGxmPrimitiveType prim) {
-    const PcKey key{r.vbuf, g_static[r.vbuf].gen, r.vtxOffset, r.idxOffset, idxCount, static_cast<uint32_t>(prim), vp};
+    StaticBuf& sb = g_static[r.vbuf];
+    if (sb.pc && sb.pcVp == vp && sb.pcVtxOff == r.vtxOffset && sb.pcIdxOff == r.idxOffset && sb.pcIdxCnt == idxCount && sb.pcPrim == static_cast<uint32_t>(prim)) return sb.pc;
+    const auto keep = [&](PcRec* rec) {
+        sb.pc = rec; sb.pcVp = vp; sb.pcVtxOff = r.vtxOffset; sb.pcIdxOff = r.idxOffset; sb.pcIdxCnt = idxCount; sb.pcPrim = static_cast<uint32_t>(prim);
+        return rec;
+    };
+    const PcKey key{r.vbuf, sb.gen, r.vtxOffset, r.idxOffset, idxCount, static_cast<uint32_t>(prim), vp};
     const size_t fidx = PcKeyHash{}(key) & (kFrontCacheSize - 1u);
-    if (g_pcFront[fidx].rec && g_pcFront[fidx].key == key) return g_pcFront[fidx].rec;
+    if (g_pcFront[fidx].rec && g_pcFront[fidx].key == key) return keep(g_pcFront[fidx].rec);
     auto it = g_pc.find(key);
-    if (it != g_pc.end()) { g_pcFront[fidx].key = key; g_pcFront[fidx].rec = it->second; return it->second; }
+    if (it != g_pc.end()) { g_pcFront[fidx].key = key; g_pcFront[fidx].rec = it->second; return keep(it->second); }
     // A buffer that is drawn once and rebuilt (meshes the game changes every picture) is not worth a record: memory block, map node, set-up calls, and the whole
     // table thrown away each time it is full. The first draw of a key goes the ordinary way; the second one makes the record. GXM_PC_LAZY=0: at once.
     static const bool lazy = [] { const char* e = ML_TEST_ENV("GXM_PC_LAZY"); return !e || std::atoi(e) != 0; }();
@@ -1356,7 +1402,7 @@ static PcRec* PcGet(const DrawRec& r, SceGxmVertexProgram* vp, const void* vtxBa
     ++PC.pcMade;
     g_pc[key] = rec;
     g_pcFront[fidx].key = key; g_pcFront[fidx].rec = rec;
-    return rec;
+    return keep(rec);
 }
 
 // [gxm-draw]: where a draw's time goes, from one draw in 16 (GXM_DRAWPROF=0 off; only where [gxm-cpu] is on).

@@ -387,6 +387,10 @@ int NpNetReconnect(void) {
     return g_net->GetPhase() == OnlineNet::FAILED ? 0 : 1;
 }
 
+void NpNetOnLinkBack(void) {
+    if (g_net) g_net->OnNetworkBack();
+}
+
 void NpNetOnLinkLost(const char* why) {
     if (g_net) g_net->OnLinkLost(why);
 }

@@ -70,13 +70,13 @@ Melee HD runs on a stock homebrew Vita. These popular plug-ins give it more head
 
 ## PS TV
 
-- **Storage:** the PS TV's 1 GB internal storage can't hold the 1.46 GB disc image. Put it on a USB drive mounted as `uma0:` and add this line to `ux0:data/melee-hd/config.txt`:
+- **Storage:** the PS TV's 1 GB internal storage can't hold the 1.46 GB disc image. Put it on a USB drive mounted as `uma0:`, as `uma0:data/melee-hd/GALE01.iso` (or an extracted folder as `uma0:data/melee-hd/game`). Melee HD finds it there by itself. Only if it's somewhere else, add a line to `ux0:data/melee-hd/config.txt`:
 
   ```ini
-  disc_root=uma0:data/melee-hd/GALE01.iso
+  disc_root=uma0:games/melee.iso
   ```
 
-  (Or `disc_root=uma0:data/melee-hd/game` for an extracted folder. `.iso` and `.gcm` are recognised in any letter case.) A USB-as-`ux0:` plugin such as StorageMgr also works. Saves and settings are small and stay on `ux0:data/melee-hd/`.
+  A USB-as-`ux0:` plugin such as StorageMgr also works. Saves and settings are small and stay on `ux0:data/melee-hd/`.
 - **Controllers:** pair up to four DualShock 3 (USB cable first) or DualShock 4 (Bluetooth) controllers. Players follow the system's pairing order.
 - **TV:** use 720p output, and the PS TV's Display Area setting if your TV cuts off the edges.
 - **Network:** wired Ethernet works for Online and Same Wi-Fi. Nearby play, touch and rear touch are handheld only.

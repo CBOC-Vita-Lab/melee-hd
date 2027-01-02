@@ -973,6 +973,16 @@ static bool HSD_AudioSFXCheck_ask(int vid)
     if (v->unk != vid || !(v->flags & SMSTATE_MASK)) {
         return false;
     }
+#ifdef TARGET_PC
+    /* Asked for, not yet run by the driver (x30 is still -1): that counts as
+     * playing. On the console the audio interrupt picks a sound up within
+     * 5 ms, before the next game tick asks. Here two ticks can run back to
+     * back (catch-up, Frame Rate 30), and lbAudioAx_80027DF8 started the
+     * Hammer and Starman jingles over again each time it heard "no". */
+    if (v->x30 == -1) {
+        return true;
+    }
+#endif
     if (HSD_SynthSFXCheck(v->vID) == -1) {
         return false;
     }
@@ -991,6 +1001,11 @@ bool HSD_AudioSFXCheck(int vid)
              * simulation keeps depends on it, so the engine answers. */
             return HSD_AudioSFXCheck_ask(vid);
         }
+    } else if (net_sfx_asks_privately()) {
+        /* The same question where the session hands out no handles (hdnet).
+         * Told "finished", lbAudioAx_80027DF8 started the Hammer and
+         * Starman jingles again on every tick of an online match. */
+        return HSD_AudioSFXCheck_ask(vid);
     }
     if (pc_net_audio_deaf(&live)) {
         /* Measurement only: what the engine would have said. The value never

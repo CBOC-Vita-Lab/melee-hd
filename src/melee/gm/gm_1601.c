@@ -1,6 +1,7 @@
 #include "gm_1601.h"
 #include <stdlib.h>
 
+#include "pc/file_cache.h"
 #include "pc/pc.h"
 
 #include <Runtime/platform.h>
@@ -25,6 +26,7 @@
 #include <melee/if/ifstatus.h>
 #include <melee/lb/lb_00B0.h>
 #include <melee/lb/lb_013B.h>
+#include <melee/lb/lbfile.h>
 #include <melee/lb/lbaudio_ax.h>
 #include <melee/lb/lblanguage.h>
 #include <melee/lb/lbtime.h>
@@ -509,6 +511,34 @@ static struct ResultAnimEntry lbl_803D53A8[0x1B] = {
         NULL,
     },
 };
+
+#ifdef TARGET_PC
+/* PORT: the files the results screen reads, handed to the platform's file cache as the match ends (names only, nothing of the game changes). */
+void gm_PcPrefetchResults(void)
+{
+    int i, j;
+    pc_file_cache_preload(lbFileGetFullName("GmRst"));
+    pc_file_cache_preload(lbFileGetFullName("SdRst"));
+    pc_file_cache_preload(lbFileGetFullName("TyDatai"));
+    pc_file_cache_preload("IfCoGet.dat");
+    for (i = 0; i < 6; i++) {
+        CharacterKind kind;
+        if (Player_GetPlayerSlotType(i) == Gm_PKind_NA) {
+            continue;
+        }
+        kind = Player_GetPlayerCharacter(i);
+        for (j = 0; lbl_803D53A8[j].path != NULL; j++) {
+            CharacterKind k = lbl_803D53A8[j].ckind;
+            /* Zelda and Sheik may have traded places by now */
+            if (k == kind || (k == CKind_Zelda && kind == CKind_Seak) ||
+                (k == CKind_Seak && kind == CKind_Zelda))
+            {
+                pc_file_cache_preload(lbl_803D53A8[j].path);
+            }
+        }
+    }
+}
+#endif
 
 static struct VictoryTheme ckind_victory_themes[0x1B] = {
     {

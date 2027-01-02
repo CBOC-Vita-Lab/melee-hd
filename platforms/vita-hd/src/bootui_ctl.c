@@ -290,6 +290,12 @@ void bootui_ctl_tick(void)
     }
     st = atomic_load(&g_state);
     if (st == ST_OFF) return;
+    if (gap > 0.5) {
+        /* This thread was not running (the app was in the background, or the console asleep): that time counts neither towards "no progress"
+         * nor towards an error screen's answer timeout, whose default can be Exit. */
+        g_act_s = g_act_s + gap < now ? g_act_s + gap : now;
+        if (st == ST_ERROR && g_state_s >= 0.0) g_state_s = g_state_s + gap < now ? g_state_s + gap : now;
+    }
     if (melee_vita_resume_epoch) {
         const uint32_t ep = melee_vita_resume_epoch();
         if (ep != g_seen_resume_epoch) {

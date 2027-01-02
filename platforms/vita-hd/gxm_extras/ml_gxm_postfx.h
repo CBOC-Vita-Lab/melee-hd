@@ -76,7 +76,12 @@ enum class PostFxId : uint32_t {
     // (with viewport zOffset = 0.5f, zScale = 0.5f).
     SolidColor = 4,
 
-    Count = 5
+    // Edge Smoothing of a whole picture shown at its own size: five reads the
+    // hardware makes before the fragment program starts, no branch. Takes
+    // EdgeAaCas's place there (see ml_gxm_postfx.cpp). REQUIRES bilinear filter.
+    EdgeSmooth = 5,
+
+    Count = 6
 };
 
 // Standard 16-byte NDC quad vertex shared by every PostFxId vertex shader.
@@ -140,8 +145,8 @@ struct PostFxShaderDesc {
     const char* sampler_name;        // "u_src" (TEXUNIT0) or nullptr
     uint32_t sampler_unit;           // 0
     bool vs_fast_precision;          // Always false (FP32 UV precision)
-    bool fs_fast_precision;          // True for EdgeAaCas/CasSharpen; false for Blit/Copy/Solid
-    bool require_linear_filter;      // True for EdgeAaCas (mandatory linear filter)
+    bool fs_fast_precision;          // True for EdgeAaCas/CasSharpen/EdgeSmooth; false for Blit/Copy/Solid
+    bool require_linear_filter;      // True for EdgeAaCas/EdgeSmooth (mandatory linear filter)
 };
 
 // Uniform blocks mapped 1-to-1 to DrawUtilQuad::vsU[0..1] and fsU[0..4] (u_a..u_e).
@@ -154,6 +159,14 @@ struct EdgeAaCasUniforms {
     float fs_u_b[4]; // u_b: lim  (minU, minV, maxU, maxV) half-texel inset clamp
     float fs_u_c[4]; // u_c: p    (edgeThrMin, edgeThr, sharpness [0..1.5], debugTint)
     float fs_u_d[4]; // u_d: q    (edgeSpanSharpness [default 8.0], debandAmp, 0, 0)
+};
+
+struct EdgeSmoothUniforms {
+    // VS uniforms
+    float vs_u_a[4]; // u_a: rect (u0, v0, du, dv)
+    float vs_u_b[4]; // u_b: size (texW, texH, 1/texW, 1/texH)
+    // FS uniforms
+    float fs_u_a[4]; // u_a: (luma weights / ramp, -threshold / ramp)
 };
 
 struct CasSharpenUniforms {
@@ -226,6 +239,9 @@ void PackEdgeAaCasUniforms(int srcX, int srcY, int srcW, int srcH,
                            bool deband,
                            bool debugTint,
                            EdgeAaCasUniforms& out) noexcept;
+
+// The whole texW x texH texture; edgeThreshold as for EdgeAaCas (the slider's 0.250 .. 0.065).
+void PackEdgeSmoothUniforms(int texW, int texH, float edgeThreshold, EdgeSmoothUniforms& out) noexcept;
 
 void PackCasSharpenUniforms(int srcX, int srcY, int srcW, int srcH,
                             int texW, int texH, bool flipY,

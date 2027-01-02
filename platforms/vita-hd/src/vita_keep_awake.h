@@ -5,8 +5,8 @@
  * sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT): the whole process stops with no crash dump (Melee HD's watchdog thread stops too).
  * An unattended run (a tester with vitacompanion, screen off) hits that after 15 s: that, not a vblank wait, was the "freeze after screen off".
  * The policy ticks (1 Hz, glue in pace.c) for: an explicit switch or a test run, a movie, the first pictures / boot loading, a shader compile.
- * It NEVER ticks on a fatal-error screen or while Settings is open, and never for an idle player in menus / pause / play: the console must
- * still dim and sleep for a person. */
+ * An offline match holds off auto-suspend for 10 minutes without input.  It NEVER ticks on a fatal-error screen or while Settings is open, and never for an idle player in menus or pause: the console must
+ * still sleep for a person. */
 #ifndef MELEE_HD_VITA_KEEP_AWAKE_H
 #define MELEE_HD_VITA_KEEP_AWAKE_H
 
@@ -23,9 +23,10 @@ typedef struct MeleeKeepAwakeState {
     uint64_t frames;       /* pictures presented so far (< 2: the first ones are still arriving) */
     int shader_compiling;  /* a shader is compiling */
     int online_active;     /* active online room / queue / spectate / LAN wait (already idle-capped by caller) */
+    int match_active;      /* an offline match is running, not paused (already idle-capped by caller) */
 } MeleeKeepAwakeState;
 
-typedef enum { MELEE_KA_NONE = 0, MELEE_KA_FLAG, MELEE_KA_MOVIE, MELEE_KA_BOOT_OR_COMPILE, MELEE_KA_ONLINE } MeleeKeepAwakeReason;
+typedef enum { MELEE_KA_NONE = 0, MELEE_KA_FLAG, MELEE_KA_MOVIE, MELEE_KA_BOOT_OR_COMPILE, MELEE_KA_ONLINE, MELEE_KA_MATCH } MeleeKeepAwakeReason;
 
 static inline MeleeKeepAwakeReason melee_keep_awake_reason(const MeleeKeepAwakeState* s)
 {
@@ -34,6 +35,7 @@ static inline MeleeKeepAwakeReason melee_keep_awake_reason(const MeleeKeepAwakeS
     if (s->in_movie) return MELEE_KA_MOVIE;
     if (s->compile_awake && !s->boot_stalled && (s->boot_loading || s->frames < 2u || s->shader_compiling)) return MELEE_KA_BOOT_OR_COMPILE;
     if (s->online_active) return MELEE_KA_ONLINE;
+    if (s->match_active) return MELEE_KA_MATCH;   /* (like online: the screen may still dim) */
     return MELEE_KA_NONE;
 }
 

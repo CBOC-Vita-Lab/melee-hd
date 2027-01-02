@@ -159,6 +159,7 @@ void Player_80031AD0(int slot);
 void Player_80031CB0(CharacterKind kind, u8 color);
 #ifdef TARGET_PC
 void Player_PcPrefetch(CharacterKind kind, u8 color);
+void Player_PcPrefetchKirbyCopy(CharacterKind kind, u8 color);
 #endif
 void Player_80031D2C(CharacterKind kind, u8 color);
 void Player_80031DA8(s32 param_1, s32 param_2);

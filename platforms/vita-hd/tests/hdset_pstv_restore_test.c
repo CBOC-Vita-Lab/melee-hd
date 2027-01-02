@@ -192,9 +192,19 @@ int main(void)
         melee_options_set(&o);
         hdset_begin();
 
-        /* Auto 60 default (MSAA 2x) -> blocked */
-        CHECK(hdset_get(HDS_PERF_MODE) == 0 && hdset_get(HDS_MSAA) == 1, "default is Auto 60 + MSAA 2x");
-        CHECK(hdset_edge_blocked_by_msaa(), "Auto 60 + MSAA 2x blocks Edge Smoothing");
+        /* Auto 60 default (scenes start at 4x) -> blocked */
+        CHECK(hdset_get(HDS_PERF_MODE) == 0 && hdset_get(HDS_MSAA) == 2, "default is Auto 60 starting at MSAA 4x");
+        CHECK(hdset_edge_blocked_by_msaa(), "Auto 60 + MSAA blocks Edge Smoothing");
+        hdset_set(HDS_MSAA, 1);
+        CHECK(hdset_get(HDS_MSAA) == 1 && hdset_edge_blocked_by_msaa(), "... 2x picked by the player is 2x, and blocks it too");
+        hdset_restore(HDS_MSAA);
+        CHECK(hdset_get(HDS_MSAA) == 2, "... and Restore Defaults gives the 4x start back");
+        setenv("MELEE_AUTO_4X", "0", 1);
+        CHECK(hdset_get(HDS_MSAA) == 1, "MELEE_AUTO_4X=0: Auto 60 is 2x, and says so");
+        unsetenv("MELEE_AUTO_4X");
+        melee_options_note_texture_pack(1);
+        CHECK(hdset_get(HDS_MSAA) == 1, "with an HD texture pack too");
+        melee_options_note_texture_pack(0);
 
         /* Auto 60 + MSAA 4x -> blocked */
         hdset_set(HDS_MSAA, 2);

@@ -169,7 +169,10 @@ Tex* TexCreateTarget(uint32_t id, int w, int h, bool r8) {
     const bool cpuRead = SurfaceNextCpuRead();
     const bool wantSwizzled = SurfaceWantsSwizzled(w, h, cpuRead);
     if (g_tex[id] && g_tex[id]->surf && g_tex[id]->surf->w == w && g_tex[id]->surf->h == h && g_tex[id]->surf->swizzled == wantSwizzled &&
-        g_tex[id]->surf->r8 == r8 && !(cpuRead && g_targetTiled[id])) return g_tex[id];
+        g_tex[id]->surf->r8 == r8 && !(cpuRead && g_targetTiled[id])) {
+        if (g_tex[id]->alphaOne) { g_tex[id]->gxm = g_tex[id]->surf->tex; g_tex[id]->alphaOne = false; }      // (TexReadAlphaOne was for the picture before)
+        return g_tex[id];
+    }
     Surface* s = new Surface();
     if (!SurfaceCreateEx(*s, w, h, cpuRead, false, cpuRead || !CopyNoClear(), r8)) { delete s; return nullptr; }
     TexFree(id);
@@ -187,6 +190,16 @@ Tex* TexCreateTarget(uint32_t id, int w, int h, bool r8) {
     g_targetTiled[id] = 0;
 #endif
     return t;
+}
+
+// A copy target drawn into directly for a copy whose only conversion is alpha = 1: its readers get the 1 from the texture's format. False: not with this surface.
+bool TexReadAlphaOne(Tex& t) {
+    if (!t.surf || t.surf->r8) return false;
+    SceGxmTexture tex = t.surf->tex;
+    if (sceGxmTextureSetFormat(&tex, SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1BGR) < 0) return false;
+    t.gxm = tex;
+    t.alphaOne = true;
+    return true;
 }
 
 Tex* TexSwapTarget(uint32_t id) {

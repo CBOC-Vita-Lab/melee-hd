@@ -1528,4 +1528,4 @@ void ShaderStats(uint32_t& compiled, uint32_t& fromCache, uint32_t& fromPack, ui
 } } // namespace vgx::gxm
 
 // the scene name for the miss log and the host harvest (the module table's host_ovl_enter calls it for every overlay, weakly)
-extern "C" void vgx_shaderdump_set_scene(const char* name) { vgx::shaderdump::SetScene(name); vgx::gxm::CoreSceneChanged(name); }
+extern "C" void vgx_shaderdump_set_scene(const char* name) { vgx::shaderdump::SetScene(name); }

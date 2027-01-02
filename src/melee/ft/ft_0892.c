@@ -8,6 +8,9 @@
 #include <melee/pl/pltrick.h>
 #include <sysdolphin/baselib/gobj.h>
 #include <sysdolphin/baselib/jobj.h>
+#ifdef TARGET_PC
+#include "pc/net.h" /* melee_game_fixes */
+#endif
 
 void lbBgFlash_80020E38(HSD_JObj*, Vec3*, f32, f32, f32);
 void lbBgFlash_80021410(IKState*);
@@ -129,7 +132,15 @@ void ft_800895E0(Fighter* fp, int arg1)
     union Struct2070 sp14;
     union Struct2070 spC;
 
-    val = *(union Struct2070*) &arg1;
+#ifdef TARGET_PC
+    /* Struct2070 keeps the GameCube's byte order, so reading a host int through it reverses the bytes: x2073, the move ID, came out as the
+     * top byte (mostly 0) instead of the low one. Online keeps that reading unless every console has the fix (1.0 to 1.3 do not): moves
+     * ask for the ID and its flags (bow, blasters, Samus's bombs, a dash attack on a shield). Damage staling goes by x2068, which was right. */
+    if (melee_game_fixes()) {
+        val.x2070_int = arg1;
+    } else
+#endif
+        val = *(union Struct2070*) &arg1;
     if (val.x0.x2073 == 0 || val.x0.x2073 != fp->x2070.x0.x2073) {
         fp->x2074.x2088 = plAttack_80037B08();
     }

@@ -48,6 +48,9 @@ ASAN_OPTIONS=detect_leaks=0 "$OUT/hdset_delay_test" || rc=1
 g++ -std=gnu++17 "${F[@]}" -c "$HERE/hdnet_lobby_test.cpp" -o "$OUT/hdnet_lobby_test.o" || exit 1
 g++ -fsanitize=address,undefined -o "$OUT/hdnet_lobby_test" "$OUT"/{hdnet_lobby_test,hdnet_core,hdnet_auth,hdnet_tx_udp,np_crypto,monocypher,log}.o -lpthread || exit 1
 ASAN_OPTIONS=detect_leaks=0 "$OUT/hdnet_lobby_test" || rc=1
+# The Wi-Fi link watch: a short drop is waited out in a match, not outside one.
+g++ -std=gnu++17 "${F[@]}" "$HERE/linkwatch_test.cpp" -o "$OUT/linkwatch_test" || exit 1
+"$OUT/linkwatch_test" || rc=1
 # v1.2 netcode core: auto-delay hysteresis & step-down without pad_idle, spike rejection, manual delay, LAN flood & 64-entry ban ring, time-sync.
 g++ -std=gnu++17 "${F[@]}" -c "$HERE/hdnet_v12_core_test.cpp" -o "$OUT/hdnet_v12_core_test.o" || exit 1
 g++ -fsanitize=address,undefined -o "$OUT/hdnet_v12_core_test" "$OUT"/{hdnet_v12_core_test,hdnet_core,hdnet_auth,hdnet_tx_udp,np_crypto,monocypher,log}.o -lpthread || exit 1

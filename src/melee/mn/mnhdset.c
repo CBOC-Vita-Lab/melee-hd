@@ -26,6 +26,7 @@
 #include <sysdolphin/baselib/state.h>
 #include <sysdolphin/baselib/pobj.h>
 #include <melee/gm/gm_1A36.h>
+#include <melee/gm/gm_1A3F.h>
 #include <melee/gm/gmpause.h>
 #include <melee/gm/gmscene.h>
 #include <melee/gm/gmvs.h>
@@ -512,7 +513,7 @@ static const Row rows_display[] = {
     { "WIDESCREEN", "Standard keeps Melee's 4:3 look. Wide fills the screen.", RK_CHOICE, HDS_WIDESCREEN, 0, 2, n_wide, false, false },
     { "CAMERA ZOOM", "How close the camera sits in a match. 100% is the default.", RK_CHOICE, HDS_CAMERA_ZOOM, 0, 10, n_zoom, false, false },
     { "EDGE SMOOTHING", "Smooths jagged edges. 0 is off, 10 is strongest.", RK_SCALE, HDS_EDGE, 0, 10, NULL, false, false },
-    { "ANTI-ALIASING", "Smooths edges. 2X is the default, 4X is heavier.", RK_CHOICE, HDS_MSAA, 0, 2, n_aa, true, false },
+    { "ANTI-ALIASING", "Smooths edges. 4X is the default, 2X is lighter.", RK_CHOICE, HDS_MSAA, 0, 2, n_aa, true, false },
     { "TEXTURE SHARPNESS", "Keeps floors and walls sharp at a slant.", RK_CHOICE, HDS_ANISO, 1, 2, n_aniso, true, false },
     { "FRAME-TIME DISPLAY", "Shows the frame rate and frame time.", RK_TOGGLE, HDS_FRAMETIME, 0, 1, n_onoff, false, false },
     { "APPLY & RESTART", "Saves display settings and restarts the game now.", RK_RESTART, -4, 0, 0, NULL, false, true },
@@ -523,12 +524,13 @@ static const Row rows_audio[] = {
     R_RESTORE,
 };
 static const Row rows_gameplay[] = {
-    { "UCF", "Tournament ruleset: fixes shield drop and dashback.", RK_TOGGLE, HDS_UCF, 0, 1, n_onoff, false, false },
+    { "UCF", "Universal Controller Fix: reliable dash backs and shield drops.", RK_TOGGLE, HDS_UCF, 0, 1, n_onoff, false, false },
     { "UNLOCK ALL", "Unlock all fighters, stages, modes & Event Matches.", RK_TOGGLE, HDS_UNLOCK_ALL, 0, 1, n_onoff, false, false },
     { "FROZEN STADIUM", "Pokemon Stadium stops changing shape.", RK_TOGGLE, HDS_FROZEN_STADIUM, 0, 1, n_onoff, false, false },
     { "RIGHT STICK IN 1P", "The right stick smashes in 1P modes, as it does in Vs.", RK_TOGGLE, HDS_CSTICK_1P, 0, 1, n_onoff, false, false },
     { "ONLINE DELAY", "Manual input delay for online matches. Auto adapts to ping.", RK_CHOICE, HDS_ONLINE_DELAY, 0, 6, n_delay, false, false },
     { "LOW-LAG QUEUE DRAIN", "Drains stale queued frames to minimize input latency.", RK_TOGGLE, HDS_LOW_LAG_DRAIN, 0, 1, n_onoff, false, false },
+    { "SHOW HITBOXES", "Training only: draws hitboxes and hurtboxes. Off at the next start.", RK_TOGGLE, HDS_TRAINING_BOXES, 0, 1, n_onoff, false, false },
     R_RESTORE,
 };
 static const Row rows_controls[] = {
@@ -594,12 +596,13 @@ static bool physUsableOnDevice(int ph, bool pstv)
 /* Restore Defaults never turns Unlock All off: it is a one-time choice about the save, not a page setting to undo. */
 static bool restoreSkips(int id) { return id == HDS_UNLOCK_ALL; }
 
+static bool in_match; /* the page is the pause-screen overlay of a running offline match */
 static bool rowAvailable(const Row* r)
 {
     if (r->kind == RK_RESTART) return hdset_needs_restart();
+    if (r->id == HDS_TRAINING_BOXES && !(in_match && gm_GetCurrentGameMode() == GM_TRAINING)) return false; /* listed on a Training pause only */
     return r->kind == RK_RESTORE || r->kind == RK_ACTION || (r->id >= 0 && hdset_available((HdSetId) r->id));
 }
-static bool in_match; /* the page is the pause-screen overlay of a running offline match */
 /* In a match the sim-side rows (everything under GAMEPLAY, and the widescreen camera) belong to the Options menu: changing them would change the sim. */
 static bool matchOnly(int id)
 {
@@ -1602,6 +1605,8 @@ static void pageFrame(u32 in, int port)
             note = note_buf;
         } else if (cr->restart || (cr->id == HDS_EDGE && !hdset_edge_live_ready() && !lowLatencyForcedOff(cr->id) && !edgeBlockedByMsaa(cr->id))) {
             note = "TAKES EFFECT AT THE NEXT START";
+        } else if (pages[page_sel].rows == rows_audio) {
+            note = "MUSIC AND EFFECTS BALANCE: OPTIONS > SOUND"; /* the game's own slider: no second one here */
         } else {
             note = NULL;
         }

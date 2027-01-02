@@ -151,6 +151,8 @@ public:
     // svcfix2: the slots this console exchanges direct heartbeats with right now (bit n = member n; an HTTP signal reports it to the service so a
     // started room whose peers all heartbeat each other need not be polled; a LOSS makes it ask the service at once). Default: ignored.
     virtual void SetDirectLinks(uint32_t mask) { (void)mask; }
+    // The network is back after a drop: forget the back-off and ask the service now.
+    virtual void PollNow() {}
     // svcfix2 item 8: the HOST's decision about a member the service holds back (a stranger who joined by code: SigMember::pending). Called once
     // per joiner from Poll(); true = accept (the service then lets both sides see each other's address), false = leave him waiting. The default
     // (no policy set) accepts: the console's lobby shows the name first, and a host who kicks him is gone before the address matters.

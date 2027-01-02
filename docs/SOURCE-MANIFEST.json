@@ -1,5 +1,5 @@
 {
- "date": "2026-12-29",
+ "date": "2027-01-02",
  "scope": "Source folders (src/, platforms/, vgx/, sdk-gx/, sdk/, extern/, host/); the packaged runtime is recorded in docs/RELEASE.json",
  "files": [
   {
@@ -2056,7 +2056,7 @@
   },
   {
    "path": "platforms/vita-hd/build-hd/hd-link.sh",
-   "sha256": "c6736dd0c51d2839c8533ae785060b37dae9dfce444c1973322e1245eb877ca9"
+   "sha256": "7a6b32c1b69498ec2e9d6dbed5573f12b72cb712669a76edc2b722e2f02b26b8"
   },
   {
    "path": "platforms/vita-hd/build-hd/make_art.py",
@@ -2096,7 +2096,7 @@
   },
   {
    "path": "platforms/vita-hd/docs/PACING.md",
-   "sha256": "61957fc5bca0a036e745c743ba9f4c5448e41cf3be5a712cc235dd47d18719f9"
+   "sha256": "fbe4710503562a4e0e2a3e90978de0a611c2ff14ac28260df99b758fe1ba1e56"
   },
   {
    "path": "platforms/vita-hd/game_compat/vita_compat.h",
@@ -2112,7 +2112,7 @@
   },
   {
    "path": "platforms/vita-hd/gxm/gxm_backend.h",
-   "sha256": "6ace3d820c53d6a0aa14d6b3345aa01018ae6f172ffc63bd076256ab9468ca08"
+   "sha256": "a9dc84b85fcd8a33179562f07d0b87653783977bae9fa04b06408ca7f6ee0707"
   },
   {
    "path": "platforms/vita-hd/gxm/gxm_copy.h",
@@ -2120,19 +2120,19 @@
   },
   {
    "path": "platforms/vita-hd/gxm/gxm_core.cpp",
-   "sha256": "5a0c13e7963b5713528a5a5f1f154468516724123644d7f28ddd28f88ee42a95"
+   "sha256": "893e7ce3e149b58f84c59bf7a636f1ab78a400f83037d717810077e027692082"
   },
   {
    "path": "platforms/vita-hd/gxm/gxm_draw.cpp",
-   "sha256": "f9171089af47d1486115608112bb8225e97c08f57fe2cb80b263eb790865db20"
+   "sha256": "fa5a735c11a6efa5233f16163ef97809e64c74b6d0ea3e3159814f83ec7d15b9"
   },
   {
    "path": "platforms/vita-hd/gxm/gxm_efb.cpp",
-   "sha256": "d0e5a1e09b23bdb0c1f5e1d626c4f9acfdb91849e9167609e86df5a5071ebbc5"
+   "sha256": "a0cbba9a3fbbc30a3f613c07292f21ad19fdc5e4450074a2ca1a3ac3509297f4"
   },
   {
    "path": "platforms/vita-hd/gxm/gxm_internal.h",
-   "sha256": "914829b82a9de7085400f76a105b93a5a1a3e60ce57a8ef55b61ef9445bd0e5e"
+   "sha256": "4b03040823184ac5f7e38290603488e59ae0ac76422db9fcad84e4e2585cff58"
   },
   {
    "path": "platforms/vita-hd/gxm/gxm_mem.cpp",
@@ -2140,15 +2140,15 @@
   },
   {
    "path": "platforms/vita-hd/gxm/gxm_msaa_policy.h",
-   "sha256": "a1530f8a4b7badad99041d02f5b2a7288d1152648be26769d8017ebef1872868"
+   "sha256": "42076afa0f048507d000a715c2cefe6a8b88e90051f56f3796e57e02e8a18b11"
   },
   {
    "path": "platforms/vita-hd/gxm/gxm_perf.cpp",
-   "sha256": "a5144e6a51018d12dbbb025a84b622a1d1be0dceb7ed41bff542bd84e106485e"
+   "sha256": "41fd82ba3a79d7940099af2f1a43536f696f7ec28187fb13d2a2b289d251e690"
   },
   {
    "path": "platforms/vita-hd/gxm/gxm_shader.cpp",
-   "sha256": "20cfb65ba6e5c95f55cefe260e130343e82e812b55412a6540bcd31e84f1d237"
+   "sha256": "d97ca4bac35063e7c485964315c5072ab930349cb60e2cdab6a50a26c3a815c1"
   },
   {
    "path": "platforms/vita-hd/gxm/gxm_sys.h",
@@ -2160,7 +2160,7 @@
   },
   {
    "path": "platforms/vita-hd/gxm/gxm_tex.cpp",
-   "sha256": "9a59755d4ac0c06d210fffc2e0de34da758f5de9ef8e76510dba2daf3f7adf19"
+   "sha256": "dbad15ed92693edfd6a1e50df1f4a0fac6736b28b6c8acd6164a04df1867086f"
   },
   {
    "path": "platforms/vita-hd/gxm/shaderc/glsl_shim.h",
@@ -2200,7 +2200,7 @@
   },
   {
    "path": "platforms/vita-hd/gxm/vgx_backend_gxm.cpp",
-   "sha256": "a688d286b0ec114c6bbe5a3f8dca51c8ac2567570affc251a44e344f50b836ce"
+   "sha256": "b454cd7f9639208ad39f3b83fd05256457b15f3a57972489df710fc88b16709c"
   },
   {
    "path": "platforms/vita-hd/gxm/vgx_swizzle_layout.h",
@@ -2212,11 +2212,11 @@
   },
   {
    "path": "platforms/vita-hd/gxm_extras/ml_gxm_postfx.cpp",
-   "sha256": "b68d45337b2c6e81ebacc662c7db4291118e6622fa434b889bdcedbbc3e0b60c"
+   "sha256": "297713879086d732510567bf7dca377fa23ff87236b209a38e015e414e8b13cd"
   },
   {
    "path": "platforms/vita-hd/gxm_extras/ml_gxm_postfx.h",
-   "sha256": "ae3cab75ebbd64249fbce6020713f5abc347fc54c756bda7c9dadce875dcd59f"
+   "sha256": "5f93eb08a7d0130285db05469c5d69abb59d4cf2f67433052cc27e759e71481d"
   },
   {
    "path": "platforms/vita-hd/livearea/README.txt",
@@ -2224,11 +2224,11 @@
   },
   {
    "path": "platforms/vita-hd/net/contract/online_client.h",
-   "sha256": "a327c7271a033ca7de66db52553ca44a113a944d68f7484c5bc09dcf6a25ef4b"
+   "sha256": "645616f864349bc49c4ee86f75e616ca1564737f94f996eecce812e8ed0797dc"
   },
   {
    "path": "platforms/vita-hd/net/hdnet.h",
-   "sha256": "cc74d86ad7b8ea8b51af0a28227761c5087d4b68dbde614af28bd505e35eddf2"
+   "sha256": "5840f8fc8e3781921498c8c97af51c08a97989d659d2302581a33b874c9c8348"
   },
   {
    "path": "platforms/vita-hd/net/hdnet_auth.cpp",
@@ -2236,11 +2236,11 @@
   },
   {
    "path": "platforms/vita-hd/net/hdnet_core.cpp",
-   "sha256": "0c5548587d1ebfef55bb670aab26a033fdb9f6ced0fd0b24b1ed4c555702acd1"
+   "sha256": "706cfbd8bb99f8b390eb4943d92c90bc7270632d9a727d35c0500f9a3135d350"
   },
   {
    "path": "platforms/vita-hd/net/hdnet_game.c",
-   "sha256": "4a8bd3eea13d48299814670186940d424075a10a0f71c3254ea9861d204e7e1b"
+   "sha256": "a728f517ba6140cccbca7b3a28678041f817befd2c66db3e1adfa7cc4db51248"
   },
   {
    "path": "platforms/vita-hd/net/hdnet_hub.cpp",
@@ -2284,11 +2284,11 @@
   },
   {
    "path": "platforms/vita-hd/net/hdsvc.cpp",
-   "sha256": "07fd66a96eb41c3a2f495e3aae072c25d5d8cdeb39e1aca128550540d9200e83"
+   "sha256": "2832b17e06b498a37d71643e7ae2a0c3ecae6e27099b4e662aef57420dae3aec"
   },
   {
    "path": "platforms/vita-hd/net/hdsvc.h",
-   "sha256": "6e7673c166ecf6361c91f792537dd9900ed602b927f509627af417779faf3c29"
+   "sha256": "4a9d11efaaf59fb95012469e3d96b6d6cd450c285d918ab61f716ed05fce7236"
   },
   {
    "path": "platforms/vita-hd/net/tests/gen_pads.py",
@@ -2308,7 +2308,7 @@
   },
   {
    "path": "platforms/vita-hd/net/tests/hdnet_lobby_test.cpp",
-   "sha256": "a3559f8a1eac4fb09fc8f260d48b4e815e18dbdb3ab39010d9b050def169cdf9"
+   "sha256": "2c77bf8cda8df9409041248d7dcde8c60cd43a7b821336afbda1870e1cd8a398"
   },
   {
    "path": "platforms/vita-hd/net/tests/hdnet_rules_test.c",
@@ -2331,16 +2331,24 @@
    "sha256": "da3e270971a0b3fea64045ce8a1c52f1c5950f6cbb2afac5bf8b061ee7eb34ba"
   },
   {
+   "path": "platforms/vita-hd/net/tests/hdsvc_friends_test.cpp",
+   "sha256": "0717060cadbfdc9867d94bb2d3ef4fb0b3b9dd55e897f8571d040dc890283dea"
+  },
+  {
    "path": "platforms/vita-hd/net/tests/hostile_text_test.cpp",
    "sha256": "8d58676548500c65d7481484fbf8327dc869da92b3fcd42bb9c227a824666edb"
   },
   {
+   "path": "platforms/vita-hd/net/tests/linkwatch_test.cpp",
+   "sha256": "b266e9b47ac4d20d0366f5dc0019daa54e3a00e4d0f184da764c165b7db4619f"
+  },
+  {
    "path": "platforms/vita-hd/net/tests/mnonline_gold_fix_test.c",
-   "sha256": "4f2391dd601cd04e1dba0ae89f1b7289294450ef166b1e2332e211e6ae6a6f2f"
+   "sha256": "fcc34ec48ab7c8615933fff085365ed2557a7b0a9400fa65135430840979e48d"
   },
   {
    "path": "platforms/vita-hd/net/tests/online_pair_test.cpp",
-   "sha256": "7ac4f62c30b3a8cc24c22fb46b4a7ad39e4434afb4936242f40c1a2345e172d9"
+   "sha256": "306478b3d84060232399e2023f65f601a0722a745fdd7b356dec12b0f353f09a"
   },
   {
    "path": "platforms/vita-hd/net/tests/pace_timesync_test.c",
@@ -2351,8 +2359,16 @@
    "sha256": "692217012c7031368d36ed5babb4d94fa82b2249d1b5d410f618508e926d0520"
   },
   {
+   "path": "platforms/vita-hd/net/tests/run_friends_tests.sh",
+   "sha256": "6e0aa177d1a28c5d14e92fc5689a3820f421aefbbd1fd31dad84190ecbd4180b"
+  },
+  {
    "path": "platforms/vita-hd/net/tests/run_host_netplay.sh",
    "sha256": "7dfda48f94625270c3ebdf48bec2bd4f8c3e85f74b1043463ace0722e6099a27"
+  },
+  {
+   "path": "platforms/vita-hd/net/tests/run_hub_test.sh",
+   "sha256": "d7eb2d5f59da285bb5b05e870cc000b22d79583da369a8d5d3669d8e20b5e84b"
   },
   {
    "path": "platforms/vita-hd/net/tests/run_online_netplay.sh",
@@ -2360,7 +2376,7 @@
   },
   {
    "path": "platforms/vita-hd/net/tests/run_pair_tests.sh",
-   "sha256": "dbb2db03a443098f8ac10b3b5371589ac2f049af1fdc4252757dca344d2c9f5e"
+   "sha256": "56d4d4241c9eb0f9bdad7bb0f3a702cfc632e873be555b32ac9efdd33578ec4c"
   },
   {
    "path": "platforms/vita-hd/net/tests/sis_encode_test.sh",
@@ -2467,6 +2483,10 @@
    "sha256": "af3c805be9b71ae8ef0d2f90848bb5d94933bda253f9c213d549e180d2d4cc07"
   },
   {
+   "path": "platforms/vita-hd/net/vlink/np_linkwatch.h",
+   "sha256": "cb0b21e0800577f2398cb773098d13ca861800b0b7796c740ee03b8c177029da"
+  },
+  {
    "path": "platforms/vita-hd/net/vlink/np_log.h",
    "sha256": "1744e281c79c0dedee6039f2b4fa1cd7fca28c3c84612715523d5128a33640ca"
   },
@@ -2488,7 +2508,7 @@
   },
   {
    "path": "platforms/vita-hd/net/vlink/online/np_fault.cpp",
-   "sha256": "2dfea92d1e62ae91c8099a6ab7b7c4fdac683dd89b1ada2168bc486892932ec2"
+   "sha256": "87edbbb688fce20581f3b4d908bc48cb81b48a3875c60c70d14647778a47e79d"
   },
   {
    "path": "platforms/vita-hd/net/vlink/online/np_fault.h",
@@ -2532,19 +2552,19 @@
   },
   {
    "path": "platforms/vita-hd/net/vlink/online/np_net.h",
-   "sha256": "b44e549924831f25e420430a5faa754de6c76708f58858d0640305e432c68a7e"
+   "sha256": "a110b9cb3a7e9ab4c850d0c710ccb3a7df402777943d7dfb5dd56c71c2d89555"
   },
   {
    "path": "platforms/vita-hd/net/vlink/online/np_online.cpp",
-   "sha256": "cdd95840bb4d0ea8686665f942f1d7a3eff29d388860b33d1f43470fc84bb087"
+   "sha256": "bc9d416101eee8a580a5c387f2779160535fea55a6f833d99220a6d359f1c066"
   },
   {
    "path": "platforms/vita-hd/net/vlink/online/np_online.h",
-   "sha256": "d64391b9116f0e7041496eeea21681ff5798ba1c204647a89921f10ec4482df1"
+   "sha256": "1fba6c218ec5e67c71a934bd0858b5ff818fb27e6fc6f3b060abbd8484226da0"
   },
   {
    "path": "platforms/vita-hd/net/vlink/online/np_online_api.h",
-   "sha256": "0fed4a3ccf5871a96a76de1e61999739fc6ebf89550ac0d35b1721464dd730bc"
+   "sha256": "900d384d55fe82e18f2c272602d32994c069833ca5920878197effa91d66fe56"
   },
   {
    "path": "platforms/vita-hd/net/vlink/online/np_peer.cpp",
@@ -2560,7 +2580,7 @@
   },
   {
    "path": "platforms/vita-hd/net/vlink/online/np_signal.h",
-   "sha256": "e645921f17b3e8425d9ded16c27a225ed8d4333e68cf61c08f07ef3593fdc8e1"
+   "sha256": "4975e241f0414608f653db4b8c061631703b8acc0a6cf482937d05442e73a56a"
   },
   {
    "path": "platforms/vita-hd/net/vlink/online/np_signal_fake.cpp",
@@ -2568,7 +2588,7 @@
   },
   {
    "path": "platforms/vita-hd/net/vlink/online/np_signal_http.cpp",
-   "sha256": "0019c8667b25a813924d08fd76ac573ee297699999611ab3156f2f20b441eeb5"
+   "sha256": "69f4671ce106c787cd7f8abb98ae3e62c70979e06058e67df0a52f24fb598f3c"
   },
   {
    "path": "platforms/vita-hd/net/vlink/online/np_signal_http.h",
@@ -2596,7 +2616,7 @@
   },
   {
    "path": "platforms/vita-hd/net/vlink/online/np_udp_vita.cpp",
-   "sha256": "f08c761712f792e419e0d1465dd661a221986938d78888c8888dd7853e9b8167"
+   "sha256": "5d22f9b227e1cc381d847fce7aaf10743bf64e8006dc9afe3ea732e6e04ccc6c"
   },
   {
    "path": "platforms/vita-hd/net/vlink/online/np_upnp.cpp",
@@ -2628,7 +2648,7 @@
   },
   {
    "path": "platforms/vita-hd/net/vlink/vlink_online.cpp",
-   "sha256": "b83c41db167ddb5a2abf2e14b063280f08a5d336c7183e7ffd411405be0442e2"
+   "sha256": "cfb9cbd95a13d627c455ae15f3e44a6af7e492134f6a740a46cc701ee89b4082"
   },
   {
    "path": "platforms/vita-hd/net/vlink/vlink_rx_ring.h",
@@ -2640,7 +2660,7 @@
   },
   {
    "path": "platforms/vita-hd/net/vlink/vlink_vita.cpp",
-   "sha256": "f8d9ac9ab624b9a9a420da358d1ef583865a0db08787cef9e93a01c8aea04466"
+   "sha256": "e150babea854b4676d2179e1f729a9525c84d0b2fe912e454408e84678498483"
   },
   {
    "path": "platforms/vita-hd/net/vlink/vlink_vita_bind.h",
@@ -2692,7 +2712,7 @@
   },
   {
    "path": "platforms/vita-hd/src/bootui_ctl.c",
-   "sha256": "a9d9f6056b00a0a25dc0de48b6a174a3a9d5f571c3c2a246f04eb4904a487759"
+   "sha256": "bf0f549cd8ec05cee08c0d1a708eb23f6969794e88566762a9aa48772cd86535"
   },
   {
    "path": "platforms/vita-hd/src/bootui_ctl.h",
@@ -2720,7 +2740,7 @@
   },
   {
    "path": "platforms/vita-hd/src/clocks.c",
-   "sha256": "81722c44c6858f7489670892278c23bc6c98ab7a514f837bb91dc236e8797f58"
+   "sha256": "3cae6ee54b35a5a57329016369f4d5f1b30b35a27da8e1901d3eb4a53a7080db"
   },
   {
    "path": "platforms/vita-hd/src/clocks.h",
@@ -2744,7 +2764,7 @@
   },
   {
    "path": "platforms/vita-hd/src/disc_cache.c",
-   "sha256": "594025411ae49bb3323b6bfb66b4e23aa5d1af5cb118b3f899e8ebca356c8078"
+   "sha256": "b002fba8ed67d5320f6354c005fcab472c715c63fedf8b6c23d7b58b1fd47847"
   },
   {
    "path": "platforms/vita-hd/src/dvd.c",
@@ -2932,7 +2952,7 @@
   },
   {
    "path": "platforms/vita-hd/src/hdset.c",
-   "sha256": "a29c1759c3be0f7cdf0d177b57115c9f42ac616f686f11b09f6233cf22e4bd6b"
+   "sha256": "5cd17e85348327725a5772f87743b78d0bce7910cf5818b799306ffeb85cf107"
   },
   {
    "path": "platforms/vita-hd/src/hdset_pad.c",
@@ -2972,11 +2992,11 @@
   },
   {
    "path": "platforms/vita-hd/src/launch_guard.c",
-   "sha256": "a3afe4fdd06d99cf04c6059f086f017afae00c805c6e968922196fbe89a1ee3b"
+   "sha256": "f7ad588eb556171ced1f2f7434952d34c00069c67b7ac4d41ed101ee95f58a3f"
   },
   {
    "path": "platforms/vita-hd/src/launch_guard.h",
-   "sha256": "9be49477a05663e12f53d2de0ef6b0e8dc0ebb978c78fa932c0ccfec93838077"
+   "sha256": "545143c5c26ee9645710b523b0c7b1405e848cc88f6d0f1b36b5a16378c96dee"
   },
   {
    "path": "platforms/vita-hd/src/main.c",
@@ -3000,7 +3020,7 @@
   },
   {
    "path": "platforms/vita-hd/src/menu_cadence.h",
-   "sha256": "c58e1ff05f3af938464a00a115c50800842589e17672fe571c1eb195485b2715"
+   "sha256": "3df16466556af6f401898f3950aca024eed099556036fb490cac13ff384f656d"
   },
   {
    "path": "platforms/vita-hd/src/opening_audio.c",
@@ -3024,7 +3044,7 @@
   },
   {
    "path": "platforms/vita-hd/src/options.c",
-   "sha256": "e400c4e043a71d4894fb7620e1c85640a7da661d0d0b0d7824dd75479ea81122"
+   "sha256": "413f6fa1a8a26ad02ba0fc9717ba52b3cd48530b90aeea6d1449f9aef8997d7c"
   },
   {
    "path": "platforms/vita-hd/src/os.c",
@@ -3032,7 +3052,7 @@
   },
   {
    "path": "platforms/vita-hd/src/pace.c",
-   "sha256": "8619990cb730bd0bfb51013ec8327dbe98527ee2d2eca0c0d3e69dbd26667965"
+   "sha256": "904107fdc2a221c67f65180ec76e48a93f973b5334c7602d21761cc9a2221191"
   },
   {
    "path": "platforms/vita-hd/src/pad.c",
@@ -3180,7 +3200,7 @@
   },
   {
    "path": "platforms/vita-hd/src/vgx_host_gxm_hd.cpp",
-   "sha256": "3214d41aa023af4453d69c592e877e34bc86c495c53dc2fe111055182496e973"
+   "sha256": "4ad3e7cfce44bf85dae1a97635d4a24152937534a3465051a7147fc735e26839"
   },
   {
    "path": "platforms/vita-hd/src/vgx_host_vita_hd.cpp",
@@ -3228,7 +3248,7 @@
   },
   {
    "path": "platforms/vita-hd/src/vita_keep_awake.h",
-   "sha256": "b0d079f7220dcff04ca381b135dcc108d08a0c33ae46acdef7b0da1f0039643d"
+   "sha256": "1b19621e49a61b9382627dfb83e49255467f6618a8e5e6360e911182bce6677d"
   },
   {
    "path": "platforms/vita-hd/src/vita_lag_core.h",
@@ -3236,7 +3256,7 @@
   },
   {
    "path": "platforms/vita-hd/src/vita_log.c",
-   "sha256": "6539eafac2b2373bcfb5d82474e8682913fd57b62d2e1c0c963a3692df7dfa89"
+   "sha256": "38851a6adb7b506fbf52e0b1759604e2a2dfd26aa5562e59534eccc33225d633"
   },
   {
    "path": "platforms/vita-hd/src/vita_log.h",
@@ -3244,7 +3264,7 @@
   },
   {
    "path": "platforms/vita-hd/src/vita_options.h",
-   "sha256": "864c445fdf6bb3cf37deeda9c5675756ab3d9968543f2e4443db48f0a8eb2d3e"
+   "sha256": "acf157b8b774b1283feff7f76aa422f90e37535ae6fdf6bd40a44502ef65ce35"
   },
   {
    "path": "platforms/vita-hd/src/vita_pace.h",
@@ -3263,6 +3283,10 @@
    "sha256": "62b7568873227178ed8ce39eca61b7308072afecab11524606ee8d5dee5f8dc9"
   },
   {
+   "path": "platforms/vita-hd/src/vita_power_flags.h",
+   "sha256": "3ef0a6d5df2d86fb90afa56d055e2c7a4012e396971de61a990bdc477da529ce"
+  },
+  {
    "path": "platforms/vita-hd/src/vita_read3.h",
    "sha256": "f4bd8c86144cb580cacfd59c3ef82c8e7b3b3445dceb6c1edb4d6f5989c3dd71"
   },
@@ -3271,8 +3295,16 @@
    "sha256": "037ad2631f000839d17491206390cc87011e471256a776b92c1796cce7fb70de"
   },
   {
+   "path": "platforms/vita-hd/src/vita_run_end.h",
+   "sha256": "b96010c04f56fe7cfe30589e022780d69e0a12af3dd9f62d44124b3917a0d3f8"
+  },
+  {
    "path": "platforms/vita-hd/src/vita_safe_replace.h",
    "sha256": "c81d7a22ce2499c1369ef53045a08e38cb94b2fcfab78f0973901e0bb45ceb84"
+  },
+  {
+   "path": "platforms/vita-hd/src/vita_suspend_watch.h",
+   "sha256": "a24324b7206a7a31c39a91b123edec356209fbdc5c831d9d98e3389f57a3826c"
   },
   {
    "path": "platforms/vita-hd/src/vita_sync.h",
@@ -3300,7 +3332,7 @@
   },
   {
    "path": "platforms/vita-hd/tests/bootui_load_test.c",
-   "sha256": "609ac875c6e69f57301cff62134cb01cf7c11c30a70a10c6ad02cba14a0bb409"
+   "sha256": "75374c0404da5e5cb8b14214e19938f07327ed7dde32ae72d211bb0f87f31cd5"
   },
   {
    "path": "platforms/vita-hd/tests/card_fault_test.c",
@@ -3328,7 +3360,7 @@
   },
   {
    "path": "platforms/vita-hd/tests/hdset_pstv_restore_test.c",
-   "sha256": "b4e74c92123c6c7f233ccb8efde7f38c7f35ac96100455ad215caf92264a1695"
+   "sha256": "3d822679048e942ce155763cae20eaf589901f2d0a49ed366f0d559ad05222b2"
   },
   {
    "path": "platforms/vita-hd/tests/host_kernel.cpp",
@@ -3336,7 +3368,7 @@
   },
   {
    "path": "platforms/vita-hd/tests/keep_awake_test.c",
-   "sha256": "40522a5ad5ef89f9651d430cc18a372d3213420d1e6eac1be8f8613afe262977"
+   "sha256": "fbe0a276b0a4547b014dec9e22be4db258319efa91fb832d789774a8684abbeb"
   },
   {
    "path": "platforms/vita-hd/tests/kubridge_guard_test.cpp",
@@ -3348,11 +3380,11 @@
   },
   {
    "path": "platforms/vita-hd/tests/launch_guard_test.c",
-   "sha256": "62b5f9b7da8fd46bc1aa687c9a5a88fc51a0e7fdb7407ec517d6eb584597f378"
+   "sha256": "fb0235586f63c3449ffd52c0ab88b73b3d1102c51a14939683c4d2571946d11e"
   },
   {
    "path": "platforms/vita-hd/tests/log_test.c",
-   "sha256": "6587e7b3ec4efc8f188157bf685ffec683fc23471931df4682e5532b16adfd90"
+   "sha256": "57de90b1743134b7ac241e2da2b124ffbec1b7f9dbc47ba5340ae536644f4414"
   },
   {
    "path": "platforms/vita-hd/tests/mem_ring_test.cpp",
@@ -3364,7 +3396,11 @@
   },
   {
    "path": "platforms/vita-hd/tests/menu_cadence_test.c",
-   "sha256": "6eaed947156b568685a6f5b56baddcddbbf3b2cf5ec6b3606890c3b5ad201a5d"
+   "sha256": "48b221ad8b7a592d356e6dc0aa0819e3bfb2f47af6c5c6ef458b798173c6a77d"
+  },
+  {
+   "path": "platforms/vita-hd/tests/msaa_policy_test.cpp",
+   "sha256": "897742ed31fb2fa77963e270972d59e610c042800c40326f7a1f8b0bcbf6be3a"
   },
   {
    "path": "platforms/vita-hd/tests/options_read_fail_test.c",
@@ -3372,7 +3408,7 @@
   },
   {
    "path": "platforms/vita-hd/tests/options_release_test.c",
-   "sha256": "5e33f7927dac1c6f86f33bd9b0e1273434fcc1b58aa0a8cd032f864d54ec6b8a"
+   "sha256": "4730315c3e93d2f36f70da916ddbdcda5fc74a993a39be34bff595b67693c6ed"
   },
   {
    "path": "platforms/vita-hd/tests/pace_test.c",
@@ -3384,11 +3420,23 @@
   },
   {
    "path": "platforms/vita-hd/tests/pad_runtime_test.c",
-   "sha256": "4a1a43189d759fc434645e4ed6c799158a57c9833d3bd8dd6dc9c984f4b72e02"
+   "sha256": "39b7aebc3b125a0676e841bd09588addbd2a0d4a87052e395932f980603d463d"
   },
   {
    "path": "platforms/vita-hd/tests/pad_stick_test.c",
    "sha256": "b5743bb1fd64eb6373ab45f13b6dd23dcb3f27057e2477544b9ed5e411a19875"
+  },
+  {
+   "path": "platforms/vita-hd/tests/power_flags_test.c",
+   "sha256": "f155fe8f3c9833475560951568af45cd200982e9533725a6568b9b8dd3ca73ea"
+  },
+  {
+   "path": "platforms/vita-hd/tests/power_net_test.c",
+   "sha256": "d350f7d0bc339d8851d9fca1de4e785c31d7318db296227ee340950ffb05374b"
+  },
+  {
+   "path": "platforms/vita-hd/tests/results_view_test.c",
+   "sha256": "7b8be70fc7480f6dcb10f0a58686a02cece49bcf38b4f171c6ab109bdab55f4a"
   },
   {
    "path": "platforms/vita-hd/tests/rumble_cmd_test.c",
@@ -3396,7 +3444,7 @@
   },
   {
    "path": "platforms/vita-hd/tests/run_tests.sh",
-   "sha256": "40508b32124ab0f1d12e1751a729dd40a66142f59534f1433668817ca40d33da"
+   "sha256": "f7c790c9e4b208ece1c4cf08ae7217c7ab54ddc076e737388550aa259c32c2dd"
   },
   {
    "path": "platforms/vita-hd/tests/safe_replace_test.c",
@@ -3468,7 +3516,7 @@
   },
   {
    "path": "platforms/vita-hd/tests/stubs/psp2/kernel/sysmem.h",
-   "sha256": "90fab7f12fd81652094d33670fdf8faab909840a1a13a952e6efccbf55e9b38b"
+   "sha256": "d2c4062ebaa779a691a4315322e0eb72daf44fe98e4d0f03864343820b1776a4"
   },
   {
    "path": "platforms/vita-hd/tests/stubs/psp2/kernel/threadmgr.h",
@@ -3535,16 +3583,36 @@
    "sha256": "d4156d19e488ef075e1237e7045a1dba08f55399dd5cc4ae804001d95fec37c7"
   },
   {
+   "path": "platforms/vita-hd/tests/suspend_watch_test.c",
+   "sha256": "d5319ed41c99bd693a13d7e052e2427a7fd2fef04966795426b2bc25c2eee700"
+  },
+  {
    "path": "platforms/vita-hd/tests/syntax_check.sh",
    "sha256": "2563b09bb1966612bb298a173fda6da90b048ff90035e5fb3bb7612443daf1d3"
+  },
+  {
+   "path": "platforms/vita-hd/tests/test_disc_views.py",
+   "sha256": "f22e1d8af22e271ecea94a8d2bc5e9201de44c61ad5fda15b4aae4e7a08b8ea8"
   },
   {
    "path": "platforms/vita-hd/tests/test_display_thread.py",
    "sha256": "47035c1eb92ba5dbeedd80c7fbc3eb0f24e2fa23f79b1cff1928514da2edefd0"
   },
   {
+   "path": "platforms/vita-hd/tests/test_flag_views.py",
+   "sha256": "b053c9f4773cf126d1c81721c6e550be671fc8a85d983c0b5715fc5a139dac19"
+  },
+  {
    "path": "platforms/vita-hd/tests/test_gxm_pack.py",
-   "sha256": "69d02f89262f8e15d7c6f5a0d8281caa8b25f8a6169eab13048c402929d4dc02"
+   "sha256": "d45a7668e405385d996c982e407ed186eb933ccbcef1cea90c8f172b9d4c7b63"
+  },
+  {
+   "path": "platforms/vita-hd/tests/test_online_stub.py",
+   "sha256": "5cb090929464353c4e5f3a3cab97333a3bf5a96caee8e9444f3aeddb424e1290"
+  },
+  {
+   "path": "platforms/vita-hd/tests/test_queued_sfx.py",
+   "sha256": "1a2bc5fab32752b0654d3441993a1f728596c9da755dfc2a5c5f5497a7de2127"
   },
   {
    "path": "platforms/vita-hd/tests/title_art_fixture.h",
@@ -3557,6 +3625,10 @@
   {
    "path": "platforms/vita-hd/tests/title_art_test.cpp",
    "sha256": "9ce05502ec4b38fd193500aee174337060a9c51b68f4e7f90d363016334d18fd"
+  },
+  {
+   "path": "platforms/vita-hd/tests/ucf_test.c",
+   "sha256": "7f2f17dc352f022af1babcf28d12076cec5f5ab6ebb18d4a47646d6abf94f8bd"
   },
   {
    "path": "platforms/vita-hd/tests/v12_bugs_test.c",
@@ -3592,7 +3664,7 @@
   },
   {
    "path": "sdk-gx/include/gxglue.h",
-   "sha256": "8decf63f174ee6fd3aad6c16fe517e9c54adf3841b4b3e355d8e1a4c8b46da15"
+   "sha256": "e5884771ff7afad849befb325cde73c9d71e763b27ad1b165d63339ba7863991"
   },
   {
    "path": "sdk-gx/include/hsd_native.h",
@@ -3612,7 +3684,7 @@
   },
   {
    "path": "sdk-gx/port/gx_glue.cpp",
-   "sha256": "16f7006c289d63a9301da4a467c8530dbf3911a34aae2056a1b622603b75cdc0"
+   "sha256": "e28732a9a4a88223cad17c4e5335735951f87fcab1039a4f46e48ba526b0d908"
   },
   {
    "path": "sdk-gx/port/gx_prelude.h",
@@ -5064,7 +5136,7 @@
   },
   {
    "path": "src/melee/ft/ft_07C6.c",
-   "sha256": "4062ea1c7f969cf9214369754ef1dedafc749ec11ca8ad140d4267bcb13ad87f"
+   "sha256": "fdce6e72260bce8ea4ac68fca4e1d889a4d54efbb222bde8dc710f9e842b790d"
   },
   {
    "path": "src/melee/ft/ft_07C6.h",
@@ -5112,7 +5184,7 @@
   },
   {
    "path": "src/melee/ft/ft_0892.c",
-   "sha256": "c8de566dd7f9c6971437efb5f610d9d242e2851679330aa8d20279f85361f0be"
+   "sha256": "23f1cf531c2516a3df3568dd7a65830ffdc6b42093df319a6f7cf9d5ea1aa918"
   },
   {
    "path": "src/melee/ft/ft_0892.h",
@@ -5360,11 +5432,11 @@
   },
   {
    "path": "src/melee/ft/ftdata.c",
-   "sha256": "14bd5b401f8c42e2b7f4da8facb3493385690a6fed3109f1fd318caf0974d861"
+   "sha256": "97dcc4470eef687e03b75b0701b75fcc2c1fc9d1427da12b7968e797ca53b661"
   },
   {
    "path": "src/melee/ft/ftdata.h",
-   "sha256": "5d8c6bbe3198f8c2e6964f1f3f3bde9c91c6dbc91187ed5a25813d529f3d572b"
+   "sha256": "25d6c164aaecc27fb7ebb8c4e4aceac48dec0ec2759b378c09a2f519b67ce415"
   },
   {
    "path": "src/melee/ft/ftdemo.c",
@@ -5384,7 +5456,7 @@
   },
   {
    "path": "src/melee/ft/ftdrawcommon.c",
-   "sha256": "80a3b345e9e6114ae8c43c9f4955efedab7bf3d35ad18970b8f8468822ad2c6d"
+   "sha256": "bd38f23d737e1edf6bc591719cde282cf0b8c3247000d4560018c5e715a3e74f"
   },
   {
    "path": "src/melee/ft/ftdrawcommon.h",
@@ -5416,7 +5488,7 @@
   },
   {
    "path": "src/melee/ft/ftmaterial.c",
-   "sha256": "aae62353c9abae34acdb3ee608ce476820030cfd6799e942316fcd60e60f363d"
+   "sha256": "2ea1f5c4c5fa31951f2d4e9feb9befa89737e3fb0c04f7851c00cc5d11c80441"
   },
   {
    "path": "src/melee/ft/ftmaterial.h",
@@ -7284,7 +7356,7 @@
   },
   {
    "path": "src/melee/ft/kinds/ftKirby/ftkirby.c",
-   "sha256": "54ed79e466c7f22917f628237bb243ddee01a58bddd2c4c25e8c7f6d05cfc0af"
+   "sha256": "e1e64476a48829bc1067a75a824a45cb56ebb0737bd5af483cc529b4184c1953"
   },
   {
    "path": "src/melee/ft/kinds/ftKirby/ftkirby.h",
@@ -8644,11 +8716,11 @@
   },
   {
    "path": "src/melee/gm/gm_1601.c",
-   "sha256": "2c27b742d79f8802160967fc70faea1de98b7e3cd93513e803a40552387455f1"
+   "sha256": "365b7b85a22d9b36fbaea295eb26298e78cf7d3c2e07d85f810ae8801f557659"
   },
   {
    "path": "src/melee/gm/gm_1601.h",
-   "sha256": "7d9cbde79202c9acafac402e5e3fb59ecc1abd8a6cc94e75b384b301970434c8"
+   "sha256": "5ac2bb00437368278ff4d23a0bbdae828744591914b73befabdc103050b35d4e"
   },
   {
    "path": "src/melee/gm/gm_16A2.c",
@@ -8660,7 +8732,7 @@
   },
   {
    "path": "src/melee/gm/gm_16F1.c",
-   "sha256": "c12260cd6916ad75021cf821e3117419ab8a6cab63d810dde8ef52a6aa62830d"
+   "sha256": "8d2bb0d3d341b0439355834656743569a5895ef8f2b32780b8c658e2b61a82ed"
   },
   {
    "path": "src/melee/gm/gm_16F1.h",
@@ -8672,11 +8744,11 @@
   },
   {
    "path": "src/melee/gm/gm_1798.c",
-   "sha256": "0875f6bd3d815a76eb37bd92a5b4a6f00564a3e0f1137d4aa7b2202a263aabc6"
+   "sha256": "8bf84e4ae3a9f1a0cf52de58473af652dbd6df853a970b017c35bbab923bbfc6"
   },
   {
    "path": "src/melee/gm/gm_1798.h",
-   "sha256": "25d50f5232eabe80b6e41d615827d572df9a5e05168872749db8308be21fc192"
+   "sha256": "0c5031644a79390fdf517a6fb609fd6dc4bd40f7b6f01dd0e9b1f2f5b9e9afbc"
   },
   {
    "path": "src/melee/gm/gm_17AD.c",
@@ -9072,7 +9144,7 @@
   },
   {
    "path": "src/melee/gm/gmprewarm.c",
-   "sha256": "4bdd8b27b2cf847b8601cfc3c9bb2c3035a3e4ee7674224d548848785434b31b"
+   "sha256": "462b20d5f216d43dc470836d0865cac52c09d67e8b3d6487cee8b090ef0ab54a"
   },
   {
    "path": "src/melee/gm/gmprewarm.h",
@@ -9148,7 +9220,7 @@
   },
   {
    "path": "src/melee/gm/gmscene.c",
-   "sha256": "f8a77d698bb18c355a46af07b0c60bd9b36c75088632b4b442861a2e8e27118a"
+   "sha256": "3944fef4fa8c3feb8f8edb9a9283e8c40c810fb74072073945d06de25e21414f"
   },
   {
    "path": "src/melee/gm/gmscene.h",
@@ -9252,7 +9324,7 @@
   },
   {
    "path": "src/melee/gm/gmtoulib.c",
-   "sha256": "e6a8707019b789f8ae39dc6aa42104934eb511c677a59547c89979471e38d285"
+   "sha256": "3ddc6d7964fd8b0123e0f3c92321219379d66f1c7d137732a5837e65202c73e8"
   },
   {
    "path": "src/melee/gm/gmtoulib.h",
@@ -9300,7 +9372,7 @@
   },
   {
    "path": "src/melee/gm/gmvs.c",
-   "sha256": "9adb06bee77dfd26830f7d4e29c23a10277e8bad19730d29479c946c2ddfdc97"
+   "sha256": "8e72c585fd629e8f7b68c6e195f97c5c19651b350552c3abbf9a91ee856fe03e"
   },
   {
    "path": "src/melee/gm/gmvs.h",
@@ -9504,7 +9576,7 @@
   },
   {
    "path": "src/melee/gr/gricemt.c",
-   "sha256": "592527dfa4d86e9f619ccf4808b6273203ae13fcc8b315253e90fb65240a4f0c"
+   "sha256": "52f2c7354563ae6a2601cb682d483fce1f868fa63f87ae188d1f028bf2a2aa48"
   },
   {
    "path": "src/melee/gr/gricemt.h",
@@ -9632,7 +9704,7 @@
   },
   {
    "path": "src/melee/gr/grpstadium.c",
-   "sha256": "f5afed0a36de11d01a8d887610268bc45370e5dd32efb9a90ba40ec7f5877c56"
+   "sha256": "04d4657d691d07b6d2613d78ce1a67826cd69399207d4c2432917ddb442f571e"
   },
   {
    "path": "src/melee/gr/grpstadium.h",
@@ -10224,7 +10296,7 @@
   },
   {
    "path": "src/melee/it/itdraw.c",
-   "sha256": "f8da31b45ef0d11353bba98504d879df159e3c4fb58ba8bb994d0496699cceb5"
+   "sha256": "9c6e2ebea9819554907d0fed315fa05b9c80b0203ea9107b3ec604dafef097fc"
   },
   {
    "path": "src/melee/it/itdraw.h",
@@ -10300,7 +10372,7 @@
   },
   {
    "path": "src/melee/it/itzako.c",
-   "sha256": "5b39af8f0482dd716d5f77c086124b92506a4844bb5d62ec9ee2ed83f55964f8"
+   "sha256": "5a5371d7a8530aa2eff7d9789d1760d1b951446dec5ab24475c4917fe16b609a"
   },
   {
    "path": "src/melee/it/itzako.h",
@@ -11760,7 +11832,7 @@
   },
   {
    "path": "src/melee/lb/lbaudio_ax.c",
-   "sha256": "b3d3a045cacd16ddabfc6be8b96c2592822016ad7afd5441a86683f99147e5d3"
+   "sha256": "c4bfd71371db9be6468b2dcd56f8bbc6c50761bbe9442a08d9d795bd8ad2a2ae"
   },
   {
    "path": "src/melee/lb/lbaudio_ax.h",
@@ -11952,7 +12024,7 @@
   },
   {
    "path": "src/melee/mn/mncharsel.c",
-   "sha256": "12c93de38ecef3916a3e62388d6aaf5b72d8197058a0bd630e7485a69131b4aa"
+   "sha256": "316abc94efa79f865d3e171a65e26301f30682e99dc6b895c69a277404d2ffd5"
   },
   {
    "path": "src/melee/mn/mncharsel.h",
@@ -12024,7 +12096,7 @@
   },
   {
    "path": "src/melee/mn/mnhdset.c",
-   "sha256": "74cf606a171c32e704e11b90d6a85cff307eb23d8fee22edbfc6ce3d12b2e893"
+   "sha256": "9caa388a5fb57035673168601ba3b13994cf6b4e8bb833ca4cf15dd94ec96b7d"
   },
   {
    "path": "src/melee/mn/mnhdset.h",
@@ -12120,7 +12192,7 @@
   },
   {
    "path": "src/melee/mn/mnonlinehub.c",
-   "sha256": "82c2e79f80f35c437f904cad4d165077ac1413a26b8f8a34acbddd8bf21555d4"
+   "sha256": "77e859fe39fe751169d942dffec19c4e29f967f8ff6398502ce30ee0a7287e8b"
   },
   {
    "path": "src/melee/mn/mnonlinehub.h",
@@ -12228,11 +12300,11 @@
   },
   {
    "path": "src/melee/mn/online_client.h",
-   "sha256": "e3821c5bbae0d660ca089f9f1a30f1149f8ef914b543e01bf6020948ac0d3acf"
+   "sha256": "8c0b45f509d3515f649f344abe89f188b14ae73e09ad89b8c11fd0d3a44260cb"
   },
   {
    "path": "src/melee/mn/online_client_stub.c",
-   "sha256": "e166504b4ecf674933a0f4cf1e7bb2d6d1fec0cbb98ae7e641dc686340c371b3"
+   "sha256": "627acb304fdf2d586855f80bbf41512505df1c9265907933e4b1c5ce609710c9"
   },
   {
    "path": "src/melee/mn/online_namefilter.c",
@@ -12304,11 +12376,11 @@
   },
   {
    "path": "src/melee/pl/player.c",
-   "sha256": "53f4c614ebd8ea28c71673f8492f5ef71332e063ad33c6aee3437cbcbde4132d"
+   "sha256": "e30bbc09775773303d6d757eff755bfe01b87cd7bf048381acaf2431b5cd6a16"
   },
   {
    "path": "src/melee/pl/player.h",
-   "sha256": "6472315d159a3d34c29e6a56ec73a8dbd57769f0e092a0be1f93707a9195e551"
+   "sha256": "97a54d1c7c6bd279deae51b10f3d442a8020ec86de256cefe55ec89a4c16a60e"
   },
   {
    "path": "src/melee/pl/plbonus.c",
@@ -12340,7 +12412,7 @@
   },
   {
    "path": "src/melee/pl/pltrick.c",
-   "sha256": "fb362c88a172a8f77c3c7c3b315299d39bb417fa96629968a9affb8e6ed3aac8"
+   "sha256": "57afdfc6998376490bd0acd6f0d88089ca90f861848e44863e87a3d50319fa20"
   },
   {
    "path": "src/melee/pl/pltrick.h",
@@ -12580,7 +12652,7 @@
   },
   {
    "path": "src/pc/hdset.h",
-   "sha256": "87fdf14ba06af86b3925a5cf9e068d4a26f2e1983a3ebdaac9524c366ce2bb0c"
+   "sha256": "4e15d4473ba885e737f79e926f1146cf86ffffd600e03a19a2ac5334d8f7a439"
   },
   {
    "path": "src/pc/input_poll.c",
@@ -12724,11 +12796,11 @@
   },
   {
    "path": "src/pc/net.c",
-   "sha256": "7e6db663dc7239cab3b6c5c5e5fd21b767c3741340a5ec1cd316c8794d853f12"
+   "sha256": "4520bb50731c086f83d6eb010db664202976fb88a3fd92d9f8ee6fc3d93f43bf"
   },
   {
    "path": "src/pc/net.h",
-   "sha256": "0131c602f658b62c977cc6fcb88aa102e94c326ac325c6b352dbcc1b3f9fe34a"
+   "sha256": "b71a67541752fdcb9051696b7afd8958b33e48b464fdafc125b93696a0bb45ba"
   },
   {
    "path": "src/pc/net_chat.c",
@@ -12816,11 +12888,11 @@
   },
   {
    "path": "src/pc/net_sfx.c",
-   "sha256": "67da18c55936755df2b9e92a1372c518cd3beab42b54de1ca5b74004fecef0d5"
+   "sha256": "140e4bb909f80d494f9e93c4967e9a50309c964e0d1848f4f1aa9f2d1c771b65"
   },
   {
    "path": "src/pc/net_sfx.h",
-   "sha256": "c094279ba3c54c6557779c71ec14fa57ef9c3a59219593df745d7acd387a763f"
+   "sha256": "d70212bfb9c1bb7d0d7868320c3ea61a9e99d56dc7121ed34bb51bce10f309a1"
   },
   {
    "path": "src/pc/net_sim.c",
@@ -13448,7 +13520,7 @@
   },
   {
    "path": "src/sysdolphin/baselib/axdriver.c",
-   "sha256": "67ff5a1f040c161d509c3712679b2febe9c65d0c27afe59ff3876ceb8a8c8333"
+   "sha256": "c81d33b2fc5c7761a7636be8eb9e9ff3d66fc102be57ee79df3b546ccd95e049"
   },
   {
    "path": "src/sysdolphin/baselib/axdriver.h",
@@ -15940,7 +16012,7 @@
   },
   {
    "path": "vgx/vgx/src/vgx_draw.cpp",
-   "sha256": "c330678d2551e2bc0333dd68caaf09e86b7ba2cdcddf44eb939cae7528d6a70f"
+   "sha256": "bdc5cc51ac330c0d185f7664a17a6521f733f455c1880a119681d2a39e672920"
   },
   {
    "path": "vgx/vgx/src/vgx_draw_reject.h",
@@ -15968,11 +16040,11 @@
   },
   {
    "path": "vgx/vgx/src/vgx_fe_fast.h",
-   "sha256": "b2806c2d73dfd208e728ac8907fde5b11c9168f7eea2a546a9cb647ed2a008a5"
+   "sha256": "b23069cad42737589b91176cec031f266db462c678eebc146c8ecdcfc729c6d9"
   },
   {
    "path": "vgx/vgx/src/vgx_fe_fast.inc",
-   "sha256": "b6e62baa312fbc067420be52e4bea0f8198f8cab40be6847c00636288e97f465"
+   "sha256": "3453e917a859c86e4f599fd7f499dbfc1dd742d8e1835a91906cf8953b46ec5d"
   },
   {
    "path": "vgx/vgx/src/vgx_fe_hsdnpf.inc",
@@ -16128,7 +16200,7 @@
   },
   {
    "path": "vgx/vgx/src/vgx_hsdnative.cpp",
-   "sha256": "748936a245868ea33a0d2be0a98fd5e89911e4c79967c31ca1074311d994ecd6"
+   "sha256": "48655793a9ed05f4053bb0efcad4b7c8e262d3622bb901d59250d0b31c8c3533"
   },
   {
    "path": "vgx/vgx/src/vgx_hsrauto.h",

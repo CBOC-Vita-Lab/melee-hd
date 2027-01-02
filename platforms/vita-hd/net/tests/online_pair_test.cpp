@@ -30,12 +30,15 @@ struct Rec { Addr from, to; std::vector<uint8_t> b; };
 static std::vector<Rec> g_rec;
 struct MemUdp : Udp {
     Addr me; bool open = false;
+    /* what a Wi-Fi drop may leave behind: dead = every send and receive fails, deaf = sends go out, nothing comes in. Open() makes a good socket. */
+    bool dead = false, deaf = false; int opens = 0; unsigned errs = 0;
+    unsigned SendErrors() const override { return errs; }
     explicit MemUdp(uint32_t ip) : me(ip, 24505) {}
-    bool Open(uint16_t) override { open = true; return true; }
+    bool Open(uint16_t) override { open = true; dead = deaf = false; ++opens; g_net[me.ip].clear(); return true; }
     void Close() override { open = false; }
     bool IsOpen() const override { return open; }
-    int SendTo(const Addr& to, const void* d, size_t n) override { Dg g; g.from = me; g.b.assign((const uint8_t*)d, (const uint8_t*)d + n); g_net[to.ip].push_back(g); Rec r = {me, to, g.b}; g_rec.push_back(r); return int(n); }
-    int RecvFrom(Addr* f, void* b, size_t cap) override { std::deque<Dg>& q = g_net[me.ip]; if (q.empty()) return 0; Dg g = q.front(); q.pop_front(); size_t n = g.b.size() < cap ? g.b.size() : cap; memcpy(b, g.b.data(), n); *f = g.from; return int(n); }
+    int SendTo(const Addr& to, const void* d, size_t n) override { if (dead) { ++errs; return -1; } Dg g; g.from = me; g.b.assign((const uint8_t*)d, (const uint8_t*)d + n); g_net[to.ip].push_back(g); Rec r = {me, to, g.b}; g_rec.push_back(r); return int(n); }
+    int RecvFrom(Addr* f, void* b, size_t cap) override { if (dead) return -1; if (deaf) { g_net[me.ip].clear(); return 0; } std::deque<Dg>& q = g_net[me.ip]; if (q.empty()) return 0; Dg g = q.front(); q.pop_front(); size_t n = g.b.size() < cap ? g.b.size() : cap; memcpy(b, g.b.data(), n); *f = g.from; return int(n); }
     uint32_t LocalIp() override { return me.ip; }
     uint16_t LocalPort() override { return me.port; }
 };
@@ -119,6 +122,32 @@ static void TestKeys() {
     OnlineNet e, f; e.Start(Cfg(hub, 1), 0, "A"); Run({&e}, 200); OnlineInfo i; e.GetInfo(&i); f.Start(Cfg(hub, 2), i.invite, "B"); Run({&e, &f}, 15000);
     CHECK(e.GetPhase() == OnlineNet::FAILED && f.GetPhase() == OnlineNet::FAILED); e.GetInfo(&i); CHECK(strstr(i.error, "did not send the key") != 0);
     e.Stop(); f.Stop(); DestroySignalMemoryHub(hub);
+}
+
+/* A Wi-Fi drop the match waited out (OnNetworkBack): a socket that survived is left alone, a dead or deaf one is opened again, and the other console
+ * (which does nothing of the kind: any older version) keeps its link, its keys and its view of us. */
+static void TestWifiBack() {
+    SignalMemoryHub* hub = CreateSignalMemoryHub(45);
+    OnlineNet a, b;
+    OnlineConfig ca = Cfg(hub, 1); MemUdp* ua = (MemUdp*)ca.udp; OnlineConfig cb = Cfg(hub, 2); MemUdp* ub = (MemUdp*)cb.udp;
+    CHECK(a.Start(ca, 0, "A")); Run({&a}, 200);
+    OnlineInfo i; a.GetInfo(&i);
+    CHECK(b.Start(cb, i.invite, "B")); Run({&a, &b}, 12000);
+    CHECK(Linked(a) == 1 && Frame(a, b) && Frame(b, a));
+    const int opens = ua->opens, bopens = ub->opens;
+    uint8_t key[32]; memcpy(key, PeerTestAccess::DataKey(a.PeerAt(1)), 32);
+    for (int kind = 0; kind < 3; kind++) {                       /* 0 fine, 1 dead, 2 deaf */
+        const int before = ua->opens;
+        for (int t = 0; t < 10000; t += 10) { g_net.clear(); Run({&a, &b}, 10); }   /* ten seconds of nothing */
+        ua->dead = kind == 1; ua->deaf = kind == 2;
+        a.OnNetworkBack();
+        Run({&a, &b}, 5000);
+        CHECK(ua->opens == before + (kind ? 1 : 0));
+        CHECK(Frame(a, b) && Frame(b, a) && Linked(a) == 1 && Linked(b) == 1);
+        CHECK(!memcmp(key, PeerTestAccess::DataKey(a.PeerAt(1)), 32) && ub->opens == bopens);
+    }
+    CHECK(ua->opens == opens + 2);
+    a.Stop(); b.Stop(); DestroySignalMemoryHub(hub);
 }
 
 /* replay: the same pair, the same key, one side starting over again and again: no data key ever comes back, so nothing recorded is accepted again */
@@ -224,7 +253,7 @@ static int TestHttp(int port, const std::string& mode) {
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc == 4 && !strcmp(argv[1], "http")) { TestHttp(atoi(argv[2]), argv[3]); printf("online_pair_test http %s: %s\n", argv[3], fails ? "FAILED" : "passed"); return fails != 0; }
-    TestVip(); TestReplay(); TestKeys();
+    TestVip(); TestReplay(); TestKeys(); TestWifiBack();
     printf(fails ? "online_pair_test: %d FAILED\n" : "online_pair_test: all passed\n", fails);
     return fails != 0;
 }

@@ -28,6 +28,9 @@ extern "C" {
 #define HDNET_PHRASE_COUNT 16 /* net_chat.c ids 0..15 (4 D-pad groups x 4) */
 #define HDNET_TEXT_MAX 80
 #define HDNET_NAME_MAX 16 /* bytes incl. NUL */
+/* Gameplay fixes a match may use (melee_game_fixes). Each console adds its level to P_JOIN; the host puts the lowest of all into R_START. Both are extra
+ * trailing bytes that 1.0 to 1.3 neither send nor read, so any match with one of them is level 0. A later change to what a level fixes needs a new level. */
+#define HDNET_FIXES_LEVEL 1
 #define HDNET_PROTO 2 /* 2: launch-fix round (wider frame checksum, P_RELAY of a gone player's inputs, sessionless beacons) */
 
 /* Session state. */
@@ -131,6 +134,7 @@ const char* hdnet_end_text(void);    /* plain-English sentence for the end scree
 int hdnet_my_slot(void);             /* 0..3 players, 0x80|n spectator, -1 none */
 int hdnet_player_count(void);        /* players present in the room (lobby) or in the match */
 uint32_t hdnet_seed(void);
+int hdnet_fixes_level(void);         /* this match's agreed level; set with START, the same on every console until the next one */
 int hdnet_slot_active(int slot);     /* 1 while this player is in the match; the same answer on every console at the same frame */
 int32_t hdnet_frame(void);           /* lockstep frame about to be simulated, -1 before begin */
 

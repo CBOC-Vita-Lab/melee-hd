@@ -96,6 +96,10 @@ int melee_options_shield_jump_grab(void);   /* 0=Off (default), 1=Grab, 2=JC Gra
 /* The player's graphics options as vgx switches: setenv(..., overwrite 0). */
 void melee_options_gfx_env(void);
 int melee_options_effective_msaa(void);
+int melee_options_msaa_rules(void);   /* 0 fixed, 1 Auto 60, 2 Max Quality at 4x */
+int melee_options_auto_4x(void);      /* 1 = Auto 60 starts scenes at 4x */
+int melee_options_auto_4x_on(void);   /* ... unless config.txt or an HD texture pack says no */
+void melee_options_note_texture_pack(int on);
 void melee_options_apply(void);
 /* Effective disc RAM cache budget in MiB (honours cache_mb / MELEE_CACHE_MB from config.txt, clamped 0..64). */
 int melee_options_cache_mb(void);

@@ -3650,6 +3650,12 @@ static inline void ftKb_LoadHatParts(Fighter_GObj* gobj, int arg1,
     ftKb_SpecialN_800EF0E4(gobj, arg1, part_dobj_indices);
     ftKb_SpecialN_800EF35C(gobj, arg1, part_dobj_indices);
     ftKb_SpecialN_800EF438(gobj, hat);
+#ifdef TARGET_PC
+    /* The two calls the original makes here, lost in a decomp sync: without them a hat of this kind has no part visibility table and no
+     * face textures. This kind of hat's record starts with the parts table itself (not with KirbyHatStruct::desc); the texture list is at +8. */
+    ftParts_8007487C((FtPartsDesc*) hat, &fp->u.kb.hat.x24, fp->costume_id, &fp->u.kb.hat.x14, &fp->u.kb.hat.x1C);
+    ftAnim_80070200(fp, (ftData_x8_x8*) ((u8*) hat + 8), &fp->u.kb.x44, &fp->u.kb.hat.x14);
+#endif
 }
 
 void ftKb_SpecialN_800F0FC0(Fighter_GObj* gobj)

@@ -169,6 +169,9 @@ bool hdset_frametime_on(void)
 
 bool hdset_online(void) { return net_rules_enforced(); }
 
+static unsigned char s_training_boxes; /* not a saved option: off again at the next start */
+bool hdset_training_boxes(void) { return s_training_boxes != 0; }
+
 bool hdset_locked(HdSetId id)
 {
     return (id == HDS_UCF || id == HDS_WIDESCREEN || id == HDS_FROZEN_STADIUM || id == HDS_UNLOCK_ALL ||
@@ -178,16 +181,19 @@ bool hdset_locked(HdSetId id)
 
 static unsigned char effective_msaa(const MeleeOptions* o)
 {
-    return (o->performance_mode == 1 && !o->msaa_user) ? 2 : o->msaa;
+    if (o->msaa_user) return o->msaa;
+    if (o->performance_mode == 1 || (o->performance_mode == 0 && o->msaa == 1 && melee_options_auto_4x_on())) return 2; /* where each scene starts */
+    return o->msaa;
 }
 
 int hdset_get(HdSetId id)
 {
     const MeleeOptions* o = s_editing ? &s_edit : melee_options_get();
+    if (id == HDS_TRAINING_BOXES) return s_training_boxes;
     switch (id) {
     case HDS_WIDESCREEN: return o->widescreen;
     case HDS_EDGE: return o->edge_aa ? o->edge_str : 0;
-    case HDS_MSAA: return effective_msaa(o); /* what is used: Max Quality is 4x until the player picks a level */
+    case HDS_MSAA: return effective_msaa(o); /* what is used: 4x in Auto 60 and Max Quality until the player picks a level */
     case HDS_ANISO: return o->aniso < 1 ? 1 : o->aniso;
     case HDS_FRAMETIME: return o->show_fps;
     case HDS_REVERB: return o->reverb;
@@ -240,6 +246,10 @@ int hdset_get(HdSetId id)
 void hdset_set(HdSetId id, int v)
 {
     MeleeOptions prev;
+    if (id == HDS_TRAINING_BOXES) {
+        s_training_boxes = v != 0;
+        return;
+    }
     if (!s_editing) {
         s_edit = *melee_options_get();
         if (!s_dirty) s_flushed_delay = s_edit.net_delay;
@@ -309,11 +319,14 @@ void hdset_set(HdSetId id, int v)
     if (memcmp(&s_edit, &prev, sizeof(s_edit)) != 0) live_apply();
 }
 
-/* Restore Defaults for one row: the default value, and for multisampling also "not chosen by the player" (Max Quality's 4x applies again). */
+/* Restore Defaults for one row: the default value, and for multisampling also "not chosen by the player" (the mode's own 4x applies again). */
 void hdset_restore(HdSetId id)
 {
     hdset_set(id, hdset_default(id));
     if (id == HDS_MSAA && s_editing && s_edit.msaa_user) {
+        MeleeOptions d;
+        melee_options_defaults(&d);
+        s_edit.msaa = d.msaa;      /* (hdset_default gives the level in use, 4x) */
         s_edit.msaa_user = 0;
         live_apply();
     }
@@ -325,6 +338,7 @@ int hdset_default(HdSetId id)
     MeleeOptions save = s_edit;
     bool was_editing = s_editing;
     int v;
+    if (id == HDS_TRAINING_BOXES) return 0;
     melee_options_defaults(&d);
     s_edit = d;
     s_editing = true;

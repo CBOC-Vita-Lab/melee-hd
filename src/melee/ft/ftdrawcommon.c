@@ -16,6 +16,9 @@
 #include <stdlib.h>
 #include <dolphin/mtx.h>
 #include <melee/cm/camera.h>
+#include <melee/gm/gm_1798.h>
+#include <melee/gm/gm_1A3F.h>
+#include <melee/gm/types.h>
 #include <melee/lb/lb_00F9.h>
 #include <melee/lb/lb_0146.h>
 #include <melee/lb/lbcollision.h>
@@ -25,6 +28,7 @@
 #include <sysdolphin/baselib/gobj.h>
 #include <sysdolphin/baselib/state.h>
 #ifdef TARGET_PC
+#include "pc/hdset.h"
 #include "pc/net.h"
 #endif
 
@@ -183,7 +187,9 @@ void ftDrawCommon_800805C8(HSD_GObj* gobj, s32 arg1, bool arg2)
 
     fighter = GET_FIGHTER(gobj);
     do_invalidate = false;
-    if (fighter->x21FC_flag.x0.b6 != 0) {
+    if (fighter->x21FC_flag.x0.b6 != 0 ||
+        (hdset_training_boxes() && gm_GetCurrentGameMode() == GM_TRAINING))
+    {
         for (i = 0; i < ARRAY_SIZE(fighter->x914); i++) {
             if (lbColl_80009F54(&fighter->x914[i], arg1, fighter->x34_scale.y))
             {
@@ -559,6 +565,11 @@ void ftDrawCommon_80080E18(HSD_GObj* gobj, intptr_t arg1)
 {
     Fighter* fp = gobj->user_data;
 
+#ifdef TARGET_PC
+    if (gmResult_DrawCamera != NULL && gmResult_FighterOutOfView(gobj)) {
+        return;
+    }
+#endif
     if (!fp->is_sleeping && ftLib_UpdateScreenVisibility(gobj)) {
         switch (Camera_80031060()) {
         case 1:

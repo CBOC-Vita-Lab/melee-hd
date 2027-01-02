@@ -72,6 +72,7 @@ struct RelMsg {
 
 struct Peer {
     int begin_round = -1;
+    uint8_t fixes = 0;           /* host: the level this console joined with */
     bool present = false, spectator = false, gone = false, bye_rx = false, left_notified = false, reconnecting = false;
     char name[HDNET_NAME_MAX] = {};
     HdnetAddr addr = {0, 0};
@@ -167,6 +168,7 @@ struct Engine {
     uint32_t session = 0;
     uint32_t seed = 0;
     uint8_t round = 0;
+    uint8_t fixes = 0;     /* gameplay fixes level of the match (HDNET_FIXES_LEVEL) */
     bool host = false;
     bool spec = false;
     int me = -1;           /* slot (players) or spectator index */
@@ -439,6 +441,12 @@ void send_bye_burst(uint8_t reason) {
         E.tx->service();
         if (r < 2) hdnet_sleep_us(4000);
     }
+}
+
+/* ---- gameplay fixes level ---------------------------------------------------------------------------------------------- */
+uint8_t my_fixes() {
+    const char* e = HDNET_DEVENV("HDNET_FIXES"); /* tests: a console without the fixes */
+    return e ? (uint8_t)atoi(e) : (uint8_t)HDNET_FIXES_LEVEL;
 }
 
 /* ---- roster / start messages ------------------------------------------------------------------------------------------ */
@@ -856,12 +864,15 @@ void on_join(const HdnetAddr& from, const uint8_t* b, int n, uint64_t now) {
     memcpy(raw, b + HDR + 1, HDNET_NAME_MAX);
     raw[HDNET_NAME_MAX - 1] = 0;
     if (rd32(b + 8) != E.cfg.fingerprint || b[2] != HDNET_PROTO) { send_reject(from, HDNET_END_INCOMPATIBLE); return; }
+    const uint8_t level = n > HDR + 1 + HDNET_NAME_MAX ? b[HDR + 1 + HDNET_NAME_MAX] : 0; /* 1.0 to 1.3 send no such byte */
     Peer* have = peer_by_addr(from);
     if (have) { rel_flush(have, now); return; } /* a repeated JOIN */
     if (is_banned(from)) { send_reject(from, HDNET_END_REMOVED); return; }
     bool spectator = role == 1;
     if (!spectator && E.state != HDNET_HOSTING) { send_reject(from, HDNET_END_FULL); return; }
     if (E.state == HDNET_ENDED || E.state == HDNET_IDLE) return;
+    /* a spectator without the fixes cannot follow a match that already uses them */
+    if (spectator && E.state != HDNET_HOSTING && level < E.fixes) { send_reject(from, HDNET_END_INCOMPATIBLE); return; }
     /* LAN hardening: prevent a single non-loopback IP from occupying multiple slots via different UDP source ports.
      * Allow legitimate reconnect from the same IP (matching link key or stale >= 2 s) by replacing its slot in-place. */
     int same_ip_slot = -1;
@@ -876,6 +887,7 @@ void on_join(const HdnetAddr& from, const uint8_t* b, int n, uint64_t now) {
             reset_peer(same_ip);
             same_ip->present = true; same_ip->spectator = spectator; same_ip->joined = true;
             same_ip->addr = from;
+            same_ip->fixes = level;
             memcpy(same_ip->name, name, HDNET_NAME_MAX);
             same_ip->last_rx = now;
             hdnet_log("hdnet: %s %d reconnected from same IP (replaced slot in-place)", spectator ? "spectator" : "player", same_ip_slot & 0x7f);
@@ -899,6 +911,7 @@ void on_join(const HdnetAddr& from, const uint8_t* b, int n, uint64_t now) {
                 s[k++] = 1;
                 s[k++] = 1;
                 s[k++] = E.session_rules.match_flags;
+                s[k++] = E.fixes;
                 rel_send(same_ip, R_START, s, k);
             }
             return;
@@ -920,6 +933,7 @@ void on_join(const HdnetAddr& from, const uint8_t* b, int n, uint64_t now) {
     reset_peer(p);
     p->present = true; p->spectator = spectator; p->joined = true;
     p->addr = from;
+    p->fixes = level;
     memcpy(p->name, name, HDNET_NAME_MAX);
     p->last_rx = now;
     if (!spectator) E.nplayers++;
@@ -946,6 +960,7 @@ void on_join(const HdnetAddr& from, const uint8_t* b, int n, uint64_t now) {
         s[k++] = 1;
         s[k++] = 1;
         s[k++] = E.session_rules.match_flags;
+        s[k++] = E.fixes;
         rel_send(p, R_START, s, k);
     }
 }
@@ -1005,8 +1020,11 @@ void on_rel(Peer* p, int slot, const uint8_t* b, int n, uint64_t now) {
                 hdnet_rules_enforce_net(&E.session_rules);
                 E.has_session_rules = true;
             }
+            /* the host's decision; a 1.0 to 1.3 host sends none */
+            E.fixes = len >= 5 + 93 + 6 ? d[5 + 93 + 5] : 0;
+            if (E.fixes > my_fixes()) E.fixes = my_fixes();
             stream_reset();
-            hdnet_log("hdnet: START seed %08x players %d", E.seed, E.nplayers);
+            hdnet_log("hdnet: START seed %08x players %d, fixes %d", E.seed, E.nplayers, E.fixes);
             set_state(HDNET_READY);
             event(HDNET_EV_START, 0);
         }
@@ -1315,10 +1333,11 @@ void service(uint64_t now) {
         if (E.tx && E.tx->refused(E.host_addr)) { end_session(HDNET_END_PASSCODE); return; }
         if (now - E.pl[0].join_sent > 250000) {
             E.pl[0].join_sent = now;
-            uint8_t b[HDR + 1 + HDNET_NAME_MAX];
+            uint8_t b[HDR + 2 + HDNET_NAME_MAX];
             int n = put_hdr(b, P_JOIN, NULL);
             b[n++] = (uint8_t)((E.spec ? 1 : 0) | (E.want_slot >= 0 ? ((E.want_slot + 1) << 4) : 0)); /* low nibble role, high nibble preferred slot + 1 */
             memcpy(b + n, E.my_name, HDNET_NAME_MAX); n += HDNET_NAME_MAX;
+            b[n++] = my_fixes();
             if (E.tx) E.tx->send(E.host_addr, b, (size_t)n);
         }
         return;
@@ -1669,7 +1688,7 @@ void reset_peer(Peer* p) { new (p) Peer(); }
 void reset_session() {
     for (int i = 0; i < MAXP; i++) reset_peer(&E.pl[i]);
     for (int i = 0; i < MAXS; i++) reset_peer(&E.sp[i]);
-    E.me = -1; E.spec = false; E.host = false; E.nplayers = 0; E.seed = 0; E.session = 0; E.end_reason = 0; E.end_text[0] = 0;
+    E.me = -1; E.spec = false; E.host = false; E.nplayers = 0; E.seed = 0; E.fixes = 0; E.session = 0; E.end_reason = 0; E.end_text[0] = 0;
     E.bye_linger_until = 0;
     E.app_n = 0;
     stream_reset();
@@ -1794,6 +1813,9 @@ int hdnet_host_start(uint32_t seed) {
     if (n < 2) return -2;
     E.nplayers = n;
     E.seed = seed;
+    E.fixes = my_fixes(); /* the lowest level of everyone in the room */
+    for (int i = 0; i < MAXP; i++) if (!is_me_player(i) && E.pl[i].present && E.pl[i].fixes < E.fixes) E.fixes = E.pl[i].fixes;
+    for (int i = 0; i < MAXS; i++) if (E.sp[i].present && E.sp[i].fixes < E.fixes) E.fixes = E.sp[i].fixes;
     stream_reset();
     uint8_t s[RELMAX];
     E.round++;
@@ -1805,10 +1827,11 @@ int hdnet_host_start(uint32_t seed) {
     s[k++] = 1;
     s[k++] = 1;
     s[k++] = E.session_rules.match_flags;
+    s[k++] = E.fixes;
     rel_all(R_START, s, k, true);
     set_state(HDNET_READY);
     event(HDNET_EV_START, 0);
-    hdnet_log("hdnet: START sent (seed %08x, %d players)", seed, n);
+    hdnet_log("hdnet: START sent (seed %08x, %d players, fixes %d)", seed, n, E.fixes);
     pump();
     return 0;
 }
@@ -1915,6 +1938,7 @@ int hdnet_player_count(void) {
     return n;
 }
 uint32_t hdnet_seed(void) { return E.seed; }
+int hdnet_fixes_level(void) { return E.fixes; }
 /* Is a player still in the match, as the game may use it: the same answer on every console at the same frame. Judged on the frame before the one in work, whose
  * inputs every console has: whoever got past the last frame of a player who left knows that he left. (peer_info().present stays true for him.) */
 int hdnet_slot_active(int slot) {
@@ -2036,9 +2060,9 @@ size_t hdnet_report_json(char* buf, size_t cap) {
     };
     if (!append("{\"v\":1,\"proto\":%d,\"fp\":\"%s\",\"frame\":%d,\"delay\":%d,\"rtt\":%d,\"jitter\":%d,\"loss\":%d,"
                 "\"stalls\":%u,\"stall_ms\":%u,\"max_stall_ms\":%u,\"resent\":%u,\"desyncs\":%u,\"desync_frame\":%d,\"end\":%d,"
-                "\"players\":%d,\"delays\":[",
+                "\"players\":%d,\"fixes\":%d,\"delays\":[",
                 HDNET_PROTO, fp, s.frame, s.delay_frames, s.rtt_ms, s.jitter_ms, s.loss_permille, s.stalls, s.stall_ms,
-                s.max_stall_ms, s.resent, s.desyncs, E.desync_frame, E.end_reason, E.nplayers)) return 0;
+                s.max_stall_ms, s.resent, s.desyncs, E.desync_frame, E.end_reason, E.nplayers, E.fixes)) return 0;
     for (int i = 0; i < E.delay_hist_n; i++) {
         if (n + 40 >= cap) break;
         if (!append("%s[%d,%d]", i ? "," : "", E.delay_hist[i] >> 4, E.delay_hist[i] & 15)) return 0;

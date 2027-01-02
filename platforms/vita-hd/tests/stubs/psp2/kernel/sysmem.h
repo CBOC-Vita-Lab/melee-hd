@@ -9,6 +9,8 @@ SceUID sceKernelAllocMemBlock(const char*, int type, int size, void* opt);
 int sceKernelGetMemBlockBase(SceUID, void**);
 int sceKernelFreeMemBlock(SceUID);
 int sceKernelIsPSVitaTV(void);
+typedef struct SceKernelFreeMemorySizeInfo { int size; int size_user; int size_cdram; int size_phycont; } SceKernelFreeMemorySizeInfo;
+int sceKernelGetFreeMemorySize(SceKernelFreeMemorySizeInfo*);
 #ifdef __cplusplus
 }
 #endif
