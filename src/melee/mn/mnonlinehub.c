@@ -28,6 +28,7 @@
 #include "mntouch.h"
 #include "types.h"
 #include <dolphin/gx.h>
+#include <melee/gm/gm_1A36.h>
 #include <melee/gm/gmscene.h>
 #include <melee/gm/types.h>
 #include <melee/lb/lbarchive.h>
@@ -57,7 +58,7 @@
 
 enum { A_LEFT, A_CENTER, A_RIGHT, A_COUNT };
 #define POOL_L 120
-#define POOL_C 48
+#define POOL_C 56   /* the keyboard alone takes 48 */
 #define POOL_R 64
 #define MAX_PRIMS 320
 
@@ -90,6 +91,8 @@ static int nprim;
 static float ui_dx;     /* slide-in offset applied to content */
 static float ui_alpha = 1.0f;
 static u32 ui_frame;
+static bool ui_mute;     /* the screen under the keyboard runs, but draws nothing */
+static float ui_hole[4]; /* x y w h of the box on top (w 0: none): all text is drawn over all shapes, so the screen's own must stay out of it */
 
 static Slot* slots_of(int a) { return a == A_LEFT ? pool_l : a == A_CENTER ? pool_c : pool_r; }
 
@@ -118,7 +121,7 @@ static GXColor withAlpha(GXColor c)
 static Prim* newPrim(int kind)
 {
     Prim* p;
-    if (nprim >= MAX_PRIMS) {
+    if (ui_mute || nprim >= MAX_PRIMS) {
         return NULL;
     }
     p = &prims[nprim++];
@@ -276,15 +279,32 @@ static void slotInit(int a)
 
 static bool sameColor(GXColor a, GXColor b) { return a.r == b.r && a.g == b.g && a.b == b.b; }
 
+static float textW(const char* s, float scale);
+
 /* `y` is the top of the glyph cell (32 canvas px at scale 1). */
 static void ui_text(int align, float x, float y, float scale, GXColor col, const char* fmt, ...)
 {
     char buf[96], clean[96];
     va_list ap;
     Slot* s;
-    int n = cur[align]++;
+    int n;
     s16 sx, sy, ss;
 
+    if (ui_mute) {
+        return;
+    }
+    if (ui_hole[2] > 0.0f && y + 32.0f * scale > ui_hole[1] && y < ui_hole[1] + ui_hole[3]) {
+        float w;
+        va_start(ap, fmt);
+        vsnprintf(buf, sizeof buf, fmt, ap);
+        va_end(ap);
+        w = textW(buf, scale);
+        if (x + ui_dx + (align == A_LEFT ? w : align == A_CENTER ? w / 2 : 0.0f) > ui_hole[0] &&
+            x + ui_dx - (align == A_LEFT ? 0.0f : align == A_CENTER ? w / 2 : w) < ui_hole[0] + ui_hole[2]) {
+            return;
+        }
+    }
+    n = cur[align]++;
     if (n >= pool_n[align]) {
         return;
     }
@@ -340,7 +360,7 @@ static void uiEnd(void)
             }
         }
         if (cur[a] > high[a]) {
-            high[a] = cur[a];
+            high[a] = cur[a] < pool_n[a] ? cur[a] : pool_n[a];   /* (cur counts the texts that found no slot too) */
         }
     }
 }
@@ -726,9 +746,8 @@ static u32 in_flags;    /* this frame's MenuInput flags */
 /* what a keyboard answer is for */
 typedef enum KbWhy { K_NONE, K_NAME, K_ROOMNAME, K_JOINCODE, K_CALLCODE, K_CHAT, K_FRIENDADD, K_STATUS, K_RENAME } KbWhy;
 static KbWhy kb_why;
-static int kb_open_frames;
 /* what an oc_op() result is for */
-typedef enum WaitFor { W_NONE, W_REGISTER, W_CREATE, W_JOIN, W_QUICKROOM, W_FRIENDADD, W_INVITE, W_RENAME, W_DELETE, W_ROOMEDIT } WaitFor;
+typedef enum WaitFor { W_NONE, W_REGISTER, W_CREATE, W_JOIN, W_QUICKROOM, W_FRIENDADD, W_INVITE, W_RENAME, W_DELETE, W_ROOMEDIT, W_FRIENDOP } WaitFor;
 static WaitFor wait_for;
 static bool wait_just_opened;
 static bool wait_cancel_room;
@@ -736,7 +755,7 @@ static char wait_msg[40];
 
 /* dialog */
 extern void hdnet_game_concede(void) __attribute__((weak));
-typedef enum DlgAction { DA_NONE, DA_DELETE, DA_LEAVE, DA_FORFEIT, DA_REMOVE, DA_CREATE_INSTEAD, DA_DISCARD_NAME } DlgAction;
+typedef enum DlgAction { DA_NONE, DA_DELETE, DA_LEAVE, DA_FORFEIT, DA_REMOVE, DA_CREATE_INSTEAD, DA_DISCARD_NAME, DA_UNBLOCK } DlgAction;
 static struct {
     bool on, yesno, just_opened;
     char msg[3][64];
@@ -746,7 +765,7 @@ static struct {
 static bool update_modal_shown;
 
 /* toast */
-static struct { int t; char text[64]; char room[8]; } toast;
+static struct { int t; int age; bool missed; char text[64]; char room[8]; } toast;   /* missed: it came up while a keyboard or a box had the buttons */
 static bool prof_other; /* true when S_PROFILE is showing another player */
 static char prof_target[20]; /* connect code of the player being viewed when prof_other is true */
 
@@ -841,6 +860,7 @@ extern void hdsvc_rooms_poll(int mode, int region, bool open_only) __attribute__
 extern const char* hdsvc_board_code(int idx) __attribute__((weak));
 extern const char* hdsvc_match_id(void) __attribute__((weak));
 extern bool hdsvc_update_required(void) __attribute__((weak));
+extern int hdsvc_friend_added(char* name, int cap) __attribute__((weak));
 extern bool hdsvc_room_meta_get(int idx, char* state_out, size_t state_cap, char* ruleset_out, size_t ruleset_cap,
                                 char* host_code_out, size_t host_cap, int* rotation_out, bool* items_out, bool* full_out) __attribute__((weak));
 extern bool hdsvc_recent_meta_get(int idx, int64_t* last_ms_out, int* games_out, int* age_min_out, bool* is_friend_out) __attribute__((weak));
@@ -886,24 +906,21 @@ static void showUpdateRequiredModal(void)
     }
 }
 
-static void startKeyboard(KbWhy why, const char* title, const char* initial, int max_len)
-{
-    if (hd_ime_available != NULL && getenv("MELEE_OC_KEYBOARD") == NULL && hd_ime_available() == 0) {
-        kb_why = K_NONE;
-        sfxError();
-        notice("KEYBOARD NOT AVAILABLE");
-        return;
-    }
-    kb_why = why;
-    kb_open_frames = 0;
-    oc_keyboard_open(title, initial, max_len);
-}
+static void startKeyboard(KbWhy why, const char* title, const char* initial, int max_len);
 static void startWait(WaitFor w, const char* msg)
 {
     wait_for = w;
     wait_just_opened = true;
     if (w == W_JOIN || w == W_CREATE || w == W_QUICKROOM) wait_cancel_room = false;
     snprintf(wait_msg, sizeof wait_msg, "%s", msg);
+}
+
+static char last_add[24];    /* who the last friend request was for */
+static char friend_done[32]; /* said when the friend request being waited for worked */
+static void friendWait(const char* msg, const char* done)
+{
+    snprintf(friend_done, sizeof friend_done, "%s", done);
+    startWait(W_FRIENDOP, msg);
 }
 
 static void callBegin(const char* code);
@@ -1032,59 +1049,40 @@ static const char* friendRoomCode(const char* code)
     return NULL;
 }
 
-/* Accepts KIRA#482, KIRA-482, KIRA 482, KIRA # 482, or space-separated codes like ABCD EFGH. */
+/* The room a friend has invited this player to: the toast is gone after 5 seconds, the invite waits for minutes. */
+static const char* inviteRoom(const char* code)
+{
+    const OcFriends* f = oc_friends();
+    int i;
+    for (i = 0; f->state == OC_READY && i < f->invite_count; i++) if (!strcmp(f->invites[i].from_code, code) && f->invites[i].room[0]) return f->invites[i].room;
+    return NULL;
+}
+
+/* A connect code as typed -> "TAG#123": TAG is 2 to 6 letters or digits, then 3 or 4 digits (the service's own rule). Accepts KIRA#482, KIRA-482,
+ * KIRA 482 and KIRA # 482. Without a separator only letters followed by exactly 3 digits can be read one way: KIRA482, not ACE1234. */
 static bool normalizeConnectInput(const char* raw, char* out, size_t cap)
 {
-    char tmp[32];
-    size_t i, n = 0;
-    bool has_sep = false;
-    if (!raw || !raw[0] || cap < 8) return false;
-    for (i = 0; raw[i] && n + 1 < sizeof tmp; i++) {
-        char c = raw[i];
-        if (c >= 'a' && c <= 'z') c = (char) (c - 32);
-        if (c == '#' || c == '-') has_sep = true;
-        tmp[n++] = c;
+    char tag[12], num[8];
+    size_t t = 0, n = 0;
+    bool sep = false;
+    const char* p = raw;
+    if (!raw) return false;
+    while (*p == ' ') p++;
+    for (; isAlnumChar(*p) && t + 1 < sizeof tag; p++) tag[t++] = (char) (*p >= 'a' && *p <= 'z' ? *p - 32 : *p);
+    while (*p == ' ') { p++; sep = true; }
+    if (*p == '#' || *p == '-') { p++; sep = true; }
+    while (*p == ' ') p++;
+    if (sep) {
+        for (; *p >= '0' && *p <= '9' && n + 1 < sizeof num; p++) num[n++] = *p;
+        while (*p == ' ') p++;
+    } else {
+        while (n < t && tag[t - 1 - n] >= '0' && tag[t - 1 - n] <= '9') n++;
+        if (n != 3) return false;
+        memcpy(num, tag + t - n, n);
+        t -= n;
     }
-    tmp[n] = 0;
-    if (has_sep) {
-        size_t o = 0;
-        for (i = 0; tmp[i] && o + 1 < cap; i++) {
-            if (tmp[i] == ' ') continue;
-            out[o++] = tmp[i] == '-' ? '#' : tmp[i];
-        }
-        out[o] = 0;
-        return o >= 5 && strchr(out, '#') != NULL;
-    }
-    /* No explicit # or -: check for "TAG DIGITS" (e.g. "FALCO 482") vs space-separated code ("ABCD EFGH"). */
-    {
-        char* sp = strchr(tmp, ' ');
-        if (sp != NULL) {
-            char* p2 = sp;
-            bool all_digits = true;
-            size_t dlen = 0;
-            while (*p2 == ' ') p2++;
-            for (i = 0; p2[i]; i++) {
-                if (p2[i] == ' ') continue;
-                if (p2[i] < '0' || p2[i] > '9') { all_digits = false; break; }
-                dlen++;
-            }
-            if (all_digits && dlen >= 3 && dlen <= 4 && (size_t) (sp - tmp) >= 2 && (size_t) (sp - tmp) <= 6) {
-                size_t o = 0;
-                for (i = 0; tmp + i < sp && o + 1 < cap; i++) if (tmp[i] != ' ') out[o++] = tmp[i];
-                if (o + 1 < cap) out[o++] = '#';
-                for (i = 0; p2[i] && o + 1 < cap; i++) if (p2[i] != ' ') out[o++] = p2[i];
-                out[o] = 0;
-                return o >= 6;
-            }
-        }
-        /* Strip all spaces cleanly (e.g. "ABCD EFGH" -> "ABCDEFGH"). */
-        {
-            size_t o = 0;
-            for (i = 0; tmp[i] && o + 1 < cap; i++) if (tmp[i] != ' ') out[o++] = tmp[i];
-            out[o] = 0;
-            return o >= 4;
-        }
-    }
+    if (*p != 0 || t < 2 || t > 6 || n < 3 || n > 4) return false;
+    return snprintf(out, cap, "%.*s#%.*s", (int) t, tag, (int) n, num) < (int) cap;
 }
 
 static bool placeDirectCall(const char* code)
@@ -1109,6 +1107,19 @@ static void scrollFix(int* top, int sel, int vis, int n)
     if (*top > n - vis) *top = n - vis;
     if (*top < 0) *top = 0;
 }
+
+/* Lists of players are re-sorted and replaced by the polls. `shown` is the connect code of the row that was highlighted in the last picture: the cursor
+ * goes with that player, and a press for one who is no longer on screen does nothing. */
+static void keepPlayer(int* sel, const char* shown, const char* const* codes, int n, u32* in)
+{
+    int i;
+    if (!shown[0]) return;
+    for (i = 0; i < n; i++) {
+        if (!strcmp(codes[i], shown)) { *sel = i; return; }
+    }
+    *in &= ~(u32) (MenuInput_Confirm | MenuInput_YButton);
+}
+static char hub_shown[20], dir_shown[20], fr_shown[20];
 
 /* standard vertical menu */
 static void menuDraw(const MItem* it, int n, int sel, float x, float y, float w, float h, float gap)
@@ -1140,7 +1151,7 @@ static int hub_sel;
 static int hub_pane; /* 0 = main menu, 1 = live discovery (friends & open rooms) */
 static int hub_rsel;
 static int hub_status_t;
-static float cnt_online, cnt_inmatch, cnt_s_r, cnt_s_u, cnt_s_f, cnt_rooms;
+static float cnt_online, cnt_inmatch, cnt_searching, cnt_rooms;
 
 static void easeCount(float* v, int target)
 {
@@ -1251,6 +1262,12 @@ static void hubFrame(u32 in)
     r_total = fr_rows + rm_rows;
     if (!can_right) hub_pane = 0;
     if (hub_rsel >= r_total) hub_rsel = r_total > 0 ? r_total - 1 : 0;
+    if (hub_pane == 1) {
+        const char* codes[3];
+        for (i = 0; i < fr_rows && n_sorted_fr > 0; i++) codes[i] = fr->friends[sorted_fr[i]].code;
+        keepPlayer(&hub_rsel, hub_shown, codes, n_sorted_fr > 0 ? fr_rows : 0, &in);
+    }
+    hub_shown[0] = 0;
 
     for (i = 0; i < 8; i++) {
         bool local_ok = (i == 2 || i == 7);
@@ -1280,7 +1297,7 @@ static void hubFrame(u32 in)
     if (st->state == OC_READY && !maint && !upd_req && ac->registered) {
         int qall = st->searching_ranked + st->searching_unranked + st->searching_ffa;
         if (qall > 0) snprintf(it[0].info, sizeof it[0].info, "%d QUEUED", qall);
-        snprintf(it[1].info, sizeof it[1].info, "%d OPEN", st->rooms_open);
+        snprintf(it[1].info, sizeof it[1].info, "%d PUBLIC", st->rooms_public);
         if (st->searching_ranked > 0) { snprintf(it[4].info, sizeof it[4].info, "%d IN Q", st->searching_ranked); it[4].info_col = (GXColor) C_YELLOW; }
     }
     if (fr->state == OC_READY && !maint && !upd_req && ac->registered) {
@@ -1346,8 +1363,8 @@ static void hubFrame(u32 in)
         ui_text(A_LEFT, 224, 74, 0.36f, C_GREY, "UPDATE MELEE HD FOR ONLINE - LAN / NEARBY READY");
     } else if (st->state == OC_READY) {
         easeCount(&cnt_online, st->online); easeCount(&cnt_inmatch, st->in_match);
-        easeCount(&cnt_s_r, st->searching_ranked); easeCount(&cnt_s_u, st->searching_unranked);
-        easeCount(&cnt_s_f, st->searching_ffa); easeCount(&cnt_rooms, st->rooms_open);
+        easeCount(&cnt_searching, st->searching_ranked + st->searching_unranked + st->searching_ffa);
+        easeCount(&cnt_rooms, st->rooms_public);   /* rooms anyone can join: what the list shows (rooms_open also counts private and matchmade ones) */
         if (maint) {
             ui_disc(46, 80, 5, C_RED);
             ui_text(A_LEFT, 58, 73, 0.42f, C_RED, "MAINTENANCE");
@@ -1356,9 +1373,9 @@ static void hubFrame(u32 in)
             ui_disc(46, 80, 5, C_GREEN);
             ui_text(A_LEFT, 58, 73, 0.42f, C_ORANGE, "LIVE");
             ui_text(A_LEFT, 108, 74, 0.40f, C_WHITE, "%d ONLINE", (int) cnt_online);
-            ui_text(A_LEFT, 220, 74, 0.40f, C_CYAN, "%d IN MATCH", (int) cnt_inmatch);
-            ui_text(A_LEFT, 344, 74, 0.40f, C_GREEN, "%d OPEN ROOMS", (int) cnt_rooms);
-            ui_text(A_RIGHT, 598, 74, 0.40f, C_GOLD, "%d RANKED Q", (int) cnt_s_r);
+            ui_text(A_LEFT, 208, 74, 0.40f, C_GOLD, "%d SEARCHING", (int) cnt_searching);
+            ui_text(A_LEFT, 350, 74, 0.40f, C_CYAN, "%d IN MATCH", (int) cnt_inmatch);
+            ui_text(A_RIGHT, 598, 74, 0.40f, C_GREEN, "%d PUBLIC ROOM%s", (int) cnt_rooms, (int) cnt_rooms == 1 ? "" : "S");
         }
     } else if (svc_offline) {
         const char* err = oc_error();
@@ -1417,11 +1434,12 @@ static void hubFrame(u32 in)
                 float y = 128 + (float) i * 39;
                 bool s = hub_pane == 1 && hub_rsel == i;
                 bool joinable = fx->room[0] != 0;
+                if (s) snprintf(hub_shown, sizeof hub_shown, "%s", fx->code);
                 rowBar(308, y, 284, 34, s);
                 ui_disc(320, y + 17, 5, presenceColor(fx->presence));
                 ui_text(A_LEFT, 332, y + 3, 0.46f, s ? (GXColor) C_DARK : (GXColor) C_WHITE, "%.10s", fx->name);
                 ui_text(A_LEFT, 332, y + 19, 0.31f, s ? (GXColor) C_DARK : (joinable ? (GXColor) C_GREEN : presenceColor(fx->presence)),
-                        "%s", joinable ? "OPEN ROOM" : presenceText(fx->presence, fx->status));
+                        "%.32s", joinable ? "OPEN ROOM" : presenceText(fx->presence, fx->status));
                 if (joinable) {
                     ui_text(A_RIGHT, 584, y + 9, 0.42f, s ? (GXColor) C_DARK : (GXColor) C_GREEN, "JOIN");
                 } else if (fx->presence != OC_OFFLINE) {
@@ -1434,7 +1452,7 @@ static void hubFrame(u32 in)
 
         /* Bottom half: OPEN ROOMS */
         infoPanel(296, 258, 308, 154);
-        ui_text(A_LEFT, 310, 265, 0.40f, C_ORANGE, "OPEN ROOMS (%d)", rms->state == OC_READY ? rms->total : (st->state == OC_READY ? st->rooms_open : 0));
+        ui_text(A_LEFT, 310, 265, 0.40f, C_ORANGE, "OPEN ROOMS (%d)", rms->state == OC_READY ? rms->total : (st->state == OC_READY ? st->rooms_public : 0));
         ui_text(A_RIGHT, 594, 265, 0.34f, C_DIM, "%s: BROWSE ALL", vitaBtnName("X"));
         if (rms->state == OC_LOADING || rms->state == OC_IDLE) {
             spinner(450, 340, 14);
@@ -1513,7 +1531,7 @@ static void quickFrame(u32 in)
     if (st->state == OC_READY) {
         snprintf(it[0].info, sizeof it[0].info, "%d SEARCHING", st->searching_unranked);
         snprintf(it[1].info, sizeof it[1].info, "%d SEARCHING", st->searching_ffa);
-        snprintf(it[2].info, sizeof it[2].info, "%d ROOMS", st->rooms_open);
+        snprintf(it[2].info, sizeof it[2].info, "%d PUBLIC", st->rooms_public);
     }
     if (gameplayModsActive()) {
         for (i = 0; i < 3; i++) {
@@ -1954,8 +1972,8 @@ static void spectateEnter(void);
 static void lobbyFrame(u32 in)
 {
     const OcRoomView* rv = oc_room();
-    Prompt pr_host[] = { { "START", "BEGIN" }, { "L", "SETTINGS" }, { "X", "CHAT" }, { "Y", "MEMBER" }, { "B", "LEAVE" } };
-    Prompt pr_guest[] = { { "X", "CHAT" }, { "Y", "MEMBER" }, { "B", "LEAVE" } };
+    Prompt pr_host[] = { { "START", "BEGIN" }, { "L", "SETTINGS" }, { "R", "INVITE" }, { "X", "CHAT" }, { "Y", "MEMBER" }, { "B", "LEAVE" } };
+    Prompt pr_guest[] = { { "R", "INVITE" }, { "X", "CHAT" }, { "Y", "MEMBER" }, { "B", "LEAVE" } };
     Prompt pr_spec[] = { { "X", "CHAT" }, { "B", "LEAVE" } };
     bool spec = false;
     int i, n, pcnt = 0, scnt = 0;
@@ -2008,6 +2026,7 @@ static void lobbyFrame(u32 in)
         menuNav(&lobby_sel, rv->member_count, in);
         if (in & MenuInput_XButton) startKeyboard(K_CHAT, "CHAT", "", 80);
         else if ((in & MenuInput_LTrigger) && host) { cr_edit_req = true; go(S_CREATE); }
+        else if ((in & MenuInput_RTrigger) && !spec) go(S_FRIENDS);   /* INVITE TO MY ROOM is in their menu */
         else if ((in & MenuInput_YButton) && rv->member_count > 0 && lobby_sel >= 0 && lobby_sel < rv->member_count && !rv->members[lobby_sel].you && !spec) {
             lobby_menu = 1;
             lobby_msel = 0;
@@ -2096,7 +2115,7 @@ static void lobbyFrame(u32 in)
         if (spec) snprintf(fdesc, sizeof fdesc, "You are watching. %s opens the live match view.", vitaBtnName("Y"));
         else if (host) snprintf(fdesc, sizeof fdesc, "You are the host. %s begins. %s changes the room settings.", vitaBtnName("START"), vitaBtnName("L"));
         else snprintf(fdesc, sizeof fdesc, "Wait for the host to start. Pick your character after.");
-        chromeFooter(fdesc, spec ? pr_spec : host ? pr_host : pr_guest, spec ? 2 : host ? 5 : 3);
+        chromeFooter(fdesc, spec ? pr_spec : host ? pr_host : pr_guest, spec ? 2 : host ? 6 : 4);
     }
 }
 
@@ -2121,6 +2140,7 @@ static void directEnter(void)
     bool online_ok = ac->registered && !(st->state == OC_READY && st->maintenance) && st->state != OC_ERROR;
     dir_pane = 0;
     dir_csel = dir_ctop = 0;
+    dir_shown[0] = 0;
     dir_sel = online_ok ? 0 : 3; /* offline / maintenance: land directly on SAME WI-FI (LAN) */
     if (online_ok && (oc_friends()->state == OC_IDLE || oc_friends()->state == OC_ERROR)) {
         oc_friends_request();
@@ -2195,6 +2215,12 @@ static void directFrame(u32 in)
 
     if (!online_ok || n_contacts == 0) dir_pane = 0;
     if (dir_csel >= n_contacts && n_contacts > 0) dir_csel = n_contacts - 1;
+    if (dir_pane == 1) {
+        const char* codes[24];
+        for (i = 0; i < n_contacts; i++) codes[i] = contacts[i].code;
+        keepPlayer(&dir_csel, dir_shown, codes, n_contacts, &in);
+    }
+    dir_shown[0] = 0;
 
     for (i = 0; i < 5; i++) {
         bool local_ok = (i >= 3);
@@ -2265,6 +2291,7 @@ static void directFrame(u32 in)
             const QuickContact* c = &contacts[dir_ctop + i];
             float y = 116 + (float) i * 41;
             bool s = dir_pane == 1 && (dir_ctop + i == dir_csel);
+            if (s) snprintf(dir_shown, sizeof dir_shown, "%s", c->code);
             rowBar(332, y, 260, 36, s);
             ui_disc(344, y + 18, 5, c->is_recent ? (GXColor) C_CYAN : presenceColor(c->presence));
             ui_text(A_LEFT, 356, y + 4, 0.46f, s ? (GXColor) C_DARK : (GXColor) C_WHITE, "%.10s", c->name);
@@ -2308,6 +2335,7 @@ static void callFrame(u32 in)
     ui_text(A_CENTER, 320, 284, 0.4f, C_GREY, "WAITING FOR THEM TO ANSWER");
     if ((in & MenuInput_Back) || call_t > 60 * 45) {
         gmOnline_HubLaunch(HUB_LAUNCH_CALL, NULL); /* NULL = hang up */
+        if (oc_room()->state != OC_READY && oc_op() == OC_LOADING) wait_cancel_room = true; /* the call's room is still on its way: leave it when it comes */
         if (call_t > 60 * 45) notice("NO ANSWER");
         back();
         return;
@@ -2384,14 +2412,15 @@ static int fr_tab, fr_sel, fr_top, fr_menu, fr_msel;
 static int fr_menu_tab;
 static char fr_menu_code[20];
 static char fr_menu_name[16];
+static int fr_mact, fr_mrow; /* the menu action (FA_*) and row under the cursor in the last picture: the menu's rows change with the friend */
 static char fr_hint[48];
 
 enum {
     FA_JOIN = 1, FA_CALL, FA_INVITE, FA_PROFILE, FA_REMOVE, FA_BLOCK,
-    FA_ACCEPT, FA_DECLINE, FA_ADD
+    FA_ACCEPT, FA_DECLINE, FA_ADD, FA_UNBLOCK
 };
 
-static void friendsEnter(void) { fr_tab = 0; fr_sel = fr_top = 0; fr_menu = 0; fr_menu_code[0] = 0; fr_menu_name[0] = 0; oc_friends_request(); }
+static void friendsEnter(void) { fr_tab = 0; fr_sel = fr_top = 0; fr_menu = 0; fr_menu_code[0] = 0; fr_menu_name[0] = 0; fr_mact = 0; fr_shown[0] = 0; oc_friends_request(); }
 
 static GXColor presenceColor(int p)
 {
@@ -2414,22 +2443,31 @@ static const char* presenceText(int p, const char* status)
     }
 }
 
+/* The player on row `idx` (a raw index) of a friends tab. */
+static const OcFriend* friendAt(const OcFriends* f, int tab, int idx)
+{
+    return tab == 0 ? &f->friends[idx] : tab == 1 ? &f->requests[idx] : tab == 2 ? &f->recent[idx] : &f->blocked[idx];
+}
+
 static int buildFriendMenu(int tab, const OcFriend* fx, bool is_fr, int* acts, const char** labels)
 {
     int mn = 0;
     bool in_room = oc_room()->state == OC_READY;
-    if (tab == 1) {
+    if (tab == 3) {
+        acts[mn] = FA_UNBLOCK; labels[mn++] = "UNBLOCK";
+    } else if (tab == 1) {
         acts[mn] = FA_ACCEPT;  labels[mn++] = "ACCEPT";
         acts[mn] = FA_DECLINE; labels[mn++] = "DECLINE";
         acts[mn] = FA_BLOCK;   labels[mn++] = "BLOCK";
     } else if (tab == 2) {
-        acts[mn] = FA_CALL;    labels[mn++] = "CALL PLAYER";
+        if (!in_room) { acts[mn] = FA_CALL; labels[mn++] = "CALL PLAYER"; }
         if (!is_fr) { acts[mn] = FA_ADD; labels[mn++] = "ADD FRIEND"; }
         acts[mn] = FA_PROFILE; labels[mn++] = "PROFILE";
         acts[mn] = FA_BLOCK;   labels[mn++] = "BLOCK";
     } else {
-        if (fx->room[0]) { acts[mn] = FA_JOIN; labels[mn++] = "JOIN THEIR ROOM"; }
-        acts[mn] = FA_CALL;    labels[mn++] = "CALL FRIEND";
+        if (!in_room && inviteRoom(fx->code)) { acts[mn] = FA_JOIN; labels[mn++] = "ACCEPT INVITE"; }
+        else if (!in_room && fx->room[0]) { acts[mn] = FA_JOIN; labels[mn++] = "JOIN THEIR ROOM"; }
+        if (!in_room) { acts[mn] = FA_CALL; labels[mn++] = "CALL FRIEND"; }
         if (in_room) { acts[mn] = FA_INVITE; labels[mn++] = "INVITE TO MY ROOM"; }
         acts[mn] = FA_PROFILE; labels[mn++] = "PROFILE";
         acts[mn] = FA_REMOVE;  labels[mn++] = "REMOVE";
@@ -2441,7 +2479,7 @@ static int buildFriendMenu(int tab, const OcFriend* fx, bool is_fr, int* acts, c
 static void friendsFrame(u32 in)
 {
     const OcFriends* f = oc_friends();
-    static const char* const tabs[] = { "FRIENDS", "REQUESTS", "RECENT" };
+    static const char* const tabs[] = { "FRIENDS", "REQUESTS", "RECENT", "BLOCKED" };
     int sorted_idx[OC_MAX_FRIENDS];
     int n = 0, i, vis = 7;
     Prompt pr[] = { { "A", "OPTIONS" }, { "X", "ADD" }, { "Y", "STATUS" }, { "L/R", "TAB" }, { "B", "BACK" } };
@@ -2454,10 +2492,17 @@ static void friendsFrame(u32 in)
     if (f->state == OC_READY) {
         if (fr_tab == 0) { n = buildSortedFriends(f, sorted_idx, OC_MAX_FRIENDS); }
         else if (fr_tab == 1) { n = f->request_count; }
-        else { n = f->recent_count; }
+        else if (fr_tab == 2) { n = f->recent_count; }
+        else { n = f->blocked_count; }
     }
     if (fr_sel >= n && n > 0) fr_sel = n - 1;
     if (n == 0) { fr_sel = fr_top = 0; fr_menu = 0; fr_menu_code[0] = 0; fr_menu_name[0] = 0; }
+    if (!fr_menu && f->state == OC_READY) {
+        const char* codes[OC_MAX_BLOCKED > OC_MAX_FRIENDS ? OC_MAX_BLOCKED : OC_MAX_FRIENDS];
+        for (i = 0; i < n; i++) codes[i] = friendAt(f, fr_tab, fr_tab == 0 ? sorted_idx[i] : i)->code;
+        keepPlayer(&fr_sel, fr_shown, codes, n, &in);
+    }
+    fr_shown[0] = 0;
 
     /* C56: resolve open friend menu target by code (never by volatile sorted index). */
     if (fr_menu) {
@@ -2467,7 +2512,7 @@ static void friendsFrame(u32 in)
         } else {
             for (i = 0; i < n; i++) {
                 int ridx = fr_tab == 0 ? sorted_idx[i] : i;
-                const OcFriend* cand = fr_tab == 0 ? &f->friends[ridx] : fr_tab == 1 ? &f->requests[ridx] : &f->recent[ridx];
+                const OcFriend* cand = friendAt(f, fr_tab, ridx);
                 if (strcmp(cand->code, fr_menu_code) == 0) {
                     menu_fx = cand;
                     menu_raw = ridx;
@@ -2495,7 +2540,12 @@ static void friendsFrame(u32 in)
             if (!hdsvc_recent_meta_get || !hdsvc_recent_meta_get(raw_idx, &lms, &games, &age, &rec_is_fr)) rec_is_fr = isFriendCode(fx->code);
         }
         mn = buildFriendMenu(fr_tab, fx, rec_is_fr, acts, labels);
-        if (fr_msel >= mn) fr_msel = mn - 1;
+        if (fr_msel >= mn) { fr_msel = mn - 1; fr_mrow = fr_msel; }
+        if (fr_mact && fr_msel == fr_mrow && acts[fr_msel] != fr_mact) { /* another action took the cursor's row */
+            for (i = 0; i < mn && acts[i] != fr_mact; i++) {}
+            if (i < mn) fr_msel = i;
+            else in &= ~(u32) MenuInput_Confirm; /* it is gone: do not press what took its place */
+        }
         menuNav(&fr_msel, mn, in);
         if (in & MenuInput_Back) { fr_menu = 0; fr_menu_code[0] = 0; fr_menu_name[0] = 0; }
         else if (in & MenuInput_Confirm) {
@@ -2505,23 +2555,24 @@ static void friendsFrame(u32 in)
             fr_menu_name[0] = 0;
             sfxForward();
             switch (act) {
-            case FA_JOIN:    oc_room_join(fx->room, false); startWait(W_JOIN, "JOINING THEIR ROOM"); break;
+            case FA_JOIN:    oc_room_join(inviteRoom(fx->code) ? inviteRoom(fx->code) : fx->room, false); startWait(W_JOIN, "JOINING THEIR ROOM"); break;
             case FA_CALL:    placeDirectCall(fx->code); break;
             case FA_INVITE:  oc_friend_invite(fx->code); startWait(W_INVITE, "SENDING INVITE"); break;
             case FA_PROFILE: openPlayerProfile(fx->code); return;
             case FA_REMOVE:  dlgConfirm("REMOVE THIS FRIEND?", fx->name, DA_REMOVE, fx->code); break;
-            case FA_BLOCK:   oc_friend_block(fx->code); notice("PLAYER BLOCKED"); break;
-            case FA_ACCEPT:  oc_friend_accept(fx->code); notice("FRIEND REQUEST ACCEPTED"); break;
-            case FA_DECLINE: oc_friend_decline(fx->code); notice("REQUEST DECLINED"); break;
-            case FA_ADD:     oc_friend_add(fx->code); startWait(W_FRIENDADD, "SENDING THE REQUEST"); break;
+            case FA_BLOCK:   oc_friend_block(fx->code); friendWait("BLOCKING THE PLAYER", "PLAYER BLOCKED"); break;
+            case FA_ACCEPT:  oc_friend_accept(fx->code); friendWait("ACCEPTING THE REQUEST", "FRIEND REQUEST ACCEPTED"); break;
+            case FA_DECLINE: oc_friend_decline(fx->code); friendWait("DECLINING THE REQUEST", "REQUEST DECLINED"); break;
+            case FA_UNBLOCK: oc_friend_unblock(fx->code); friendWait("UNBLOCKING THE PLAYER", "PLAYER UNBLOCKED"); break;
+            case FA_ADD:     snprintf(last_add, sizeof last_add, "%s", fx->code); oc_friend_add(fx->code); startWait(W_FRIENDADD, "SENDING THE REQUEST"); break;
             default: break;
             }
         }
     } else if (!menu_vanished) {
         if (n > 0) { menuNav(&fr_sel, n, in); scrollFix(&fr_top, fr_sel, vis, n); }
-        if (in & MenuInput_RTrigger) { fr_tab = (fr_tab + 1) % 3; fr_sel = fr_top = 0; sfxMove(); }
-        if (in & MenuInput_LTrigger) { fr_tab = (fr_tab + 2) % 3; fr_sel = fr_top = 0; sfxMove(); }
-        if (in & MenuInput_XButton) startKeyboard(K_FRIENDADD, "FRIEND'S CONNECT CODE", "", 18);
+        if (in & MenuInput_RTrigger) { fr_tab = (fr_tab + 1) % 4; fr_sel = fr_top = 0; sfxMove(); }
+        if (in & MenuInput_LTrigger) { fr_tab = (fr_tab + 3) % 4; fr_sel = fr_top = 0; sfxMove(); }
+        if (in & MenuInput_XButton) startKeyboard(K_FRIENDADD, "FRIEND'S CODE", "", 18);
         else if (in & MenuInput_YButton) startKeyboard(K_STATUS, "YOUR STATUS", "", 40);
         else if (in & MenuInput_Back) back();
         else if ((in & MenuInput_Confirm) && f->state == OC_ERROR) {
@@ -2529,9 +2580,10 @@ static void friendsFrame(u32 in)
             oc_friends_request();
         } else if ((in & MenuInput_Confirm) && n > 0) {
             int raw_idx = fr_tab == 0 ? sorted_idx[fr_sel] : fr_sel;
-            const OcFriend* fx = fr_tab == 0 ? &f->friends[raw_idx] : fr_tab == 1 ? &f->requests[raw_idx] : &f->recent[raw_idx];
+            const OcFriend* fx = friendAt(f, fr_tab, raw_idx);
             fr_menu = 1;
             fr_msel = 0;
+            fr_mact = 0;
             fr_menu_tab = fr_tab;
             snprintf(fr_menu_code, sizeof fr_menu_code, "%s", fx->code);
             snprintf(fr_menu_name, sizeof fr_menu_name, "%s", fx->name);
@@ -2542,17 +2594,17 @@ static void friendsFrame(u32 in)
     }
 
     chromeHeader("FRIENDS", oc_account()->code);
-    for (i = 0; i < 3; i++) {
-        float x = SCR_L + (float) i * 140;
+    for (i = 0; i < 4; i++) {
+        float x = SCR_L + (float) i * 104;
         bool s = i == fr_tab;
-        mnTouch_Tab(x, 68, 132, 36, s);
-        ui_panel(x, 74, 132, 24, 8, s ? 0 : 1, s ? (GXColor) C_ORANGE : (GXColor) RGBA(0x08, 0x10, 0x38, 0xB8), RGBA(0x40, 0x58, 0xA0, 0xC0));
+        mnTouch_Tab(x, 68, 100, 36, s);
+        ui_panel(x, 74, 100, 24, 8, s ? 0 : 1, s ? (GXColor) C_ORANGE : (GXColor) RGBA(0x08, 0x10, 0x38, 0xB8), RGBA(0x40, 0x58, 0xA0, 0xC0));
         snprintf(hdr, sizeof hdr, "%s", tabs[i]);
         if (i == 1 && f->state == OC_READY && f->request_count) snprintf(hdr, sizeof hdr, "REQUESTS %d", f->request_count);
-        ui_text(A_CENTER, x + 66, 79, 0.42f, s ? (GXColor) C_INK : (GXColor) C_GOLD, "%s", hdr);
+        ui_text(A_CENTER, x + 50, 79, 0.40f, s ? (GXColor) C_INK : (GXColor) C_GOLD, "%s", hdr);
     }
     if (f->state == OC_READY && f->invite_count) {
-        ui_text(A_RIGHT, SCR_R, 80, 0.42f, C_YELLOW, "%d INVITE%s WAITING", f->invite_count, f->invite_count > 1 ? "S" : "");
+        ui_text(A_RIGHT, SCR_R, 80, 0.42f, C_YELLOW, "%d INVITE%s", f->invite_count, f->invite_count > 1 ? "S" : "");
     }
     infoPanel(SCR_L - 8, 104, SCR_W + 16, 312);
     if (f->state != OC_READY) {
@@ -2565,21 +2617,24 @@ static void friendsFrame(u32 in)
             ui_text(A_CENTER, 320, 294, 0.42f, C_GOLD, "PRESS %s TO RETRY", vitaBtnName("A"));
         } else spinner(320, 250, 20);
     } else if (n == 0) {
-        ui_text(A_CENTER, 320, 220, 0.6f, C_WHITE, fr_tab == 0 ? "NO FRIENDS YET" : fr_tab == 1 ? "NO REQUESTS" : "NOBODY RECENTLY");
-        ui_text(A_CENTER, 320, 250, 0.42f, C_GREY, "%s", fr_tab == 0 ? (snprintf(fr_hint, sizeof fr_hint, "PRESS %s TO ADD ONE BY CONNECT CODE.", vitaBtnName("X")), fr_hint) : "PLAY A MATCH AND THEY SHOW UP HERE.");
+        ui_text(A_CENTER, 320, 220, 0.6f, C_WHITE, fr_tab == 0 ? "NO FRIENDS YET" : fr_tab == 1 ? "NO REQUESTS" : fr_tab == 2 ? "NOBODY RECENTLY" : "NOBODY BLOCKED");
+        ui_text(A_CENTER, 320, 250, 0.42f, C_GREY, "%s", fr_tab == 0 ? (snprintf(fr_hint, sizeof fr_hint, "PRESS %s TO ADD ONE BY CONNECT CODE.", vitaBtnName("X")), fr_hint) : fr_tab == 1 ? "PLAYERS WHO ADD YOU SHOW UP HERE." : fr_tab == 2 ? "PLAY A MATCH AND THEY SHOW UP HERE." : "PLAYERS YOU BLOCK SHOW UP HERE.");
     } else {
         for (i = 0; i < vis && fr_top + i < n; i++) {
             int row = fr_top + i;
             int raw_idx = fr_tab == 0 ? sorted_idx[row] : row;
-            const OcFriend* fx = fr_tab == 0 ? &f->friends[raw_idx] : fr_tab == 1 ? &f->requests[raw_idx] : &f->recent[raw_idx];
+            const OcFriend* fx = friendAt(f, fr_tab, raw_idx);
             float y = 112 + (float) i * 42;
             bool s = row == fr_sel;
+            if (s) snprintf(fr_shown, sizeof fr_shown, "%s", fx->code);
             rowBar(SCR_L, y, SCR_W, 38, s);
-            ui_disc(SCR_L + 18, y + 19, 6, fr_tab == 0 ? presenceColor(fx->presence) : fr_tab == 2 ? (GXColor) C_CYAN : (GXColor) C_YELLOW);
+            ui_disc(SCR_L + 18, y + 19, 6, fr_tab == 0 ? presenceColor(fx->presence) : fr_tab == 2 ? (GXColor) C_CYAN : fr_tab == 3 ? (GXColor) C_DIM : (GXColor) C_YELLOW);
             ui_text(A_LEFT, SCR_L + 36, y + 3, 0.55f, s ? (GXColor) C_DARK : (GXColor) C_GOLD, "%.12s", fx->name);
             if (fr_tab == 0) {
                 ui_text(A_LEFT, SCR_L + 36, y + 22, 0.34f, s ? (GXColor) C_DARK : presenceColor(fx->presence), "%s", presenceText(fx->presence, fx->status));
-                if (fx->room[0]) {
+                if (inviteRoom(fx->code)) {
+                    ui_text(A_RIGHT, SCR_R - 14, y + 11, 0.44f, s ? (GXColor) C_DARK : (GXColor) C_YELLOW, "INVITED YOU");
+                } else if (fx->room[0]) {
                     ui_text(A_RIGHT, SCR_R - 14, y + 11, 0.44f, s ? (GXColor) C_DARK : (GXColor) C_GREEN, "JOINABLE");
                 } else if (fx->tier >= 0) {
                     char t[24]; tierText(t, sizeof t, fx->tier, 1);
@@ -2601,6 +2656,12 @@ static void friendsFrame(u32 in)
             }
         }
     }
+    if (f->state == OC_READY && fr_tab < 2 && f->sent_count > 0 && n < vis) {   /* requests nobody has answered yet */
+        char who[80] = "";
+        for (i = 0; i < f->sent_count && i < 4; i++) snprintf(who + strlen(who), sizeof who - strlen(who), "%s%.10s", i ? ", " : "", f->sent[i]);
+        if (f->sent_count > 4) snprintf(who + strlen(who), sizeof who - strlen(who), " +%d", f->sent_count - 4);
+        ui_text(A_CENTER, 320, 394, 0.38f, C_DIM, "WAITING FOR AN ANSWER: %s", who);
+    }
     if (fr_menu && menu_fx != NULL) {
         const OcFriend* fx = menu_fx;
         int raw_idx = menu_raw;
@@ -2614,6 +2675,9 @@ static void friendsFrame(u32 in)
             if (!hdsvc_recent_meta_get || !hdsvc_recent_meta_get(raw_idx, &lms, &games, &age, &rec_is_fr)) rec_is_fr = isFriendCode(fx->code);
         }
         mn = buildFriendMenu(fr_tab, fx, rec_is_fr, acts, labels);
+        if (fr_msel >= mn) fr_msel = mn - 1;
+        fr_mrow = fr_msel;
+        fr_mact = acts[fr_msel];
         infoPanel(340, my, 240, 44 + (float) mn * 34);
         ui_text(A_LEFT, 354, my + 10, 0.42f, C_ORANGE, "%.14s", fx->name);
         for (i = 0; i < mn; i++) {
@@ -3414,11 +3478,283 @@ static void drawWaiting(void)
     ui_text(A_CENTER, 320, 266, 0.36f, C_GREY, "PRESS %s TO CANCEL", vitaBtnName("B"));
 }
 
-static void drawKeyboardPlate(void)
+/* ---- the keyboard -------------------------------------------------------
+ * Text entry drawn and driven by the game itself, with the buttons or a finger. 1.2 and 1.3 depended on the console's system keyboard alone: it was not in
+ * the program, and the prompt waited for it for ever. The system keyboard is now an extra ("VITA KEYBOARD"); every way out of it leads back here. */
+extern int hd_ime_open(const char* title, const char* initial, int max_chars, int kind) __attribute__((weak));
+extern int hd_ime_poll(char* out, int cap) __attribute__((weak));
+
+typedef enum KbKind { KB_NAME, KB_CODE, KB_TEXT } KbKind;   /* a display name; a room or connect code (capitals only); free text */
+enum { KBF_CANCEL, KBF_SHIFT, KBF_SYMBOLS, KBF_SPACE, KBF_DELETE, KBF_DONE, KBF_COUNT };
+enum { KB_ROW_FN = 4, KB_ROW_SYSTEM = 5 };
+#define KB_X 10.0f
+#define KB_Y 142.0f
+#define KB_PITCH_X 62.0f
+#define KB_PITCH_Y 50.0f
+#define KB_KEY_W 58.0f
+#define KB_KEY_H 46.0f
+
+static struct {
+    KbKind kind;
+    char title[32], text[84];
+    int max, row, col, fn;
+    bool upper, auto_lower, symbols, just_opened;
+    bool sys, sys_abort;   /* the console's own keyboard is up; told to go away */
+    int sys_t;
+} kb;
+
+static const char* const kb_keys[2][4] = {
+    { "1234567890", "QWERTYUIOP", "ASDFGHJKL#", "ZXCVBNM.-_" },
+    { "1234567890", "!?.,:'\"-_/", "#@&%+=*()<", "[]>       " },
+};
+static const struct { const char* label; float x, w; } kb_fn[KBF_COUNT] = {
+    { "CANCEL", 10, 92 }, { "SHIFT", 106, 86 }, { "#+=", 196, 86 }, { "SPACE", 286, 146 }, { "DELETE", 436, 92 }, { "DONE", 532, 98 },
+};
+
+static bool kbAllows(char c)
 {
-    drawModalFrame(170, 190, 300, 100);
-    ui_text(A_CENTER, 320, 228, 0.5f, C_WHITE, "TYPE ON THE KEYBOARD");
-    ui_text(A_CENTER, 320, 256, 0.36f, C_GREY, "THE SYSTEM KEYBOARD IS OPEN");
+    if (isAlnumChar(c)) return true;
+    if (c == 0) return false;
+    switch (kb.kind) {
+    case KB_NAME: return strchr(" ._-", c) != NULL;
+    case KB_CODE: return strchr(" #-", c) != NULL;
+    default: return strchr(" '\",-.:#!?/+()*@%<>=[]&_", c) != NULL;   /* what the game's font draws (sanitize) */
+    }
+}
+static char kbKeyAt(int row, int col)
+{
+    char c = kb_keys[kb.symbols][row][col];
+    if (c == ' ' || !kbAllows(c)) return 0;
+    if (c >= 'A' && c <= 'Z' && !kb.upper) c = (char) (c + 32);
+    return c;
+}
+static bool kbFnEnabled(int f) { return f == KBF_SHIFT ? kb.kind != KB_CODE && !kb.symbols : f == KBF_SYMBOLS ? kb.kind == KB_TEXT : true; }
+static bool kbHasSystem(void) { return hd_ime_open != NULL && hd_ime_poll != NULL; }
+
+static void kbOpen(KbKind kind, const char* title, const char* initial, int max_len)
+{
+    memset(&kb, 0, sizeof kb);
+    kb.kind = kind;
+    kb.max = max_len < 1 ? 1 : max_len > (int) sizeof kb.text - 1 ? (int) sizeof kb.text - 1 : max_len;
+    snprintf(kb.title, sizeof kb.title, "%s", title);
+    snprintf(kb.text, sizeof kb.text, "%.*s", kb.max, initial ? initial : "");
+    kb.upper = kind == KB_CODE || !kb.text[0];
+    kb.auto_lower = kind != KB_CODE;
+    kb.row = 1;
+    kb.just_opened = true;
+}
+static void kbType(char c)
+{
+    size_t n = strlen(kb.text);
+    if (c == 0 || !kbAllows(c) || (int) n >= kb.max || (c == ' ' && n == 0)) { sfxError(); return; }
+    kb.text[n] = c;
+    kb.text[n + 1] = 0;
+    if (c >= 'A' && c <= 'Z' && kb.auto_lower) { kb.upper = false; kb.auto_lower = false; }   /* one capital, then small letters, until SHIFT says otherwise */
+    sfxMove();
+}
+static void kbDelete(void)
+{
+    size_t n = strlen(kb.text);
+    if (n == 0) return;
+    do n--; while (n > 0 && ((unsigned char) kb.text[n] & 0xC0) == 0x80);   /* a whole character the system keyboard left here */
+    kb.text[n] = 0;
+    if (n == 0 && kb.kind != KB_CODE) kb.upper = kb.auto_lower = true;
+    sfxMove();
+}
+static void kbSystem(void)
+{
+    if (!kbHasSystem() || (hd_ime_available != NULL && !hd_ime_available()) || hd_ime_open(kb.title, kb.text, kb.max, kb.kind == KB_TEXT) != 0) {
+        sfxError();
+        notice("THE VITA KEYBOARD IS NOT AVAILABLE");
+        return;
+    }
+    kb.sys = true;
+    kb.sys_abort = false;
+    kb.sys_t = 0;
+    sfxForward();
+}
+/* 0 = still typing, 1 = done, -1 = cancelled */
+static int kbFunction(int f)
+{
+    if (!kbFnEnabled(f)) { sfxError(); return 0; }
+    switch (f) {
+    case KBF_CANCEL: sfxBack(); return -1;
+    case KBF_SHIFT: kb.upper = !kb.upper; kb.auto_lower = false; sfxMove(); break;
+    case KBF_SYMBOLS: kb.symbols = !kb.symbols; sfxMove(); break;
+    case KBF_SPACE: kbType(' '); break;
+    case KBF_DELETE: kbDelete(); break;
+    case KBF_DONE: return 1;
+    default: break;
+    }
+    return 0;
+}
+/* the usable key of the row nearest to a place on it */
+static void kbSettle(float x)
+{
+    float best = 1e9f;
+    int i;
+    if (kb.row == KB_ROW_SYSTEM) return;
+    for (i = 0; i < (kb.row == KB_ROW_FN ? KBF_COUNT : 10); i++) {
+        float cx = kb.row == KB_ROW_FN ? kb_fn[i].x + kb_fn[i].w / 2 : KB_X + (float) i * KB_PITCH_X + KB_KEY_W / 2;
+        float d = cx > x ? cx - x : x - cx;
+        if (kb.row == KB_ROW_FN ? !kbFnEnabled(i) : kbKeyAt(kb.row, i) == 0) continue;
+        if (d < best) { best = d; if (kb.row == KB_ROW_FN) kb.fn = i; else kb.col = i; }
+    }
+}
+static float kbCursorX(void)
+{
+    return kb.row == KB_ROW_SYSTEM ? 540.0f : kb.row == KB_ROW_FN ? kb_fn[kb.fn].x + kb_fn[kb.fn].w / 2 : KB_X + (float) kb.col * KB_PITCH_X + KB_KEY_W / 2;
+}
+static void kbMove(int dx, int dy)
+{
+    if (dy != 0) {
+        const float x = kbCursorX();
+        const int rows = kbHasSystem() ? 6 : 5;
+        kb.row = (kb.row + dy + rows) % rows;
+        kbSettle(x);
+    } else if (kb.row != KB_ROW_SYSTEM) {
+        const int n = kb.row == KB_ROW_FN ? KBF_COUNT : 10;
+        int i, at = kb.row == KB_ROW_FN ? kb.fn : kb.col;
+        for (i = 0; i < n; i++) {
+            at = (at + dx + n) % n;
+            if (kb.row == KB_ROW_FN ? kbFnEnabled(at) : kbKeyAt(kb.row, at) != 0) break;
+        }
+        if (kb.row == KB_ROW_FN) kb.fn = at; else kb.col = at;
+    }
+    sfxMove();
+}
+static int kbPress(void)
+{
+    if (kb.row == KB_ROW_SYSTEM) { kbSystem(); return 0; }
+    if (kb.row == KB_ROW_FN) return kbFunction(kb.fn);
+    kbType(kbKeyAt(kb.row, kb.col));
+    return 0;
+}
+/* a finger: the key under it is selected and pressed (the gaps belong to the nearest key) */
+static int kbTap(float x, float y)
+{
+    if (y >= 76 && y < 136) {
+        if (kbHasSystem() && x >= 440) { kb.row = KB_ROW_SYSTEM; return kbPress(); }
+        return 0;
+    }
+    if (y < KB_Y - 4 || y >= KB_Y + 5 * KB_PITCH_Y + 6) return 0;
+    kb.row = (int) ((y - (KB_Y - 2)) / KB_PITCH_Y);
+    if (kb.row < 0) kb.row = 0;
+    if (kb.row > KB_ROW_FN) kb.row = KB_ROW_FN;
+    if (kb.row == KB_ROW_FN) {
+        int i;
+        kb.fn = KBF_COUNT - 1;
+        for (i = 0; i < KBF_COUNT; i++) if (x < kb_fn[i].x + kb_fn[i].w + 2) { kb.fn = i; break; }
+    } else {
+        int c = (int) ((x - (KB_X - 2)) / KB_PITCH_X);
+        int const was = kb.col;
+        if (x < KB_X - 2) c = 0;
+        if (c > 9) c = 9;
+        kb.col = c;
+        if (kbKeyAt(kb.row, c) == 0) { kb.col = was; kbSettle(x); return 0; }   /* an empty place */
+    }
+    return kbPress();
+}
+static void kbKeyBox(float x, float y, float w, float h, bool sel, bool on)
+{
+    if (sel) {
+        ui_rect(x - 2, y - 2, w + 4, h + 4, C_WHITE);
+        ui_rectg(x + 1, y + 1, w - 2, h - 2, RGBA(0xFF, 0xE0, 0x60, 0xFF), RGBA(0xFF, 0xB8, 0x20, 0xFF));
+    } else ui_panel(x, y, w, h, 6, 1, on ? (GXColor) RGBA(0x10, 0x1C, 0x50, 0xF0) : (GXColor) RGBA(0x08, 0x0C, 0x24, 0xB0), on ? (GXColor) RGBA(0x50, 0x6C, 0xB8, 0xE0) : (GXColor) RGBA(0x28, 0x34, 0x60, 0x80));
+}
+static void kbDraw(void)
+{
+    static const Prompt pr[] = { { "A", "TYPE" }, { "X", "DELETE" }, { "Y", "SPACE" }, { "START", "DONE" }, { "B", "CANCEL" } };
+    char count[16];
+    size_t n = strlen(kb.text);
+    const char* tail = n > 52 ? kb.text + n - 52 : kb.text;
+    int r, c;
+    ui_rect(-240, 0, 1120, 480, RGBA(0, 0, 0x10, 0xC0));
+    snprintf(count, sizeof count, "%d/%d", (int) n, kb.max);
+    if (toast.t > 0) { ui_hole[0] = 90; ui_hole[1] = 0; ui_hole[2] = 460; ui_hole[3] = 66; }   /* toastFrame shows a message up here */
+    chromeHeader(kb.title, count);
+    ui_hole[2] = 0.0f;
+    {
+        const float fw = kbHasSystem() ? 420.0f : 620.0f;
+        const float sc = n > 20 ? 0.46f : 0.8f;
+        ui_panel(KB_X, 82, fw, 48, 8, 2, RGBA(0x00, 0x00, 0x10, 0xF0), C_ORANGE);
+        ui_text(A_LEFT, KB_X + 14, n > 20 ? 98 : 92, sc, C_WHITE, "%s%s", tail, ((ui_frame / 20) & 1) ? "_" : "");
+        if (kbHasSystem()) {
+            const bool s = kb.row == KB_ROW_SYSTEM;
+            kbKeyBox(440, 82, 190, 48, s, true);
+            ui_text(A_CENTER, 535, 99, 0.44f, s ? (GXColor) C_DARK : (GXColor) C_GOLD, "VITA KEYBOARD");
+        }
+    }
+    for (r = 0; r < 4; r++) {
+        for (c = 0; c < 10; c++) {
+            const float x = KB_X + (float) c * KB_PITCH_X, y = KB_Y + (float) r * KB_PITCH_Y;
+            const char k = kbKeyAt(r, c), raw = kb_keys[kb.symbols][r][c];
+            const bool s = kb.row == r && kb.col == c && k != 0;
+            if (raw == ' ') continue;
+            kbKeyBox(x, y, KB_KEY_W, KB_KEY_H, s, k != 0);
+            ui_text(A_CENTER, x + KB_KEY_W / 2, y + 13, 0.72f, k == 0 ? (GXColor) C_DIM : s ? (GXColor) C_DARK : (GXColor) C_WHITE, "%c", k ? k : raw);
+        }
+    }
+    for (c = 0; c < KBF_COUNT; c++) {
+        const float y = KB_Y + 4 * KB_PITCH_Y;
+        const bool s = kb.row == KB_ROW_FN && kb.fn == c, on = kbFnEnabled(c);
+        const bool lit = (c == KBF_SHIFT && kb.upper && kb.kind != KB_CODE && !kb.symbols);
+        kbKeyBox(kb_fn[c].x, y, kb_fn[c].w, KB_KEY_H, s, on);
+        ui_text(A_CENTER, kb_fn[c].x + kb_fn[c].w / 2, y + 16, 0.46f, !on ? (GXColor) C_DIM : s ? (GXColor) C_DARK : lit ? (GXColor) C_GREEN : (GXColor) C_GOLD,
+                "%s", c == KBF_SYMBOLS && kb.symbols ? "ABC" : kb_fn[c].label);
+    }
+    chromeFooter(kb.kind == KB_TEXT ? "L: CAPITALS   R: SYMBOLS" : kb.kind == KB_NAME ? "L: CAPITALS" : NULL, pr, 5);
+    mnTouch_Begin();   /* no spots: the finger is read as a place (kbTap) */
+}
+static void kbDrawSystem(void)
+{
+    drawModalFrame(130, 190, 380, 100);
+    ui_text(A_CENTER, 320, 214, 0.5f, C_WHITE, "TYPE ON THE VITA KEYBOARD");
+    ui_text(A_CENTER, 320, 250, 0.38f, C_GREY, "NOTHING THERE? PRESS %s", vitaBtnName("B"));
+}
+/* one frame of typing: 0 = still open, 1 = done (kb.text), -1 = cancelled */
+static int kbFrame(u32 in)
+{
+    float tx_, ty_;
+    const bool tapped = mnTouch_TakeTap(&tx_, &ty_);
+    int r = 0;
+    if (kb.just_opened) {   /* the press that opened it is still in `in` */
+        kb.just_opened = false;
+        return 0;
+    }
+    if (kb.sys) {
+        char buf[sizeof kb.text] = "";
+        r = hd_ime_poll(buf, sizeof buf);
+        kb.sys_t++;
+        if (r == 0) {
+            if ((in & MenuInput_Back) && !kb.sys_abort) { kb.sys_abort = true; kb.sys_t = 0; if (hd_ime_abort != NULL) hd_ime_abort(); sfxBack(); }
+            if (!kb.sys_abort || kb.sys_t < 60) { kbDrawSystem(); return 0; }   /* it gets a second to close; then this keyboard goes on without it */
+        }
+        kb.sys = false;
+        if (r > 0 && !kb.sys_abort) { snprintf(kb.text, sizeof kb.text, "%s", buf); return 1; }
+        if (r < 0 && !kb.sys_abort && kb.sys_t <= 2) { sfxError(); notice("THE VITA KEYBOARD IS NOT AVAILABLE"); }
+        kbDraw();
+        return 0;
+    }
+    if (in & MenuInput_StartButton) r = 1;
+    else if (in & MenuInput_Back) { sfxBack(); r = -1; }
+    else if (tapped) r = kbTap(tx_, ty_);
+    else if (in & (MenuInput_Confirm | MenuInput_AButton)) r = kbPress();
+    else if (gm_801A36C0(4) & PAD_BUTTON_X) kbDelete();   /* goes on while it is held, like a direction */
+    else if (in & MenuInput_YButton) kbType(' ');
+    else if (in & MenuInput_LTrigger) r = kbFunction(KBF_SHIFT);
+    else if (in & MenuInput_RTrigger) r = kbFunction(KBF_SYMBOLS);
+    else if (in & (MenuInput_Up | MenuInput_Down)) kbMove(0, (in & MenuInput_Up) ? -1 : 1);
+    else if (in & (MenuInput_Left | MenuInput_Right)) kbMove((in & MenuInput_Left) ? -1 : 1, 0);
+    if (kb.row < KB_ROW_FN ? kbKeyAt(kb.row, kb.col) == 0 : kb.row == KB_ROW_FN && !kbFnEnabled(kb.fn)) kbSettle(kbCursorX());   /* never on a key that does nothing (the other page, a tap on a grey one) */
+    if (r == 0 && !kb.sys) kbDraw();
+    return r;
+}
+
+static void startKeyboard(KbWhy why, const char* title, const char* initial, int max_len)
+{
+    kb_why = why;
+    kbOpen(why == K_NAME || why == K_RENAME ? KB_NAME : why == K_JOINCODE || why == K_CALLCODE || why == K_FRIENDADD ? KB_CODE : KB_TEXT, title, initial, max_len);
 }
 
 static bool dlgFrame(u32 in)
@@ -3470,8 +3806,9 @@ static bool dlgFrame(u32 in)
                     if (nav_n > 0 && nav[nav_n - 1] == S_STRIKE) goHub();
                     else back();
                     break;
-                case DA_REMOVE: oc_friend_remove(dlg.arg); break;
+                case DA_REMOVE: oc_friend_remove(dlg.arg); friendWait("REMOVING THE FRIEND", "FRIEND REMOVED"); break;
                 case DA_CREATE_INSTEAD: go(S_CREATE); break;
+                case DA_UNBLOCK: oc_friend_unblock(dlg.arg); friendWait("UNBLOCKING THE PLAYER", "PLAYER UNBLOCKED"); break;
                 default: break;
                 }
             } else sfxBack();
@@ -3486,7 +3823,9 @@ static bool dlgFrame(u32 in)
     return true;
 }
 
-static bool toastFrame(u32 in_raw)
+/* `busy`: a keyboard, a box or a wait has the buttons, so START does not answer. The message then says what to do first, stays off the
+ * keyboard's keys, and comes up once more when the player is free (for two minutes: an invite waits that long). */
+static bool toastFrame(u32 in_raw, bool busy)
 {
     char text[64], room[8];
     float k;
@@ -3494,23 +3833,34 @@ static bool toastFrame(u32 in_raw)
         snprintf(toast.text, sizeof toast.text, "%s", text);
         snprintf(toast.room, sizeof toast.room, "%s", room);
         toast.t = 300;
+        toast.age = 0;
+        toast.missed = false;
         sfxForward();
     }
+    if (toast.missed && ++toast.age > 7200) toast.missed = false;
+    if (!busy && toast.missed) {
+        toast.missed = false;
+        if (oc_room()->state == OC_READY && strcmp(oc_room()->code, toast.room) == 0) toast.t = 0;   /* already there */
+        else toast.t = toast.t > 20 ? 271 : 300;   /* still on the screen: it only stays longer */
+    }
     if (toast.t <= 0) return false;
+    if (busy && toast.room[0]) toast.missed = true;
     toast.t--;
     k = easeOut(toast.t > 270 ? (float) (300 - toast.t) / 30.0f : toast.t < 20 ? (float) toast.t / 20.0f : 1.0f);
     {
-        float dx = ui_dx, y = 368 + (1 - k) * 70;
+        const bool calling = strstr(toast.text, "calling") != NULL;
+        float dx = ui_dx, y = kb_why != K_NONE ? 16 - (1 - k) * 70 : 368 + (1 - k) * 70;   /* (the keys go down to 390) */
         ui_dx = 0;
         ui_panel(90, y, 460, 46, 10, 2, RGBA(0x18, 0x0E, 0x04, 0xF0), C_ORANGE);
         ui_quad(100, y + 9, 28, 28, 8, C_ORANGE);
         ui_text(A_CENTER, 116, y + 12, 0.7f, C_INK, "!");
         ui_text(A_LEFT, 142, y + 6, 0.46f, C_WHITE, "%.36s", toast.text);
         if (!toast.room[0]) ui_text(A_LEFT, 142, y + 28, 0.34f, C_GOLD, "");
-        else ui_text(A_LEFT, 142, y + 28, 0.34f, C_GOLD, strstr(toast.text, "calling") != NULL ? "PRESS %s TO ANSWER" : "PRESS %s TO JOIN", vitaBtnName("START"));
+        else if (busy) ui_text(A_LEFT, 142, y + 28, 0.34f, C_GOLD, "%s", kb_why != K_NONE ? (calling ? "FINISH TYPING TO ANSWER" : "FINISH TYPING TO JOIN") : wait_for != W_NONE ? "ONE MOMENT" : calling ? "CLOSE THIS BOX TO ANSWER" : "CLOSE THIS BOX TO JOIN");
+        else ui_text(A_LEFT, 142, y + 28, 0.34f, C_GOLD, calling ? "PRESS %s TO ANSWER" : "PRESS %s TO JOIN", vitaBtnName("START"));
         ui_dx = dx;
     }
-    if ((in_raw & MenuInput_StartButton) && toast.room[0] && wait_for == W_NONE) {
+    if (!busy && (in_raw & MenuInput_StartButton) && toast.room[0] && wait_for == W_NONE) {
         oc_queue_cancel();
         if (nav_n > 1 && nav[nav_n - 1] == S_SEARCH) nav_n--;
         oc_room_join(toast.room, false);
@@ -3521,28 +3871,19 @@ static bool toastFrame(u32 in_raw)
     return false;
 }
 
-static void handleKeyboard(void)
+/* the player finished typing (r > 0) or gave up */
+static void keyboardAnswer(int r)
 {
-    char buf[84];
-    int r;
-    if (kb_why == K_NONE) return;
-    kb_open_frames++;
-    r = oc_keyboard_poll(buf, sizeof buf);
-    if (r == 0) return;
+    char buf[sizeof kb.text];
     {
         KbWhy why = kb_why;
-        int frames = kb_open_frames;
         kb_why = K_NONE;
-        kb_open_frames = 0;
-        if (r < 0) {
-            /* D98: instantaneous cancel (<= 2 frames) indicates IME failed to open rather than user cancelling. */
-            if (frames <= 2) { sfxError(); notice("KEYBOARD NOT AVAILABLE"); }
-            return;
-        }
+        if (r < 0) return;
+        snprintf(buf, sizeof buf, "%s", kb.text);
         /* trim */
         while (buf[0] == ' ') memmove(buf, buf + 1, strlen(buf));
         while (buf[0] && buf[strlen(buf) - 1] == ' ') buf[strlen(buf) - 1] = 0;
-        if (!buf[0] && why != K_ROOMNAME) return;   /* an empty answer is a cancel, never a request */
+        if (!buf[0] && why != K_ROOMNAME && why != K_STATUS) return;   /* an empty answer is a cancel, never a request (a status can be cleared) */
         switch (why) {
         case K_NAME:
         case K_RENAME:
@@ -3596,13 +3937,14 @@ static void handleKeyboard(void)
         case K_FRIENDADD: {
             char norm[24];
             if (!normalizeConnectInput(buf, norm, sizeof norm)) { dlgMessage("A CONNECT CODE LOOKS LIKE KIRA#482.", "SPACES ARE OK (LIKE KIRA 482)."); break; }
+            snprintf(last_add, sizeof last_add, "%s", norm);
             oc_friend_add(norm);
             startWait(W_FRIENDADD, "SENDING THE REQUEST");
             break;
         }
         case K_STATUS:
             oc_friend_set_status(buf);
-            notice("STATUS UPDATED");
+            notice(buf[0] ? "STATUS UPDATED" : "STATUS CLEARED");
             break;
         default: break;
         }
@@ -3621,6 +3963,8 @@ static void handleWait(void)
         if (s == OC_ERROR) {
             if (w == W_QUICKROOM && strstr(oc_error(), "no open room") != NULL) {
                 dlgConfirm("NO OPEN ROOM RIGHT NOW.", "CREATE ONE INSTEAD?", DA_CREATE_INSTEAD, NULL);
+            } else if (w == W_FRIENDADD && last_add[0] && strstr(oc_error(), "unblock first") != NULL) {
+                dlgConfirm("YOU BLOCKED THIS PLAYER.", "UNBLOCK THEM?", DA_UNBLOCK, last_add);
             } else {
                 dlgError();
             }
@@ -3635,8 +3979,20 @@ static void handleWait(void)
                 dlgConfirm("NO OPEN ROOM RIGHT NOW.", "CREATE ONE INSTEAD?", DA_CREATE_INSTEAD, NULL);
             }
             break;
-        case W_FRIENDADD: notice("FRIEND REQUEST SENT"); oc_friends_request(); break;
-        case W_INVITE: notice("INVITE SENT"); break;
+        case W_FRIENDADD: {
+            char name[16] = "", text[48];
+            if (hdsvc_friend_added && hdsvc_friend_added(name, sizeof name) == 1) { /* they had asked first, or were a friend already */
+                snprintf(text, sizeof text, "YOU AND %s ARE FRIENDS", name);
+                notice(text);
+            } else notice("FRIEND REQUEST SENT");
+            oc_friends_request();
+            break;
+        }
+        case W_FRIENDOP: notice(friend_done); break;
+        case W_INVITE:
+            if (nav_n > 1 && nav[nav_n - 1] == S_FRIENDS && nav[nav_n - 2] == S_LOBBY) back();   /* to the room, where they will show up */
+            notice("INVITE SENT");
+            break;
         case W_RENAME: notice("YOUR NAME WAS CHANGED"); break;
         case W_ROOMEDIT: notice("ROOM SETTINGS SAVED"); back(); break;
         case W_DELETE: notice("YOUR ACCOUNT WAS DELETED"); goHub(); break;
@@ -3690,10 +4046,10 @@ void mnOnlineHub_Create(void)
     if (getenv("MELEE_OA_DUMP")) oaDump(getenv("MELEE_OA_DUMP"));
     uiInit();
     want_exit = false;
-    kb_why = K_NONE; kb_open_frames = 0; wait_for = W_NONE; wait_just_opened = false; wait_cancel_room = false;
+    kb_why = K_NONE; memset(&kb, 0, sizeof kb); wait_for = W_NONE; wait_just_opened = false; wait_cancel_room = false;
     memset(&dlg, 0, sizeof dlg);
     update_modal_shown = false;
-    toast.t = 0; notice_t = 0; hub_sel = 0;
+    toast.t = 0; toast.missed = false; notice_t = 0; hub_sel = 0;
     hub_pane = 0; hub_rsel = 0; prof_other = false; prof_target[0] = 0;
     quick_sel = dir_sel = set_sel = 0;
     nav_n = 1; nav[0] = S_HUB;
@@ -3701,7 +4057,7 @@ void mnOnlineHub_Create(void)
     launched_room[0] = 0;
     if (!resume_set) { ranked_launched_game = 0; ranked_launched_match[0] = 0; }
     hub_open = true;
-    cnt_online = cnt_inmatch = cnt_s_r = cnt_s_u = cnt_s_f = cnt_rooms = 0;
+    cnt_online = cnt_inmatch = cnt_searching = cnt_rooms = 0;
     {
         char nb[80];
         if (oc_notice_take(nb, sizeof nb)) notice(nb);
@@ -3788,7 +4144,6 @@ void mnOnlineHub_Frame(void)
     raw = mn_80229624(4);
     in = raw;
     if (notice_t > 0) notice_t--;
-    handleKeyboard();
     handleWait();
     /* C62: show one clear UPDATE REQUIRED modal when HTTP 426 / update_required is received. */
     if (!update_modal_shown && !dlg.on && wait_for == W_NONE && kb_why == K_NONE && isUpdateRequired()) {
@@ -3806,7 +4161,14 @@ void mnOnlineHub_Frame(void)
     k = easeOut((float) scr_t / 9.0f);
     ui_dx = (1.0f - k) * 28.0f;
     ui_alpha = 0.35f + 0.65f * k;
+    ui_mute = kb_why != K_NONE;
+    ui_hole[2] = 0.0f;
+    if (dlg.on) { ui_hole[0] = 120; ui_hole[1] = 160; ui_hole[2] = 400; ui_hole[3] = 160; }               /* dlgFrame */
+    else if (wait_for != W_NONE) { ui_hole[0] = 150; ui_hole[1] = 182; ui_hole[2] = 340; ui_hole[3] = 116; }   /* drawWaiting */
+    else if (toast.t > 0) { ui_hole[0] = 90; ui_hole[1] = 368; ui_hole[2] = 460; ui_hole[3] = 46; }           /* toastFrame */
     if (nav_n > 0) screenFrame(nav[nav_n - 1], in);
+    ui_mute = false;
+    ui_hole[2] = 0.0f;
     ui_dx = 0;
     ui_alpha = 1.0f;
     if (modal) mnTouch_Begin(); /* only the dialog's own buttons take a finger */
@@ -3836,10 +4198,11 @@ void mnOnlineHub_Frame(void)
         }
         toast_in = 0;
     } else if (kb_why != K_NONE) {
-        drawKeyboardPlate();
+        int const r = kbFrame(raw);
+        if (r != 0) keyboardAnswer(r);
         toast_in = 0;
     }
-    toastFrame(toast_in);
+    toastFrame(toast_in, kb_why != K_NONE || wait_for != W_NONE || dlg.on);
     if (getenv("MELEE_OA_PAGE")) artPage(atoi(getenv("MELEE_OA_PAGE")));
     uiEnd();
 }

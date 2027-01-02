@@ -8,6 +8,9 @@
 #include <melee/lb/lbcollision.h>
 #include <melee/lb/lbgx.h>
 #include <sysdolphin/baselib/tev.h>
+#include "pc/hdset.h"
+#include <melee/gm/gm_1A3F.h>
+#include <melee/gm/types.h>
 
 U8Vec4 it_804D5168 = { 0xFF, 0x40, 0x80, 0x80 };
 
@@ -102,7 +105,9 @@ u32 it_8026ECE0(Item_GObj* gobj, u32 arg1)
             ret = 1;
         }
     } else {
-        if (ip->xDAA.xDAA_flag.x0.b6) {
+        if (ip->xDAA.xDAA_flag.x0.b6 ||
+            (hdset_training_boxes() && gm_GetCurrentGameMode() == GM_TRAINING))
+        {
             if (ip->xDAA.xDAA_flag.x0.b2) {
                 idx = 0U;
                 while (idx < 4U) {

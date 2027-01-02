@@ -41,6 +41,10 @@ bool pc_net_chat_available(void);
 /* True when the simulation must be reproducible elsewhere: netplay,
  * record, replay or sync test. Guards machine-seeded retail behaviour. */
 bool pc_net_deterministic(void);
+
+/* Gameplay fixes that change a match's result: gate them with this, not with pc_net_deterministic(). True offline; online only when
+ * every console in the match has them, the same answer on all of them for the whole match. */
+bool melee_game_fixes(void);
 bool pc_net_pure_load(const char* filename); /* served from memory, no barrier */
 
 /* Netplay scene hand-off: true while the scene that asked to end must keep

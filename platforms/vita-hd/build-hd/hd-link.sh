@@ -164,10 +164,13 @@ if [ $REL = 0 ] && [ -f "$S/platforms/vita-hd/src/bigpages.c" ]; then
   echo "== memory switches: sceKernelAllocMemBlock wrapped, ScePerf linked weakly (test build)"
 fi
 LINK_FLAGS="-fno-short-enums -Wl,-q -Wl,-z,nocopyreloc -Wl,--defsym=__sce_headroom=0x1000 -Wl,--gc-sections $HOT_ORDER -Wl,-Map,$W/melee_hd.map $FAST_TLS_WRAPS $ENV_WRAPS $KU_WRAPS $STDIO_WRAPS $VGL_ALLOC_WRAPS $NEON_MEMOPS_WRAPS $PGO_LINK $SWAP_WRAP $WAITSTATS_WRAPS $MEM_WRAPS ${HD_LDEXTRA:-} ${TC_LDFLAGS:-}"
+# hd_ime_open: the online screens' keyboard (src/ime_vita.cpp). Every use of hd_ime_* is a weak reference, and a weak reference never pulls an object
+# out of an archive: 1.2 and 1.3 shipped without the keyboard. --require-defined pulls it in, and stops the link if it is gone.
 echo "== link $(date)"
 arm-vita-eabi-g++ $LINK_FLAGS -Wl,-u,main anchor.o -Wl,--start-group $LIBS -Wl,--end-group \
   $VGL $VD/libvitashark.a $VD/libSceShaccCgExt.a $VD/libmathneon.a $VD/libtaihen_stub.a $VD/libkubridge_stub_weak.a $SYS $PGO_LIBS \
   -Wl,--require-defined=pthread_cancel -Wl,--require-defined=kuKernelFlushCaches -Wl,--require-defined=kuPowerGetSysClockFrequency \
+  -Wl,--require-defined=hd_ime_open \
   -Wl,--require-defined=sceImeDialogInit -Wl,--require-defined=sceImeDialogGetStatus -Wl,--require-defined=sceImeDialogGetResult -Wl,--require-defined=sceImeDialogTerm -Wl,--require-defined=sceImeDialogAbort \
   -o melee_hd.elf > $W/link.log 2>&1
 rc=$?
@@ -209,7 +212,7 @@ if [ -n "$HOT_ORDER_FILE" ] && [ -f "$B/make_hot_order.py" ]; then
 fi
 if [ -f "$S/tools/check_weak_link.py" ]; then
   echo "== placeholders"
-  arm-vita-eabi-nm -A $W/lib*.a 2>/dev/null | python3 -I "$S/tools/check_weak_link.py" "$W/melee_hd.map" || rfail "a placeholder was linked instead of the real function"
+  arm-vita-eabi-nm -A $W/lib*.a 2>/dev/null | python3 -I "$S/tools/check_weak_link.py" "$W/melee_hd.map" || rfail "a placeholder was linked instead of the real function, or a function was left out (see above)"
 fi
 rm -f $W/ku_refs.txt
 if [ -n "$KU_WRAPS" ] && { [ $REL = 1 ] || [ "${HD_KU_VERIFY:-0}" = "1" ]; }; then

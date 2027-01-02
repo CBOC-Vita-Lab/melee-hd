@@ -11,6 +11,7 @@
 #define NP_NET_ONLINE_CTL_H
 
 #include "np_fault.h"
+#include "../np_linkwatch.h"
 #include "np_net.h"
 #include "np_peer.h"
 #include "np_signal.h"
@@ -166,6 +167,8 @@ public:
     void OnLinkStart();
     // The platform lost the network (Wi-Fi watch) or resumed from sleep: tell the members, close the stale socket.
     void OnLinkLost(const char* why);
+    // The Wi-Fi came back during a match before the link was given up (np_linkwatch.h): ask the service at once, and watch the socket.
+    void OnNetworkBack();
     // The relay (TURN) path to a member: bound channel on the relay server. The member is punched again with it as a candidate.
     void BindRelay(int slot, const Addr& relayServer, uint16_t channel);
     // Worst link quality over the connected members (the host picks the input delay from it, A7); -1 when nothing measured yet.
@@ -277,6 +280,9 @@ private:
     Addr mapped_;                       // Galaxy (netx): SetMappedCandidate
     Addr peerMapped_[kMaxSlots];        // Galaxy (netx): the member's mapped candidate already given to its Peer
     uint64_t startedAt_, lastTick_, nextSignalPoll_;
+    VlinkWatch::SocketCheck sock_;      // OnNetworkBack: did the socket survive?
+    unsigned peerRx_ = 0, recvErrors_ = 0;
+    void CheckSocketLocked(uint64_t now);
     Resolver* resolver_;
     // relay
     enum RelayStage { RL_OFF, RL_CREDS, RL_RESOLVE, RL_ALLOC, RL_READY, RL_FAILED };

@@ -2,9 +2,15 @@
 
 Melee HD plays great, but a few things are still being worked on. If you hit something that isn't here, please [open an issue](https://github.com/CBOC-Vita-Lab/melee-hd/issues) with `ux0:data/melee-hd/melee-hd.log` (and `melee-hd.log.prev` if you've restarted since), any `ux0:data/psp2core-*.psp2dmp` crash dump, your console (Vita 1000, 2000 or PS TV) and whether you use PSVshell and CapUnlocker. Check the log for anything personal first, and never attach game files.
 
+## Fixed In 1.4
+
+- **Adventure mode couldn't get past Icicle Mountain (1.0 to 1.3).** The Ice Climbers never appeared. They do now.
+- **Coins in Coin Battle could hardly ever be picked up (1.0 to 1.3).**
+- **The keyboard never appeared in the online screens (1.2 and 1.3),** so nobody could sign up, add a friend, join by code or chat, and only a restart got you out. The game now has its own.
+
 ## Fixed In 1.3
 
-- **1.2 could close a few seconds after it started.** Install 1.3 over it. If 1.3 still closes on you, please send us the crash file (see above): it tells us exactly where it stopped.
+- **1.2 could close a few seconds after it started.** If a newer version still closes on you, please send us the crash file (see above): it tells us exactly where it stopped.
 
 ## Performance
 
@@ -12,10 +18,11 @@ Melee HD plays great, but a few things are still being worked on. If you hit som
 - **Short pauses are possible** just after a match loads, or the first time something new is drawn. An effect or item can also appear a moment late that first time while the Direct-`sceGxm` shader cache saves it for future runs.
 - **Stock 444 MHz / 3-core consoles use adaptive 60 FPS on Auto.** Light/medium stages and 1v1 run at 60 FPS on stock clocks, dropping smoothly to 30 FPS (two game steps per picture) on heavy 4-player stages. A 500 MHz overclock and the fourth core (PSVshell and CapUnlocker) keep **Auto** uncapped at 60 FPS everywhere. You can force 60 or 30 in HD Settings.
 - **Some busy screens outside matches run at 30** on Auto.
-- **Max Quality is heavier** than Auto 60: it turns hardware MSAA up to `4×` unless you chose a level yourself.
+- **Anti-Aliasing starts at `4×` now.** If a stage is too busy for that, **Auto 60** takes it to `2×` by itself, so you may see edges get a little rougher once in a match. If a stage feels less smooth than before 1.4, set Anti-Aliasing to `2×`. **Max Quality** holds on to `4×` for longer, so it can be less smooth on the heaviest stages.
 
 ## Gameplay
 
+- **The game starts over after a trip to the LiveArea.** One player told us about this, and we haven't been able to make it happen. The Vita itself closes a game in the background when another app needs its memory, and Melee HD can't prevent that. If it happens without opening anything else, please tell us your version and send the crash file (`ux0:data/psp2core-…`).
 - **Unlock All doesn't change your save.** It's read-only: it opens everything while it's on and never writes those unlocks, so your Memory Card keeps your real progress. Unlock events (challenger fights and "unlocked" messages) are suppressed while it's on, so turn it off if you want to unlock fighters and stages the original way. Records, trophies and play time you earn still save. Online and Same Wi-Fi matches always use Unlock All so every console has the same roster; your save isn't changed.
 - **Wide modes widen the screen edges.** Offline, Wide and Wide + HUD move the off-screen bubble and boundary to match the 16:9 view. Pick Standard for the GameCube's 4:3 limits. Online rooms use the room's setting for everyone, and **Ranked always uses the 4:3 limits** so every console plays by the same rules.
 - **Exported saves don't load in Dolphin.** You can move saves between Vitas (see [INSTALL.md](INSTALL.md#saves)), but `.gci` files from Melee HD don't work in Dolphin, and GameCube or Dolphin saves can't be imported yet. Melee HD refuses them safely and renames them to `.gci.unsupported`; your save isn't touched.
@@ -26,12 +33,12 @@ Melee HD plays great, but a few things are still being worked on. If you hit som
 
 ## Online And Local Play
 
-- **The on-screen keyboard doesn't open in the online screens (1.2 and 1.3).** Where you'd type a name or a connect code, the game fills in "KIRA" instead. Room codes and IP addresses in Same Wi-Fi have their own keypad and work as usual.
 - **Netplay is delay-based, not rollback.** Both consoles wait for each other's inputs a few frames ahead (Auto, or 1–6 frames). A bad connection shows as a short pause, not a jump. In networked matches both consoles stay in step, so a slow moment is a brief slowdown rather than skipped pictures. Play in your region, close to the router, or wired on PS TV.
-- **Sleep or losing Wi-Fi ends a networked match.** If the Vita sleeps, suspends to the LiveArea or drops its connection during an Online, Same Wi-Fi or Nearby match, the match ends with "Connection lost". There's no reconnect yet. In three- and four-player matches the others carry on when one player leaves, the host too: the next player then picks the stages.
+- **How the automatic delay recovers.** When the connection stutters, Auto adds one frame of delay at a time. Once it has been calm for about two seconds it takes one frame off again, then the next. If the connection keeps stuttering it waits longer before each step down, up to about seven seconds, so the delay doesn't bounce. Prefer it constant? Pick 1–6 frames in **Online → Settings → Input Delay**.
+- **Sleep or a longer Wi-Fi drop ends a networked match.** In a running match the game waits up to 15 seconds for your Wi-Fi to come back. If it stays away, or the Vita sleeps or goes to the LiveArea for longer than the others wait, the match ends with "Connection lost". There's no way back into that match yet. In three- and four-player matches the others carry on when one player leaves, the host too: the next player then picks the stages.
 - **Ranked:** quitting a ranked set on purpose counts as a loss. A dropped connection doesn't count against you, but players who disconnect often are flagged. If the two consoles ever disagree about what happened (a desync), the match shows **DESYNC**, a problem report is sent for you, and neither player is charged.
 - **Saves wait until you're out of an online match.** While a networked session is running, the game holds back Memory Card writes and saves them when it ends.
-- **Test builds from before 1.0 can't join.** Versions 1.0, 1.1, 1.2 and 1.3 play together online, over Same Wi-Fi and Nearby.
+- **Test builds from before 1.0 can't join.** Versions 1.0 to 1.4 play together online, over Same Wi-Fi and Nearby. When everyone in a match has 1.4, its fix for reading moves is used online too; with an older version in the match, everybody plays by the old rules. A player with 1.3 or older can't start watching a 1.4-only match that is already running.
 - **An open Same Wi-Fi or Nearby room lets anybody nearby in.** Choose **HOST ROOM WITH A CODE** to keep others out, or pick a player in the room list to remove them before the match. Four digits stop uninvited guests, not an expert on the same network, so play on networks you trust.
 - **Your opponent can see your IP address** in a direct match. Turn on **Relay Only** in Online → Settings to route through the relay instead (the free relay has a daily limit). See [Privacy](docs/PRIVACY.md).
 - **Two-console testing is still growing.** Network play in this version was checked with one real Vita playing against a second console simulated on a computer, not yet between two real Vitas. Same Wi-Fi with 3–4 consoles, Nearby, three- and four-player online rooms and the relay have had little or no real-hardware testing. Nearby is handheld only and marked experimental. Reports are very welcome.
@@ -39,7 +46,7 @@ Melee HD plays great, but a few things are still being worked on. If you hit som
 
 ## Install
 
-- **PS TV storage.** The 1 GB internal storage can't hold the 1.46 GB disc image. Put it on a USB drive (`uma0:`) and point Melee HD at it (see [INSTALL.md](INSTALL.md#ps-tv)).
+- **PS TV storage.** The 1 GB internal storage can't hold the 1.46 GB disc image. Put it on a USB drive as `uma0:data/melee-hd/GALE01.iso` and the game finds it (see [INSTALL.md](INSTALL.md#ps-tv)).
 - **PS TV picture.** Use 720p output, and the PS TV's Display Area setting if your TV cuts off the edges.
 - **Wrong game version.** Only the USA 1.02 disc works; other versions stop at a screen that says so.
 - **Plain ISO only.** `.rvz`, `.gcz`, `.ciso` and NKit files must be converted to a plain `.iso` (or extracted) in Dolphin first ([how](PREPARE-GAME.md)).
@@ -66,7 +73,7 @@ Add one of these lines to `ux0:data/melee-hd/config.txt` (create the file if it'
 | `GXV_ASYNC_SHADERS=0` | Wait for new graphics to be built instead of showing effects and items a moment late |
 | `GXV_FE_FAST=0`, `GXV_BE_PREP=0`, `MELEE_DPREP=0` (a line each) | Turn off the renderer's shortcuts if the picture ever looks wrong. Slower, so only to find out what helps |
 | `MELEE_TITLEART=0` | Don't make LiveArea art from your disc |
-| `disc_root=uma0:data/melee-hd/GALE01.iso` | Load the game from another place |
+| `disc_root=uma0:games/melee.iso` | Load the game from another place |
 
 **Safe Start** turns the risky extras off for one start: drop-in mods, HD textures, the optional plug-in features, the fourth core, LiveArea art and the overclock. It happens by itself after one or two starts that didn't get as far as playing (automatic crash-recovery Safe Start still respects explicit `config.txt` overrides), and you can ask for it by holding **L + R** while the game starts; the loading screen says so. Holding **L + R** at boot bypasses `mods/` and HD textures for that launch (even if `MELEE_MODS=1` or `GXV_HDTEX=1` is set in `config.txt`) without modifying `config.txt` on disk. Three failed starts in a row and the game starts normally again so you're never locked out. If a start crashes, its log is kept as `melee-hd.log.crash`; after a crash while playing, `melee-hd.log.prev` is the one to attach to your report.
 

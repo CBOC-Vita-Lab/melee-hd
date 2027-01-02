@@ -5,6 +5,7 @@
 // mid-session shader progress overlay (SetPicture / DrawPicture), and CPU video overlays (THP/MTH).
 #include <psp2/display.h>
 #include <psp2/gxm.h>
+#include <psp2/io/dirent.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
@@ -204,7 +205,7 @@ bool g_bootLowLagDrain = true;
 std::atomic<int> g_lowLagDrain{-1};       // -1 = boot/options default, 0 = off, 1 = on
 uint32_t g_lagWould = 0, g_lagPresents = 0, g_lagStanding = 0;
 
-// ---- Direct-GXM post-present FX (FP16 EdgeAaCas / CasSharpen via ml_gxm_postfx) ----
+// ---- Direct-GXM post-present FX (FP16 EdgeSmooth / EdgeAaCas / CasSharpen via ml_gxm_postfx) ----
 std::atomic<int> g_edgeAaLiveOn{-1};      // -1 = boot/env default, 0 = off, 1 = on
 std::atomic<int> g_edgeAaLiveStr{-1};     // -1 = boot/env default, 1..10 = live strength
 
@@ -222,8 +223,10 @@ struct Pipeline {
     bool ready = false;
 };
 
+Pipeline g_edgeSmooth;           // edge smoothing of a whole picture at its own size (what Melee HD shows); g_edgeAaCas: anything else, and its stand-in
 Pipeline g_edgeAaCas;
 Pipeline g_casSharpen;
+bool g_edgeSmoothOn = true;      // GXV_EDGE_AA_FAST=0 (test builds): always the older shader
 bool g_directDisplayMode = false;
 int g_bootEdgeAaMode = 0;
 bool g_edgeWithMsaa = true;
@@ -253,6 +256,7 @@ void Init(const MeleeOptions* opt) {
     g_bootEdgeThrMin = static_cast<float>(EnvL("GXV_EDGE_AA_MIN", 31, 0, 250)) / 1000.0f;
     g_bootEdgeSpanSharp = static_cast<float>(EnvL("GXV_EDGE_AA_SHARPNESS", 8, 1, 16));
     g_deband = EnvL("GXV_DEBAND", 0, 0, 1) != 0;
+    g_edgeSmoothOn = EnvL("GXV_EDGE_AA_FAST", 1, 0, 1) != 0 && !g_deband && g_bootEdgeAaMode != 2;      // (the tint shows what the older shader changes)
     melee_vita_log_boot("[gxm-postfx] config: direct_disp=%d edge_aa=%d edge_with_msaa=%d cas=%d fixed_sharp=%.2f thr=%.3f deband=%d",
                         g_directDisplayMode ? 1 : 0, g_bootEdgeAaMode, g_edgeWithMsaa ? 1 : 0,
                         g_casEnabled ? 1 : 0, g_fixedSharpen, g_bootEdgeThr, g_deband ? 1 : 0);
@@ -260,7 +264,9 @@ void Init(const MeleeOptions* opt) {
 
 bool EdgeAaWanted() {
     if (g_directDisplayMode) return false;
-    if (!g_edgeWithMsaa && vgx::gxm::MsaaActive() > 1) return false;
+    // Off means off for the whole run: a scene that Auto 60 has taken from 2x to 1x for its 60 pictures a second must not get this pass instead (it costs more
+    // than the step gives, and the picture would no longer go straight to the display)
+    if (!g_edgeWithMsaa && vgx::gxm::MsaaMax() > 1) return false;
     const int live = g_edgeAaLiveOn.load(std::memory_order_acquire);
     return live >= 0 ? (live != 0) : (g_bootEdgeAaMode != 0);
 }
@@ -336,9 +342,22 @@ bool EnsurePipeline(Pipeline& p, melee::gxm::PostFxId id) {
     return true;
 }
 
+// Which edge smoothing for this picture; nullptr: none of them could be made.
+Pipeline* EdgePipeline(bool whole, float sharpness) {
+    if (g_edgeSmoothOn && whole && sharpness <= 0.0f && EnsurePipeline(g_edgeSmooth, melee::gxm::PostFxId::EdgeSmooth)) return &g_edgeSmooth;
+    return EnsurePipeline(g_edgeAaCas, melee::gxm::PostFxId::EdgeAaCas) ? &g_edgeAaCas : nullptr;
+}
+
+// The edge smoothing's programs are not in the shipped shader pack: with Anti-Aliasing off they are made here, behind the loading screen, and not at the first
+// picture or when the player moves the slider in HD Settings. Once per console: the card's shader cache keeps them.
+void Prepare() {
+    if (g_directDisplayMode || (!g_edgeWithMsaa && vgx::gxm::MsaaMax() > 1)) return;
+    EdgePipeline(true, ComputeSharpness(vgx::gxm::G.rtW, vgx::gxm::G.rtH, vgx::gxm::G.dispW, vgx::gxm::G.dispH));
+}
+
 bool PostActive(bool wide) {
     if (g_directDisplayMode) return false;
-    if (EdgeAaWanted()) return !(g_edgeAaCas.tried && !g_edgeAaCas.ready);
+    if (EdgeAaWanted()) return g_edgeSmooth.ready || !(g_edgeAaCas.tried && !g_edgeAaCas.ready);
     int dst[4] = {};
     melee::gxm::ComputeDisplayRect(vgx::gxm::G.dispW, vgx::gxm::G.dispH, wide, dst);
     if (ComputeSharpness(vgx::gxm::G.rtW, vgx::gxm::G.rtH, dst[2], dst[3]) > 0.0f) {
@@ -362,9 +381,10 @@ bool PostDraw(const SceGxmTexture* efbTex, int rtW, int rtH, const float uv[4],
     const float sharpness = ComputeSharpness(srcW, srcH, dstW, dstH);
     if (!useEdgeAa && sharpness <= 0.0f) return false;
 
-    Pipeline& pipe = useEdgeAa ? g_edgeAaCas : g_casSharpen;
-    const melee::gxm::PostFxId id = useEdgeAa ? melee::gxm::PostFxId::EdgeAaCas : melee::gxm::PostFxId::CasSharpen;
-    if (!EnsurePipeline(pipe, id)) return false;
+    Pipeline* const use = useEdgeAa ? EdgePipeline(srcX == 0 && srcY == 0 && srcW == rtW && srcH == rtH, sharpness)
+                                    : EnsurePipeline(g_casSharpen, melee::gxm::PostFxId::CasSharpen) ? &g_casSharpen : nullptr;
+    if (!use) return false;
+    Pipeline& pipe = *use;
 
     constexpr size_t kVtxBytes = sizeof(melee::gxm::kUnitQuadVertices);
     constexpr size_t kIdxBytes = sizeof(melee::gxm::kUnitQuadIndices);
@@ -391,7 +411,13 @@ bool PostDraw(const SceGxmTexture* efbTex, int rtW, int rtH, const float uv[4],
     if (sceGxmReserveVertexDefaultUniformBuffer(ctx, &vsBuf) < 0 || !vsBuf) return false;
     if (sceGxmReserveFragmentDefaultUniformBuffer(ctx, &fsBuf) < 0 || !fsBuf) return false;
 
-    if (useEdgeAa) {
+    if (use == &g_edgeSmooth) {
+        melee::gxm::EdgeSmoothUniforms u{};
+        melee::gxm::PackEdgeSmoothUniforms(rtW, rtH, EdgeThreshold(), u);
+        if (pipe.vsParam[0]) sceGxmSetUniformDataF(vsBuf, pipe.vsParam[0], 0, 4, u.vs_u_a);
+        if (pipe.vsParam[1]) sceGxmSetUniformDataF(vsBuf, pipe.vsParam[1], 0, 4, u.vs_u_b);
+        if (pipe.fsParam[0]) sceGxmSetUniformDataF(fsBuf, pipe.fsParam[0], 0, 4, u.fs_u_a);
+    } else if (useEdgeAa) {
         melee::gxm::EdgeAaCasUniforms u{};
         melee::gxm::PackEdgeAaCasUniforms(srcX, srcY, srcW, srcH, rtW, rtH, false,
                                           sharpness, EdgeThreshold(), g_bootEdgeThrMin,
@@ -432,6 +458,7 @@ void Shutdown() {
         }
         p = Pipeline{};
     };
+    release(g_edgeSmooth);
     release(g_edgeAaCas);
     release(g_casSharpen);
 }
@@ -699,6 +726,20 @@ void LogMemory(const char* when) {
                         static_cast<unsigned>(mi.uordblks / 1024), static_cast<unsigned>(mi.fordblks / 1024));
 }
 
+// A texture pack (ux0: or uma0:data/melee-hd/textures) may fill the video memory: Auto 60 stays at 2x then (its 4x takes 6 MB and more time for each texel).
+bool HasTexturePack() {
+    for (const char* dir : {MELEE_HD_ROOT "/textures", "uma0:data/melee-hd/textures"}) {
+        const SceUID d = sceIoDopen(dir);
+        if (d < 0) continue;
+        SceIoDirent e;
+        std::memset(&e, 0, sizeof e);
+        const bool any = sceIoDread(d, &e) > 0;
+        sceIoDclose(d);
+        if (any) return true;
+    }
+    return false;
+}
+
 bool StartGxm() {
     if (g_started) return true;
     LogMemory("before direct GXM");
@@ -734,6 +775,8 @@ bool StartGxm() {
     cfg.render_width = rw;
     cfg.render_height = rh;
     cfg.msaa = melee_options_effective_msaa();
+    melee_options_note_texture_pack(HasTexturePack() ? 1 : 0);
+    cfg.tier_4x = melee_options_auto_4x() ? 1 : 0;
 
     // Display buffers: 2 for Low Latency (performance_mode == 2) or explicit MELEE_VITA_BUFFERS=2; 3 for Auto 60 / Max Quality.
     const MeleeOptions* opt = melee_options_get();
@@ -833,12 +876,13 @@ bool StartGxm() {
     }
 #endif
 
-    // Sync AutoQ MSAA policy with Melee's performance mode (Auto 60 = dynamic MSAA on, Max Quality / Low Latency = fixed).
-    const bool autoMsaa = (opt && opt->performance_mode == 0 && cfg.msaa >= 2);
-    ml_gxm_set_autoq(autoMsaa ? 1 : 0);
+    // The multisampling's rules per performance mode (gxm_msaa_policy.h): Auto 60 takes 4x only where it cannot cost its 60 (or where the player chose it);
+    // Max Quality holds 4x (its default) and gives it up only where it costs too much; any other level stays as it is.
+    ml_gxm_set_autoq(melee_options_msaa_rules());
 
     // Register FP16 post-present EdgeAA+CAS / CAS-sharpen hooks.
     postfx::Init(opt);
+    postfx::Prepare();
     vgx::gxm::SetPresentPostHooks(&postfx::PostActive, &postfx::PostDraw);
 
     g_started = true;
@@ -1051,6 +1095,19 @@ extern "C" size_t melee_vita_gpu_mem_free(int type) {
     sceKernelGetFreeMemorySize(&f);
     return static_cast<size_t>(f.size_user);
 }
+
+// The game says which scene begins (gmvs.c fn_8016E730 for a match, gmscene.c gm_801A4D34 for the rest): the multisampling's results are kept by it.
+// (0, 0, 0): a scene was left and the next one is not known yet.
+// gmprewarm.c: how long the match's start waited for the prewarm pictures, and what the renderer still had then. One line a match, in release builds too.
+extern "C" __attribute__((used)) void melee_prewarm_report(unsigned waitedMs, int done, unsigned feMs, unsigned beMs) {
+    unsigned chunks = 0, jobs = 0;
+    int fe = 0, be = 0;
+    gxglue_busy(&chunks, &fe, &jobs, &be);
+    melee_vita_log_warn("[prewarm] waited %u ms, %s (front end ran %u ms, back end %u ms; left: %u chunks, %u jobs, front %d, back %d)",
+                        waitedMs, done ? "done" : "STILL BUSY", feMs, beMs, chunks, jobs, fe, be);
+}
+extern "C" __attribute__((used)) void vgx_melee_match(int stage, int players, int items) { ml_gxm_scene_match(stage, players, items); }
+extern "C" __attribute__((used)) void vgx_melee_screen(int kind) { ml_gxm_scene_screen(kind); }
 
 extern "C" void melee_vgx_clear_flat_menu(void) {
     vgx::menu60::g_flatNow.store(false, std::memory_order_release);

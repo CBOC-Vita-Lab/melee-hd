@@ -5934,6 +5934,20 @@ void mnCharSel_Scene_OnExit(void* unused)
                 Player_PcPrefetch(gc->entries[k].char_id, gc->entries[k].color);
             }
         }
+        /* Kirby: the load also reads what copying each fighter in the match takes (lbDvd_80017960) */
+        for (k = 0; k < 8; k++) {
+            int j;
+            if (gc->entries[k].char_id != CKind_Kirby) {
+                continue;
+            }
+            for (j = 0; j < 8; j++) {
+                if (gc->entries[j].char_id != ChKind_None &&
+                    gc->entries[j].char_id < ChKind_Max) {
+                    Player_PcPrefetchKirbyCopy(gc->entries[j].char_id,
+                                               gc->entries[k].color);
+                }
+            }
+        }
     }
 #endif
 

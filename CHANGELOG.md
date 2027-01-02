@@ -1,5 +1,55 @@
 # What's New
 
+## Version 1.4 — January 2, 2027
+
+Fixes for things you reported, and a lot of polish we found while we were in there.
+
+### Online
+
+- **You can type online again.** In 1.2 and 1.3 the keyboard never appeared, so you couldn't pick a name, sign in, add a friend, join by code or chat, and had to restart the game. Melee HD now has its own on-screen keyboard. Use the touch screen or the buttons; the Vita's own keyboard is one tap away.
+- **A short Wi-Fi drop no longer ends your match.** The game waits up to 15 seconds for your Wi-Fi to come back and then carries on where you were. The message on screen now says whether it's your Wi-Fi or who you're waiting for.
+- **See who's around.** The bar at the top of the Online screen shows players online, players searching, players in a match and the public rooms you can really join. Private rooms are no longer counted as open.
+- **Inviting friends.** Press **R** in your room to invite a friend. An invite no longer has to be caught within five seconds: it waits in your friends list.
+- **A friends list that behaves.** Your cursor stays on the same player when the list changes, and Accept, Block and Remove wait for the answer and tell you if it didn't work. Every request is listed, blocked players have their own tab with **Unblock**, recent players no longer disappear, and you can clear your status.
+- **Connect codes are easier to type.** KIRA482 works as KIRA#482, and hanging up a call really hangs up.
+
+### Gameplay
+
+- **The Ice Climbers are back in Adventure mode.** On Icicle Mountain they never showed up, so the clock ran out and the stage started over (GitHub #2). They now drop in 52 seconds after the start, as they should. Climbing fast also moves the mountain along faster again.
+- **Coin Battle works properly.** Coins could hardly ever be picked up. Now you get them when you touch them.
+- **The game knows which move you used.** It often read the wrong move, which threw off end-of-match bonuses, attack records and details of a few special moves. That's now as in the original.
+- **A possible crash fixed.** In the one-player modes, an enemy dropping a trophy could upset the game's memory.
+- **See the hitboxes in Training.** Pause in Training, press **SELECT** (**L + R + SELECT** on the Classic layout) and turn on **Show Hitboxes** under **Gameplay**.
+- **UCF was already there.** One of you asked for the Universal Controller Fix (reliable dash backs and shield drops). It has been on since 1.0: **Options → HD Settings → Gameplay → UCF**. It now has its full name there.
+
+Online, the fix for reading moves is used when everyone in the match has 1.4. With an older version in the match, everybody plays by the old rules so the consoles stay in step.
+
+### Smoother play
+
+- **More room in busy matches.** Getting each picture ready takes up to a quarter less time (on Fountain of Dreams), so there's more to spare when everything happens at once.
+- **Fewer hitches in a match.** More of what a match needs is loaded and prepared before it starts, including the results screen and the fighters Kirby can copy.
+- **The results screen holds 60 FPS.** It no longer draws fighters nobody can see, which was about two thirds of its work.
+- **Lighter Edge Smoothing.** With Anti-Aliasing off and Edge Smoothing on, a picture now takes the Vita less than half the time it did (7 ms instead of 16 on Battlefield), and there's no pause the first time it's used.
+- **Fewer drops to 30.** On Auto, one slow moment no longer sends the game to 30 FPS; it takes two slow seconds.
+
+### Picture and sound
+
+- **Smoother edges by default.** **Auto 60** now plays with `4×` anti-aliasing instead of `2×`. On our Vita (500 MHz, fourth core on) **all 29 stages** ran at 59 to 60 FPS, with four computer players and items on Very High: 21 of them at `4×`, and the eight heaviest went to `2×` by themselves. **Max Quality** really uses `4×` now too; in 1.2 and 1.3 it quietly went back to `2×`.
+- **Kirby's hats look right.** The ones from Captain Falcon, Ganondorf, Donkey Kong, Jigglypuff, Mewtwo and Falco had wrong or missing parts.
+- **Pokémon Stadium's big screen** shows the right names again, and the tournament bracket is framed properly.
+- **Your music volume stays put.** If you turned the music down in **Options → Sound**, the next track went back to full volume. It now keeps your setting.
+- **The Hammer and Starman music** no longer stutters in online matches, and no longer plays twice when the game runs at 30.
+
+### Everyday use
+
+- **Coming back from the LiveArea or sleep pauses your match** (offline), so you don't return to a lost stock. The picture can no longer stay frozen, and time spent away no longer counts as "stuck" on the loading screens.
+- **Plugging in the charger** can no longer freeze the picture for a few seconds or end an online match.
+- **Your Vita no longer falls asleep** while you watch the computer players fight (for up to ten minutes; the screen may still dim).
+
+Your saves, settings and button layouts stay as they are. 1.4 plays online, Same Wi-Fi and Nearby with 1.0, 1.1, 1.2 and 1.3.
+
+Technical details: [docs/TECHNICAL.md](docs/TECHNICAL.md#version-14-changes)
+
 ## Version 1.3 — December 29, 2026
 
 The crash fix. If 1.2 closed on you a few seconds after it started, this is the update to get. Just install it over the old one.
@@ -51,7 +101,7 @@ Built from community and DM feedback — see [CONTROLS.md](CONTROLS.md) for the 
 
 ### Community bug fixes
 
-- Fixed Stage Select zoomed/off-screen camera after VS matches (GitHub #1).
+- Fixed Stage Select zoomed/off-screen camera after VS matches and Training (GitHub #1).
 - Fixed the Name Entry overlay persisting over VS menus.
 - Fixed 3–4 player online CSS/SSS leaver handling and 2v0/1P pruning.
 - Fixed first-run analog stick sampling and Left Stick dropping to digital-only after closing the Vita system keyboard (room chat / name entry) or Wi-Fi/Nearby dialog.

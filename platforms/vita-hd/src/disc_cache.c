@@ -92,7 +92,7 @@ static const struct { const char* name; int localized; } k_menu_files[] = {
     { "LbRb.dat",     0 },
     { "EfMnData.dat", 0 },
     { "EfCoData.dat", 0 },
-    { "ItCo.dat",     0 },
+    { "ItCo",         1 },   /* (the English game loads ItCo.usd, not ItCo.dat) */
     { "IfAll",        1 },
     { "LbMcGame",     1 },
     { "NtMemAc",      1 },

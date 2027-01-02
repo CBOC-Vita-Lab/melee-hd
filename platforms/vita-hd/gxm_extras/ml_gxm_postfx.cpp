@@ -286,6 +286,69 @@ static constexpr char kSolidColorFs[] =
 
 static const char* const kSolidColorFsUniforms[] = {"u_a"};
 
+// ============================================================================
+// 6. Edge Smoothing at the screen's own size (Anti-Aliasing Off, 960x544 1:1)
+// ============================================================================
+// What EdgeAaCas does for the picture, with far less work. EdgeAaCas costs 8.8 to 9.2 ms on the console at 960x544: all five of its first reads are
+// dependent (each coordinate is clamped in the fragment program), and 15 to 33 % of a Melee picture's pixels count as edges at strength 6, in every corner
+// of it, so nearly every group of pixels runs the long side of the branch with its four further dependent reads.
+// Here every read is at a coordinate the vertex program made (the unit reads it before the fragment program starts), nothing branches, and there are about
+// twelve instructions: the pixel moves towards the mean of four reads half a texel away along the axes (through the bilinear filter: half the pixel, half
+// its four neighbours) where those differ. By the costs measured in the Galaxy port (0.9 ms for a full-screen blit, 0.15 ms an instruction) that is about
+// 3 ms; it has not been measured in Melee yet. It is closer to a 4x supersampled picture than EdgeAaCas (Battlefield 1.5 dB, Peach's Castle 0.4 dB), and
+// thin lines and the damage numbers stay cleaner.
+// Only for a whole texture with no sharpening and no debanding (the sampler's own clamp is the limit); EdgeAaCas is there for the rest, and when this
+// one does not compile. Uniforms:
+//   VS u_a = rect (u0, v0, du, dv)
+//   VS u_b = size (texW, texH, invW, invH)
+//   FS u_a = (luma weights / ramp, -threshold / ramp)
+// REQUIRES SCE_GXM_TEXTURE_FILTER_LINEAR on u_src.
+static constexpr char kEdgeSmoothVs[] =
+    "void main(\n"
+    "    float4 a_pos,\n"
+    "    uniform float4 u_a,\n"
+    "    uniform float4 u_b,\n"
+    "    out float4 v_pos : POSITION,\n"
+    "    out float2 v_uv : TEXCOORD0,\n"
+    "    out float2 v_tex1 : TEXCOORD1,\n"
+    "    out float2 v_tex2 : TEXCOORD2,\n"
+    "    out float2 v_tex3 : TEXCOORD3,\n"
+    "    out float2 v_tex4 : TEXCOORD4\n"
+    ") {\n"
+    "    float2 uv = u_a.xy + (a_pos.xy * 0.5f + 0.5f) * u_a.zw;\n"
+    "    float2 h = u_b.zw * 0.5f;\n"
+    "    v_uv = uv;\n"
+    "    v_tex1 = uv - float2(h.x, 0.0f);\n"
+    "    v_tex2 = uv + float2(h.x, 0.0f);\n"
+    "    v_tex3 = uv - float2(0.0f, h.y);\n"
+    "    v_tex4 = uv + float2(0.0f, h.y);\n"
+    "    v_pos = float4(a_pos.xy, 0.0f, 1.0f);\n"
+    "}\n";
+
+static constexpr char kEdgeSmoothFs[] =
+    "fixed4 main(\n"
+    "    float2 v_uv : TEXCOORD0,\n"
+    "    float2 v_tex1 : TEXCOORD1,\n"
+    "    float2 v_tex2 : TEXCOORD2,\n"
+    "    float2 v_tex3 : TEXCOORD3,\n"
+    "    float2 v_tex4 : TEXCOORD4,\n"
+    "    uniform sampler2D u_src : TEXUNIT0,\n"
+    "    uniform float4 u_a\n"
+    ") : COLOR {\n"
+    "    half3 c = half3(tex2D(u_src, v_uv).rgb);\n"
+    "    half3 l = half3(tex2D(u_src, v_tex1).rgb);\n"
+    "    half3 r = half3(tex2D(u_src, v_tex2).rgb);\n"
+    "    half3 u = half3(tex2D(u_src, v_tex3).rgb);\n"
+    "    half3 d = half3(tex2D(u_src, v_tex4).rgb);\n"
+    "    half3 e = abs(l - r) + abs(u - d);\n"
+    "    half w = saturate(dot(e, half3(u_a.xyz)) + half(u_a.w));\n"
+    "    half3 o = c + ((l + r + u + d) * 0.25h - c) * w;\n"
+    "    return fixed4(o, 1.0h);\n"
+    "}\n";
+
+static const char* const kEdgeSmoothVsUniforms[] = {"u_a", "u_b"};
+static const char* const kEdgeSmoothFsUniforms[] = {"u_a"};
+
 static const PostFxShaderDesc kDescs[static_cast<uint32_t>(PostFxId::Count)] = {
     {
         PostFxId::EdgeAaCas,
@@ -381,6 +444,25 @@ static const PostFxShaderDesc kDescs[static_cast<uint32_t>(PostFxId::Count)] = {
         false,
         false,
         false,
+    },
+    {
+        PostFxId::EdgeSmooth,
+        "ml14.postfx.edge_smooth",
+        "ml14.postfx.edge_smooth.vs",
+        "ml14.postfx.edge_smooth.fs",
+        kEdgeSmoothVs,
+        static_cast<uint32_t>(sizeof(kEdgeSmoothVs) - 1u),
+        kEdgeSmoothFs,
+        static_cast<uint32_t>(sizeof(kEdgeSmoothFs) - 1u),
+        kEdgeSmoothVsUniforms,
+        static_cast<uint32_t>(sizeof(kEdgeSmoothVsUniforms) / sizeof(kEdgeSmoothVsUniforms[0])),
+        kEdgeSmoothFsUniforms,
+        static_cast<uint32_t>(sizeof(kEdgeSmoothFsUniforms) / sizeof(kEdgeSmoothFsUniforms[0])),
+        kPostFxSamplerName,
+        kPostFxSamplerUnit,
+        false,
+        true,
+        true,
     },
 };
 
@@ -493,6 +575,22 @@ void PackEdgeAaCasUniforms(int srcX, int srcY, int srcW, int srcH,
     out.fs_u_d[1] = deband ? (1.0f / 255.0f) : 0.0f;
     out.fs_u_d[2] = 0.0f;
     out.fs_u_d[3] = 0.0f;
+}
+
+void PackEdgeSmoothUniforms(int texW, int texH, float edgeThreshold, EdgeSmoothUniforms& out) noexcept {
+    ComputePostFxUvRect(0, 0, texW, texH, texW, texH, false, out.vs_u_a, nullptr);
+    const float tw = texW > 0 ? static_cast<float>(texW) : 1.0f;
+    const float th = texH > 0 ? static_cast<float>(texH) : 1.0f;
+    out.vs_u_b[0] = tw;
+    out.vs_u_b[1] = th;
+    out.vs_u_b[2] = 1.0f / tw;
+    out.vs_u_b[3] = 1.0f / th;
+    // (0.32: about as many pixels change as with EdgeAaCas at the same slider position; full strength 0.05 above the threshold)
+    constexpr float kRamp = 0.05f;
+    out.fs_u_a[0] = 0.299f / kRamp;
+    out.fs_u_a[1] = 0.587f / kRamp;
+    out.fs_u_a[2] = 0.114f / kRamp;
+    out.fs_u_a[3] = -0.32f * std::clamp(edgeThreshold, 0.0f, 1.0f) / kRamp;
 }
 
 void PackCasSharpenUniforms(int srcX, int srcY, int srcW, int srcH,

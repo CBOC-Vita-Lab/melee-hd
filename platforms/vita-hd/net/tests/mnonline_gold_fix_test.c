@@ -3,7 +3,7 @@
  *      calling oc_after_choose(OC_AFTER_NEW) and showing the "LEAVE" prompt while waiting.
  *   2. lobbyFrame(): member menu tracks target slot/code and closes cleanly if the target leaves
  *      (never redirecting Kick/Mute/Block onto yourself or another player).
- *   3. handleKeyboard(): 80-char chat messages are passed intact to oc_room_chat_send() (not truncated at 39).
+ *   3. keyboardAnswer(): 80-char chat messages are passed intact to oc_room_chat_send() (not truncated at 39).
  *   4. profileFrame() & rankedFrame(): when oc_profile()->state == OC_ERROR, render error state and
  *      retry on MenuInput_Confirm instead of spinning forever. */
 #include <math.h>
@@ -54,6 +54,9 @@ static bool m_room_join_spec = false;
 static int m_room_create_calls = 0;
 static OcRoomCreate m_last_create;
 static int m_friend_block_calls = 0;
+static int m_accept_calls = 0;
+static char m_launch_code[24];
+static int m_added = -1;
 static char m_friend_block_code[24];
 static int m_launch_calls = 0;
 static int m_launch_what = -1;
@@ -69,6 +72,12 @@ static char m_toast_room[8];
 static char m_last_chat[128];
 static char m_kb_reply[128];
 static int m_kb_state = 0;
+static int m_ime_open_rc = 0, m_ime_opens = 0, m_ime_aborts = 0;
+static char m_ime_initial[128];
+static char m_registered[32], m_added_code[32], m_unblocked[32], m_my_status[48];
+static bool m_tap = false;
+static float m_tap_x, m_tap_y;
+static u64 m_repeat = 0;
 static u32 m_next_input = 0;
 
 /* Optional weak hooks overridden in test */
@@ -76,8 +85,9 @@ const char* hdsvc_match_id(void) { return m_match_id_str; }
 bool hdsvc_update_required(void) { return m_update_req; }
 bool melee_vita_is_pstv(void) { return m_is_pstv; }
 int hd_ime_available(void) { return m_ime_avail; }
+int hdsvc_friend_added(char* name, int cap) { snprintf(name, (size_t)cap, "Bob"); return m_added; }
 bool gmOnline_HubLaunch(int what, const char* arg) {
-    (void)arg;
+    snprintf(m_launch_code, sizeof m_launch_code, "%s", arg ? arg : "");
     m_launch_calls++;
     m_launch_what = what;
     return m_launch_ret;
@@ -102,6 +112,7 @@ static int g_fails = 0;
 static HSD_Text g_dummy_tx[A_COUNT];
 static int g_dummy_entry = 1;
 static char g_captured_text[256][96];
+static float g_captured_y[256];
 static int g_captured_n = 0;
 
 static void reset_captured_text(void) { g_captured_n = 0; }
@@ -112,7 +123,7 @@ static bool captured_contains(const char* needle) {
     }
     for (a = 0; a < A_COUNT; a++) {
         Slot* s = slots_of(a);
-        for (i = 0; i < cur[a]; i++) {
+        for (i = 0; i < cur[a] && i < pool_n[a]; i++) {
             if (strstr(s[i].str, needle) != NULL) return true;
         }
     }
@@ -132,15 +143,24 @@ void GXColor4u8(u8 r, u8 g, u8 b, u8 a) { (void)r; (void)g; (void)b; (void)a; }
 void hsd_80391A04(float scale_x, float scale_y, int line_width) { (void)scale_x; (void)scale_y; (void)line_width; }
 void lbAudioAx_80024030(s32 id) { (void)id; }
 u32 mn_80229624(u32 port) { (void)port; return m_next_input; }
+u64 gm_801A36C0(u8 port) { (void)port; return m_repeat; }
+/* a finger (mntouch.c) */
+void mnTouch_Begin(void) {}
+void mnTouch_Row(float x, float y, float w, float h, bool sel, u32 p) { (void)x;(void)y;(void)w;(void)h;(void)sel;(void)p; }
+void mnTouch_RowPart(float x, float w, u32 p) { (void)x;(void)w;(void)p; }
+void mnTouch_Tab(float x, float y, float w, float h, bool sel) { (void)x;(void)y;(void)w;(void)h;(void)sel; }
+void mnTouch_Button(float x, float y, float w, float h, u32 p) { (void)x;(void)y;(void)w;(void)h;(void)p; }
+bool mnTouch_TakeTap(float* x, float* y) { if (!m_tap) return false; m_tap = false; *x = m_tap_x; *y = m_tap_y; return true; }
 void mnOnlineLobby_CreateBackdrop(void) {}
 void mnOnlineLobby_Destroy(void) {}
 
 void HSD_SisLib_803A5CC4(HSD_Text* t) { (void)t; }
 HSD_Text* HSD_SisLib_803A6754(s32 a, s32 b) { (void)a; return &g_dummy_tx[b >= 0 && b < A_COUNT ? b : 0]; }
 int HSD_SisLib_803A6B98(HSD_Text* t, float x, float y, const char* fmt, ...) {
-    (void)t; (void)x; (void)y;
+    (void)t; (void)x;
     if (fmt && fmt[0] && g_captured_n < 256) {
         va_list ap;
+        g_captured_y[g_captured_n] = y;
         va_start(ap, fmt);
         vsnprintf(g_captured_text[g_captured_n++], sizeof g_captured_text[0], fmt, ap);
         va_end(ap);
@@ -187,7 +207,7 @@ const char* oc_error(void) { return m_err_str; }
 void oc_status_request(void) { m_status_req_calls++; }
 const OcStatus* oc_status(void) { return &m_status; }
 const OcAccount* oc_account(void) { return &m_acct; }
-void oc_register(const char* n) { (void)n; }
+void oc_register(const char* n) { snprintf(m_registered, sizeof m_registered, "%s", n); }
 void oc_rename(const char* n) { (void)n; }
 void oc_set_relay_only(bool on) { (void)on; }
 void oc_set_input_delay(int d) { (void)d; }
@@ -195,19 +215,14 @@ void oc_set_ping_hud(bool on) { (void)on; }
 void oc_set_replays(bool on) { (void)on; }
 void oc_delete_account(void) {}
 OcState oc_op(void) { return m_op; }
-void oc_keyboard_open(const char* t, const char* i, int m) { (void)t; (void)i; (void)m; }
-int oc_keyboard_poll(char* out, int out_size) {
-    if (m_kb_state == 1) {
-        snprintf(out, (size_t)out_size, "%s", m_kb_reply);
-        m_kb_state = 0;
-        return 1;
-    }
-    if (m_kb_state < 0) {
-        int r = m_kb_state;
-        m_kb_state = 0;
-        return r;
-    }
-    return m_kb_state;
+/* the console's own keyboard: m_ime_open_rc = what opening answers, m_kb_state = what polling answers (0 = still up) */
+int hd_ime_open(const char* t, const char* i, int m, int k) { (void)t; (void)m; (void)k; m_ime_opens++; snprintf(m_ime_initial, sizeof m_ime_initial, "%s", i); return m_ime_open_rc; }
+void hd_ime_abort(void) { m_ime_aborts++; }
+int hd_ime_poll(char* out, int out_size) {
+    int r = m_kb_state;
+    m_kb_state = 0;
+    if (r == 1) snprintf(out, (size_t)out_size, "%s", m_kb_reply);
+    return r;
 }
 void oc_profile_request(const char* code) {
     m_prof_req_calls++;
@@ -244,16 +259,17 @@ void oc_after_choose(int c) { m_after_choose_calls++; m_after_last_choice = c; m
 void oc_after_add_friend(void) {}
 void oc_friends_request(void) { m_friends_req_calls++; }
 const OcFriends* oc_friends(void) { return &m_friends; }
-void oc_friend_add(const char* c) { (void)c; }
-void oc_friend_accept(const char* c) { (void)c; }
+void oc_friend_add(const char* c) { snprintf(m_added_code, sizeof m_added_code, "%s", c); }
+void oc_friend_accept(const char* c) { (void)c; m_accept_calls++; }
 void oc_friend_decline(const char* c) { (void)c; }
 void oc_friend_remove(const char* c) { (void)c; }
 void oc_friend_block(const char* c) {
     m_friend_block_calls++;
     snprintf(m_friend_block_code, sizeof m_friend_block_code, "%s", c ? c : "");
 }
+void oc_friend_unblock(const char* c) { snprintf(m_unblocked, sizeof m_unblocked, "%s", c); }
 void oc_friend_invite(const char* c) { (void)c; }
-void oc_friend_set_status(const char* t) { (void)t; }
+void oc_friend_set_status(const char* t) { snprintf(m_my_status, sizeof m_my_status, "%s", t); }
 bool oc_toast_take(char* o, int n, char* r) {
     if (!m_toast_pending) return false;
     m_toast_pending = false;
@@ -270,6 +286,354 @@ void oc_conntest_start(void) {}
 const OcConnTest* oc_conntest(void) { return &m_ct; }
 bool oc_notice_take(char* o, int n) { (void)o; (void)n; return false; }
 int oc_text_filter(const char* s) { (void)s; return 0; }
+
+/* ---- the game's own keyboard, whole frames of the hub ------------------ */
+static int peak[A_COUNT];   /* the most text slots any frame asked for */
+static void slotPeak(void) { int a; for (a = 0; a < A_COUNT; a++) if (cur[a] > peak[a]) peak[a] = cur[a]; }
+static void kbf(u32 in) { m_next_input = in; mnOnlineHub_Frame(); slotPeak(); m_next_input = 0; }
+static void tapAt(float x, float y) { m_tap = true; m_tap_x = x; m_tap_y = y; kbf(0); }
+static void tapKey(char c) {
+    int r, i;
+    for (r = 0; r < 4; r++) for (i = 0; i < 10; i++) if (kbKeyAt(r, i) == c) { tapAt(KB_X + i * KB_PITCH_X + KB_KEY_W / 2, KB_Y + r * KB_PITCH_Y + KB_KEY_H / 2); return; }
+    CHECK(false, "no key for '%c' on this page", c);
+}
+static void tapFn(int f) { tapAt(kb_fn[f].x + kb_fn[f].w / 2, KB_Y + 4 * KB_PITCH_Y + KB_KEY_H / 2); }
+static void openKb(KbWhy why, const char* initial, int max) {
+    nav_n = 1; nav[0] = S_HUB; dlg.on = false; wait_for = W_NONE; notice_line[0] = 0;
+    startKeyboard(why, "TITLE", initial, max);
+    kbf(MenuInput_AButton | MenuInput_Confirm);   /* the press that opened it must not type */
+}
+static void keyboardTests(void)
+{
+    static const u32 dirs[4] = { MenuInput_Up, MenuInput_Down, MenuInput_Left, MenuInput_Right };
+    unsigned rnd = 12345;
+    int i, k;
+    printf("=== the keyboard ===\n");
+    m_op = OC_IDLE; m_ime_opens = m_ime_aborts = 0;
+    openKb(K_NAME, "", 10);
+    CHECK(kb_why == K_NAME && kb.text[0] == 0, "the press that opens it types nothing");
+    tapKey('F'); tapKey('o'); tapKey('x');
+    CHECK(!strcmp(kb.text, "Fox"), "a finger types: one capital, then small letters (%s)", kb.text);
+    kbf(MenuInput_LTrigger); tapKey('Z');
+    CHECK(!strcmp(kb.text, "FoxZ"), "L: capitals (%s)", kb.text);
+    m_repeat = PAD_BUTTON_X; kbf(0); kbf(0); m_repeat = 0;
+    CHECK(!strcmp(kb.text, "Fo"), "holding SQUARE deletes on (%s)", kb.text);
+    kbf(MenuInput_YButton); tapFn(KBF_SPACE); tapKey('1');
+    CHECK(!strcmp(kb.text, "Fo  1"), "TRIANGLE and SPACE (%s)", kb.text);
+    tapFn(KBF_DELETE); tapFn(KBF_DELETE); tapFn(KBF_DELETE); tapFn(KBF_SYMBOLS);
+    CHECK(!strcmp(kb.text, "Fo") && !kb.symbols, "no symbols in a name");
+    tapAt(KB_X + 9 * KB_PITCH_X + 20, KB_Y + 2 * KB_PITCH_Y + 20);
+    CHECK(!strcmp(kb.text, "Fo"), "a key that does not belong in a name does nothing");
+    CHECK(m_ime_opens == 0, "the console's keyboard is never opened unasked");
+    m_registered[0] = 0;
+    kbf(MenuInput_StartButton | MenuInput_Confirm);
+    CHECK(kb_why == K_NONE && !strcmp(m_registered, "Fo") && wait_for == W_REGISTER, "START: done, and the name is registered");
+    openKb(K_NAME, "Fox", 10);
+    m_registered[0] = 0;
+    kbf(MenuInput_Back);
+    CHECK(kb_why == K_NONE && !m_registered[0] && wait_for == W_NONE, "CIRCLE: cancelled, nothing sent");
+    openKb(K_NAME, "Fox", 10); tapFn(KBF_CANCEL);
+    CHECK(kb_why == K_NONE && !m_registered[0], "CANCEL key");
+    openKb(K_NAME, "", 10); kbf(MenuInput_StartButton | MenuInput_Confirm);
+    CHECK(kb_why == K_NONE && !m_registered[0] && !dlg.on, "an empty answer is a cancel");
+
+    openKb(K_FRIENDADD, "", 18);
+    tapKey('W'); tapKey('S'); tapKey('#'); tapKey('1'); tapKey('5'); tapKey('4');
+    CHECK(!strcmp(kb.text, "WS#154"), "a code: capitals and # (%s)", kb.text);
+    tapFn(KBF_DONE);
+    CHECK(!strcmp(m_added_code, "WS#154") && wait_for == W_FRIENDADD, "DONE key: the request goes to %s", m_added_code);
+
+    openKb(K_CHAT, "", 80);
+    tapKey('G'); tapKey('g'); kbf(MenuInput_RTrigger); tapKey('!'); tapKey('?'); kbf(MenuInput_RTrigger); tapKey('a');
+    CHECK(!strcmp(kb.text, "Gg!?a"), "chat: symbols with R (%s)", kb.text);
+    for (i = 0; i < 100; i++) tapKey('a');
+    CHECK(strlen(kb.text) == 80, "stops at 80 characters (%d)", (int) strlen(kb.text));
+    m_last_chat[0] = 0; tapFn(KBF_DONE);
+    CHECK(strlen(m_last_chat) == 80, "80 characters reach the room");
+
+    /* the console's keyboard: every way out leads back */
+    openKb(K_CHAT, "", 80); tapKey('H'); tapKey('i');
+    m_ime_open_rc = -1; tapAt(535, 100); m_ime_open_rc = 0;
+    CHECK(!kb.sys && kb_why == K_CHAT && !strcmp(kb.text, "Hi") && notice_line[0], "VITA KEYBOARD that does not open: a notice, and the text stays");
+    m_ime_avail = 0; i = m_ime_opens; tapAt(535, 100); m_ime_avail = 1;
+    CHECK(!kb.sys && m_ime_opens == i && kb_why == K_CHAT, "VITA KEYBOARD that is not available is not opened");
+    tapAt(535, 100);
+    CHECK(kb.sys && !strcmp(m_ime_initial, "Hi"), "VITA KEYBOARD opens with the text so far");
+    for (i = 0; i < 600; i++) kbf(0);
+    CHECK(kb.sys, "it may stay open as long as it likes");
+    m_ime_aborts = 0; kbf(MenuInput_Back);
+    CHECK(m_ime_aborts == 1, "nothing on the screen: CIRCLE sends it away");
+    for (i = 0; i < 61; i++) kbf(0);
+    CHECK(!kb.sys && kb_why == K_CHAT && !strcmp(kb.text, "Hi"), "... and this keyboard is back with the text, even when the system never answers");
+    tapAt(535, 100); m_kb_state = -1; kbf(0);
+    CHECK(!kb.sys && kb_why == K_CHAT, "cancelled there: back here");
+    tapAt(535, 100); snprintf(m_kb_reply, sizeof m_kb_reply, "Hello there"); m_kb_state = 1; m_last_chat[0] = 0; kbf(0);
+    CHECK(kb_why == K_NONE && !strcmp(m_last_chat, "Hello there"), "accepted there: done (%s)", m_last_chat);
+
+    /* an invite while typing: it stays off the keys, START still means DONE, and it can be answered afterwards */
+    wait_for = W_NONE; m_op = OC_IDLE; m_room.state = OC_IDLE; toast.t = 0; toast.missed = false;
+    openKb(K_CHAT, "", 80); tapKey('H');
+    m_toast_pending = true; snprintf(m_toast_text, sizeof m_toast_text, "Bob invited you to a room"); snprintf(m_toast_room, sizeof m_toast_room, "INV777");
+    { int over = 0, hint = 0, wrong = 0;
+      for (i = 0; i < 400; i++) {
+          int j;
+          reset_captured_text(); kbf(0);
+          if (!captured_contains("Bob invited you")) continue;
+          hint += captured_contains("FINISH TYPING TO JOIN");
+          wrong += captured_contains("PRESS START TO JOIN");
+          for (j = 0; j < g_captured_n; j++) if (strstr(g_captured_text[j], "Bob invited") && g_captured_y[j] * 1.0f > KB_Y - 60.0f) over++;
+      }
+      CHECK(hint == 300 && wrong == 0 && over == 0, "an invite while typing: shown %d frames, %d with the wrong hint, %d over the keyboard", hint, wrong, over);
+    }
+    m_room_join_calls = 0; m_last_chat[0] = 0;
+    kbf(MenuInput_StartButton | MenuInput_Confirm);
+    CHECK(m_room_join_calls == 0 && !strcmp(m_last_chat, "H") && kb_why == K_NONE, "START finishes the text and joins nothing");
+    wait_for = W_NONE; dlg.on = false; nav_n = 1; nav[0] = S_HUB;
+    reset_captured_text(); kbf(0);
+    CHECK(captured_contains("PRESS START TO JOIN"), "the invite comes up again when the player is free");
+    kbf(MenuInput_StartButton | MenuInput_Confirm);
+    CHECK(m_room_join_calls == 1 && !strcmp(m_room_join_code, "INV777"), "... and START joins");
+    wait_for = W_NONE; m_room.state = OC_IDLE; toast.t = 0; toast.missed = false;
+    openKb(K_CHAT, "", 80); m_toast_pending = true; kbf(0);
+    for (i = 0; i < 7300; i++) kbf(0);
+    kbf(MenuInput_Back); reset_captured_text(); kbf(0);
+    CHECK(!captured_contains("Bob invited you"), "two minutes later it is not brought up again");
+    openKb(K_CHAT, "", 80); m_toast_pending = true; kbf(0);
+    m_room.state = OC_READY; snprintf(m_room.code, sizeof m_room.code, "INV777");
+    kbf(MenuInput_Back); reset_captured_text(); kbf(0);
+    CHECK(!captured_contains("Bob invited you"), "nor when the player is in that room already");
+    memset(&m_room, 0, sizeof m_room); toast.t = 0; toast.missed = false; nav_n = 1; nav[0] = S_HUB;
+    memset(&dlg, 0, sizeof dlg); dlg.on = true; m_toast_pending = true; kbf(0); reset_captured_text(); kbf(0);
+    CHECK(captured_contains("CLOSE THIS BOX TO JOIN") && !captured_contains("PRESS START TO JOIN"), "over a question: the hint says to close it");
+    m_room_join_calls = 0; kbf(MenuInput_StartButton); CHECK(m_room_join_calls == 0, "... and START does not join under it");
+    dlg.on = false; toast.t = 0; toast.missed = false;
+
+    /* any keys at all: the cursor is always on a usable key, the text inside its limits, and CIRCLE always closes it */
+    for (k = 0; k < 3; k++) {
+        static const KbWhy whys[3] = { K_NAME, K_FRIENDADD, K_CHAT };
+        static const int maxs[3] = { 10, 18, 80 };
+        int bad = 0;
+        openKb(whys[k], "", maxs[k]);
+        for (i = 0; i < 20000; i++) {
+            size_t n, j;
+            rnd = rnd * 1103515245u + 12345u;
+            switch ((rnd >> 16) % 12) {
+            case 0: case 1: case 2: case 3: case 4: case 5: kbf(dirs[(rnd >> 20) & 3]); break;
+            case 6: case 7: kbf(MenuInput_AButton | MenuInput_Confirm); break;
+            case 8: tapAt((float) ((rnd >> 8) % 900) - 130, (float) ((rnd >> 18) % 480)); break;
+            case 9: kbf((rnd >> 24) & 1 ? MenuInput_LTrigger : MenuInput_RTrigger); break;
+            case 10: m_repeat = PAD_BUTTON_X; kbf(0); m_repeat = 0; break;
+            default: kbf(MenuInput_YButton); break;
+            }
+            if (kb.sys) { m_kb_state = -1; kbf(0); }
+            if (kb_why == K_NONE) { dlg.on = false; wait_for = W_NONE; openKb(whys[k], "", maxs[k]); continue; }
+            n = strlen(kb.text);
+            if ((int) n > maxs[k]) bad++;
+            for (j = 0; j < n; j++) if (!kbAllows(kb.text[j])) bad++;
+            if (kb.row < 0 || kb.row > KB_ROW_SYSTEM) bad++;
+            else if (kb.row < KB_ROW_FN ? kbKeyAt(kb.row, kb.col) == 0 : kb.row == KB_ROW_FN && !kbFnEnabled(kb.fn)) bad++;
+        }
+        CHECK(bad == 0, "20000 random presses (%d): %d bad states", k, bad);
+        kbf(MenuInput_Back);
+        CHECK(kb_why == K_NONE, "and CIRCLE closes it");
+    }
+    dlg.on = false; wait_for = W_NONE;
+    nav_n = 1; nav[0] = S_HUB;
+}
+
+/* ---- friends and direct connect by code ---------------------------------- */
+static void twoFriends(void) {
+    memset(&m_friends, 0, sizeof m_friends);
+    m_friends.state = OC_READY;
+    m_friends.count = 2;
+    snprintf(m_friends.friends[0].name, 16, "Bob"); snprintf(m_friends.friends[0].code, 20, "BOB#222"); m_friends.friends[0].presence = OC_ONLINE;
+    snprintf(m_friends.friends[1].name, 16, "Carol"); snprintf(m_friends.friends[1].code, 20, "CAROL#333"); m_friends.friends[1].presence = OC_OFFLINE;
+}
+static void frame(void (*screen)(u32), u32 in) { uiBegin(); screen(in); slotPeak(); uiEnd(); }
+
+static void friendsTests(void) {
+    static const struct { const char* typed; const char* code; } codes[] = {
+        { "KIRA#482", "KIRA#482" }, { "kira-482", "KIRA#482" }, { "kira 482", "KIRA#482" }, { "KIRA # 482", "KIRA#482" },
+        { "KIRA482", "KIRA#482" }, { "AB12#1234", "AB12#1234" },
+        { "KIRA", NULL }, { "KIRA#48", NULL }, { "ABCD EFGH", NULL }, { "ACE1234", NULL }, { "TOOLONGTAG#482", NULL }, { "KIRA##482", NULL },
+    };
+    size_t i;
+    char out[24];
+    int act;
+
+    printf("=== friends ===\n");
+    for (i = 0; i < sizeof codes / sizeof codes[0]; i++) {
+        bool ok = normalizeConnectInput(codes[i].typed, out, sizeof out);
+        CHECK(codes[i].code ? ok && !strcmp(out, codes[i].code) : !ok, "connect code '%s' -> %s", codes[i].typed, ok ? out : "refused");
+    }
+
+    memset(&dlg, 0, sizeof dlg); wait_for = W_NONE; kb_why = K_NONE;
+    memset(&m_room, 0, sizeof m_room);
+
+    /* the action under the menu cursor stays when the menu's rows change */
+    twoFriends(); friendsEnter();
+    frame(friendsFrame, 0);
+    frame(friendsFrame, MenuInput_Confirm);                  /* Bob's menu: CALL, PROFILE, REMOVE, BLOCK */
+    frame(friendsFrame, MenuInput_Down);
+    frame(friendsFrame, MenuInput_Down);                     /* REMOVE */
+    m_friends.friends[0].presence = OC_IN_ROOM; snprintf(m_friends.friends[0].room, 8, "RM1"); /* JOIN appears on top */
+    frame(friendsFrame, MenuInput_Confirm);
+    CHECK(dlg.on && dlg.action == DA_REMOVE && !strcmp(dlg.arg, "BOB#222"), "menu: REMOVE stays REMOVE when JOIN appears (dialog %d)", (int) dlg.action);
+    memset(&dlg, 0, sizeof dlg);
+    m_friend_block_calls = 0;
+    twoFriends(); m_friends.friends[0].presence = OC_IN_ROOM; snprintf(m_friends.friends[0].room, 8, "RM1"); friendsEnter();
+    frame(friendsFrame, 0);
+    frame(friendsFrame, MenuInput_Confirm);                  /* JOIN, CALL, PROFILE, REMOVE, BLOCK */
+    for (act = 0; act < 3; act++) frame(friendsFrame, MenuInput_Down); /* REMOVE */
+    m_friends.friends[0].presence = OC_ONLINE; m_friends.friends[0].room[0] = 0;
+    frame(friendsFrame, MenuInput_Confirm);
+    CHECK(m_friend_block_calls == 0 && dlg.on && dlg.action == DA_REMOVE, "menu: REMOVE does not turn into BLOCK when the room closes");
+    memset(&dlg, 0, sizeof dlg);
+
+    /* the list cursor stays on the player when the list is reordered */
+    twoFriends(); friendsEnter();
+    frame(friendsFrame, 0);                                   /* Bob is highlighted */
+    m_friends.friends[1].presence = OC_IN_ROOM; snprintf(m_friends.friends[1].room, 8, "RM1"); /* Carol sorts first */
+    frame(friendsFrame, MenuInput_Confirm);
+    CHECK(fr_menu == 1 && !strcmp(fr_menu_code, "BOB#222"), "list: the press opens the player that was shown (%s)", fr_menu_code);
+    twoFriends(); friendsEnter();
+    frame(friendsFrame, 0);
+    m_friends.friends[0] = m_friends.friends[1]; m_friends.count = 1;   /* Bob is gone */
+    frame(friendsFrame, MenuInput_Confirm);
+    CHECK(fr_menu == 0, "list: a press on a player that just left does nothing (%s)", fr_menu_code);
+
+    /* accept and block wait for the service's answer, which may be a refusal */
+    twoFriends(); m_friends.request_count = 1;
+    snprintf(m_friends.requests[0].name, 16, "Dan"); snprintf(m_friends.requests[0].code, 20, "DAN#444");
+    friendsEnter(); fr_tab = 1; m_op = OC_LOADING; notice_line[0] = 0; m_accept_calls = 0;
+    frame(friendsFrame, 0);
+    frame(friendsFrame, MenuInput_Confirm);
+    frame(friendsFrame, MenuInput_Confirm);                   /* ACCEPT */
+    CHECK(m_accept_calls == 1 && wait_for != W_NONE && !notice_line[0], "accept waits for the answer (notice '%s')", notice_line);
+    m_op = OC_ERROR; handleWait();
+    CHECK(dlg.on && !notice_line[0], "a refused accept is shown as a dialog");
+    memset(&dlg, 0, sizeof dlg);
+
+    /* the blocked players have a tab of their own, and unblocking waits for the answer */
+    twoFriends(); m_friends.blocked_count = 1;
+    snprintf(m_friends.blocked[0].name, 16, "Mal"); snprintf(m_friends.blocked[0].code, 20, "MAL#999");
+    friendsEnter(); wait_for = W_NONE; dlg.on = false; m_unblocked[0] = 0; m_op = OC_LOADING;
+    frame(friendsFrame, MenuInput_LTrigger);                  /* FRIENDS -> BLOCKED */
+    reset_captured_text(); frame(friendsFrame, 0);
+    CHECK(fr_tab == 3 && captured_contains("Mal") && captured_contains("MAL#999"), "blocked players are listed (tab %d)", fr_tab);
+    frame(friendsFrame, MenuInput_Confirm);
+    frame(friendsFrame, MenuInput_Confirm);                   /* UNBLOCK */
+    CHECK(!strcmp(m_unblocked, "MAL#999") && wait_for != W_NONE, "unblock from the list (%s)", m_unblocked);
+    wait_for = W_NONE; m_friends.blocked_count = 0; friendsEnter(); fr_tab = 3;
+    reset_captured_text(); frame(friendsFrame, 0);
+    CHECK(captured_contains("NOBODY BLOCKED"), "an empty block list says so");
+
+    m_added = 1; wait_for = W_FRIENDADD; m_op = OC_READY; handleWait();
+    CHECK(strstr(notice_line, "FRIENDS") != NULL && strstr(notice_line, "Bob") != NULL, "adding a friend again says so: '%s'", notice_line);
+    m_added = 0; wait_for = W_FRIENDADD; handleWait();
+    CHECK(!strcmp(notice_line, "FRIEND REQUEST SENT"), "a new request: '%s'", notice_line);
+
+    /* quick call calls the contact that was shown */
+    twoFriends(); m_acct.registered = true; m_status.state = OC_READY; m_status.maintenance = false;
+    directEnter(); dir_pane = 1; nav_n = 1; nav[0] = S_DIRECT;
+    m_friends.friends[1].presence = OC_ONLINE;
+    frame(directFrame, 0);                                    /* Bob is highlighted */
+    m_friends.friends[1].presence = OC_IN_ROOM; snprintf(m_friends.friends[1].room, 8, "RM1");
+    m_launch_ret = true; m_launch_code[0] = 0;
+    frame(directFrame, MenuInput_YButton);
+    CHECK(!strcmp(m_launch_code, "BOB#222"), "quick call: calls the player shown (%s)", m_launch_code);
+
+    /* hanging up before the service answered the call */
+    m_room.state = OC_IDLE; m_op = OC_LOADING; wait_cancel_room = false; nav_n = 2; nav[0] = S_DIRECT; nav[1] = S_CALL; call_t = 0;
+    frame(callFrame, MenuInput_Back);
+    CHECK(wait_cancel_room, "hang up while dialling leaves the room when it arrives");
+    wait_cancel_room = false; m_op = OC_IDLE; nav_n = 1; nav[0] = S_HUB;
+
+    /* an invite can be answered from the list, long after its toast */
+    twoFriends(); m_room.state = OC_IDLE;
+    m_friends.invite_count = 1; snprintf(m_friends.invites[0].from_code, 20, "BOB#222"); snprintf(m_friends.invites[0].room, 8, "K7QM4D");
+    nav_n = 2; nav[0] = S_HUB; nav[1] = S_FRIENDS; friendsEnter(); wait_for = W_NONE; dlg.on = false; kb_why = K_NONE;
+    reset_captured_text(); frame(friendsFrame, 0);
+    CHECK(captured_contains("INVITED YOU"), "the friend who invited you is marked");
+    frame(friendsFrame, MenuInput_Confirm);
+    reset_captured_text(); frame(friendsFrame, 0);
+    CHECK(captured_contains("ACCEPT INVITE"), "his menu starts with ACCEPT INVITE");
+    m_room_join_code[0] = 0; frame(friendsFrame, MenuInput_Confirm);
+    CHECK(!strcmp(m_room_join_code, "K7QM4D") && wait_for == W_JOIN, "and it joins his room (%s)", m_room_join_code);
+    wait_for = W_NONE;
+
+    /* from a room: R opens the friends, whose menu invites and does not call away */
+    twoFriends(); memset(&m_room, 0, sizeof m_room); m_room.state = OC_READY; m_room.you_host = true; m_room.member_count = 1; m_room.members[0].you = true;
+    nav_n = 2; nav[1] = S_LOBBY; lobby_menu = 0;
+    reset_captured_text(); frame(lobbyFrame, 0);
+    CHECK(captured_contains("INVITE"), "the room shows R: INVITE");
+    frame(lobbyFrame, MenuInput_RTrigger);
+    CHECK(nav_n == 3 && nav[2] == S_FRIENDS, "R opens the friends");
+    frame(friendsFrame, 0); frame(friendsFrame, MenuInput_Confirm);
+    reset_captured_text(); frame(friendsFrame, 0);
+    CHECK(captured_contains("INVITE TO MY ROOM") && !captured_contains("CALL FRIEND"), "their menu: INVITE TO MY ROOM, no call out of the room");
+    frame(friendsFrame, MenuInput_Confirm);
+    CHECK(wait_for == W_INVITE, "the invite is sent");
+    m_op = OC_READY; handleWait(); m_op = OC_IDLE;
+    CHECK(nav[nav_n - 1] == S_LOBBY && !strcmp(notice_line, "INVITE SENT"), "and the host is back in the room");
+    wait_for = W_NONE; m_room.state = OC_IDLE;
+
+    /* sent requests, a blocked player, a cleared status */
+    twoFriends(); m_friends.sent_count = 6; snprintf(m_friends.sent[0], 16, "WolfPack99"); snprintf(m_friends.sent[1], 16, "WolfPack98"); snprintf(m_friends.sent[2], 16, "WolfPack97"); snprintf(m_friends.sent[3], 16, "WolfPack96");
+    nav_n = 2; nav[1] = S_FRIENDS; friendsEnter();
+    reset_captured_text(); frame(friendsFrame, 0);
+    CHECK(captured_contains("WAITING FOR AN ANSWER: WolfPack99, WolfPack98, WolfPack97, WolfPack96 +2"), "sent requests are listed");
+    kbOpen(KB_CODE, "", "ACE#123", 18); kb_why = K_FRIENDADD; keyboardAnswer(1);
+    m_op = OC_ERROR; snprintf(m_err_str, sizeof m_err_str, "you blocked that player; unblock first"); handleWait();
+    CHECK(dlg.on && dlg.action == DA_UNBLOCK && !strcmp(dlg.arg, "ACE#123"), "adding a blocked player offers to unblock");
+    dlg.just_opened = false; dlg.sel = 0; m_unblocked[0] = 0; uiBegin(); dlgFrame(MenuInput_Confirm); uiEnd();
+    CHECK(!strcmp(m_unblocked, "ACE#123"), "and does it (%s)", m_unblocked);
+    wait_for = W_NONE; dlg.on = false; m_op = OC_IDLE;
+    snprintf(m_my_status, sizeof m_my_status, "x"); kbOpen(KB_TEXT, "", "", 40); kb_why = K_STATUS; keyboardAnswer(1);
+    CHECK(!m_my_status[0] && !strcmp(notice_line, "STATUS CLEARED"), "an empty status clears it");
+    memset(&m_friends, 0, sizeof m_friends); nav_n = 1; nav[0] = S_HUB;
+}
+
+/* ---- every screen, filled to the brim: no frame may ask for more texts than there are slots ---- */
+static void slotTests(void) {
+    static const char* const nm[S_COUNT] = { "hub", "quick", "search", "rooms", "create", "lobby", "direct", "friends", "ranked", "strike", "boards", "profile", "conntest", "settings", "name", "after", "spectate", "call" };
+    int s, i, a, over = 0, left = 0;
+    memset(&m_prof, 0, sizeof m_prof); m_prof.state = OC_READY; snprintf(m_prof.name, sizeof m_prof.name, "KIRA"); snprintf(m_prof.code, sizeof m_prof.code, "KIRA#482"); m_prof.placed = true; m_prof.tier = OC_GOLD; m_prof.division = 2; m_prof.rating = 1500; m_prof.next_tier_rating = 1600; m_prof.sets = m_prof.wins = m_prof.losses = 9; m_prof.h2h_wins = 3; m_prof.streak = 4; m_prof.region = 2;
+    for (i = 0; i < 3; i++) { m_prof.mains[i].ch = i; m_prof.mains[i].games = 9; m_prof.mains[i].usage_pct = 30; m_prof.mains[i].win_pct = 50; }
+    memset(&m_matches, 0, sizeof m_matches); m_matches.state = OC_READY; m_matches.count = OC_MAX_MATCHES;
+    for (i = 0; i < OC_MAX_MATCHES; i++) { snprintf(m_matches.rows[i].opp_name, 16, "PLAYER%d", i); m_matches.rows[i].kind = i % 3; m_matches.rows[i].rating_change = 12; m_matches.rows[i].stage = 2; m_matches.rows[i].age_min = 100 * i; }
+    memset(&m_rooms, 0, sizeof m_rooms); m_rooms.state = OC_READY; m_rooms.count = m_rooms.total = OC_MAX_ROOMS;
+    for (i = 0; i < OC_MAX_ROOMS; i++) { OcRoomSummary* r = &m_rooms.rows[i]; snprintf(r->code, 8, "AAA%03d", i); snprintf(r->name, 24, "ROOM %d", i); snprintf(r->host, 16, "HOST%d", i); r->players = 3; r->max_players = 4; r->max_spectators = 2; r->badges = 63; r->ping_ms = 40; r->joinable = r->compatible = true; r->region = 2; }
+    memset(&m_room, 0, sizeof m_room); m_room.state = OC_READY; snprintf(m_room.code, 8, "K7QM4D"); snprintf(m_room.name, 24, "A ROOM WITH A LONG NAME"); m_room.you_host = true; m_room.member_count = OC_MAX_MEMBERS; m_room.max_players = 4; m_room.max_spectators = 2; m_room.badges = 63; m_room.rtt_ms = 40; m_room.p2p = true;
+    for (i = 0; i < OC_MAX_MEMBERS; i++) { OcMember* m = &m_room.members[i]; m->slot = i; snprintf(m->name, 16, "MEMBER%d", i); snprintf(m->code, 20, "MEM%d#123", i); m->host = m->you = i == 0; m->ping_ms = 40; m->ch = i; m->spectator = i > 3; m->ready = true; m->muted = i == 2; }
+    m_room.chat_count = OC_MAX_CHAT; for (i = 0; i < OC_MAX_CHAT; i++) { snprintf(m_room.chat[i].name, 16, "MEMBER%d", i); snprintf(m_room.chat[i].text, 84, "a line of chat that is rather long so that it has to go over two lines, maybe"); }
+    memset(&m_friends, 0, sizeof m_friends); m_friends.state = OC_READY;
+    m_friends.count = (int) (sizeof m_friends.friends / sizeof m_friends.friends[0]);
+    for (i = 0; i < m_friends.count; i++) { snprintf(m_friends.friends[i].name, 16, "FRIEND%d", i); snprintf(m_friends.friends[i].code, 20, "FRI%d#123", i); m_friends.friends[i].presence = i % 4; }
+    memset(&m_set, 0, sizeof m_set); m_set.state = OC_READY; m_set.phase = OC_SET_STRIKE; m_set.game = 2; m_set.wins[0] = m_set.wins[1] = 1; m_set.your_turn = true; snprintf(m_set.opponent, 16, "RIVAL"); m_set.pool_n = OC_MAX_POOL; for (i = 0; i < OC_MAX_POOL; i++) { m_set.pool[i] = 2 + i; m_set.banned[i] = i & 1; } m_set.deadline_sec = 20;
+    memset(&m_queue, 0, sizeof m_queue); m_queue.state = OC_READY; m_queue.searching = 12; m_queue.waited_sec = 30;
+    memset(&m_board, 0, sizeof m_board); m_board.state = OC_READY; m_board.count = OC_MAX_BOARD; m_board.season = 3; m_board.my_rank = 7;
+    for (i = 0; i < OC_MAX_BOARD; i++) { OcBoardRow* r = &m_board.rows[i]; r->rank = i + 1; snprintf(r->name, 16, "PLAYER%d", i); r->tier = OC_GOLD; r->rating = 1500; r->wins = r->losses = 10; r->ch = i % 26; r->me = i == 6; r->friend = i == 3; }
+    memset(&m_spec, 0, sizeof m_spec); m_spec.state = OC_READY; m_spec.live = true; snprintf(m_spec.name[0], 16, "KIRA"); snprintf(m_spec.name[1], 16, "RIVAL"); m_spec.stocks[0] = m_spec.stocks[1] = 4; m_spec.spectators = 3; m_spec.delay_sec = 2;
+    memset(&m_after, 0, sizeof m_after); m_after.can_add_friend = true; snprintf(m_after.opponent, 16, "RIVAL");
+    for (s = 0; s < S_COUNT; s++) {
+        int was[A_COUNT];
+        for (a = 0; a < A_COUNT; a++) { was[a] = peak[a]; peak[a] = 0; }
+        for (i = 0; i < 60; i++) {
+            static const u32 keys[6] = { 0, MenuInput_Down, MenuInput_Down, MenuInput_LTrigger, MenuInput_RTrigger, MenuInput_Right };
+            nav_n = 2; nav[0] = S_HUB; nav[1] = (Scr) s; dlg.on = false; wait_for = W_NONE; kb_why = K_NONE;
+            snprintf(toast.text, sizeof toast.text, "Bob invited you to a room"); snprintf(toast.room, sizeof toast.room, "INV777"); toast.t = 100; toast.missed = false;
+            kbf(keys[i % 6]);
+        }
+        printf("     %-9s texts: left %d/%d, centre %d/%d, right %d/%d\n", nm[s], peak[A_LEFT], POOL_L, peak[A_CENTER], POOL_C, peak[A_RIGHT], POOL_R);
+        if (peak[A_LEFT] > POOL_L || peak[A_CENTER] > POOL_C || peak[A_RIGHT] > POOL_R) { over++; printf("     ^^^ too many\n"); }
+        for (a = 0; a < A_COUNT; a++) { if (high[a] > pool_n[a]) left++; if (was[a] > peak[a]) peak[a] = was[a]; }
+    }
+    CHECK(over == 0, "%d full screens ask for more texts than there are slots", over);
+    CHECK(left == 0 && peak[A_LEFT] <= POOL_L && peak[A_CENTER] <= POOL_C && peak[A_RIGHT] <= POOL_R, "the whole run: at most %d / %d / %d texts a frame", peak[A_LEFT], peak[A_CENTER], peak[A_RIGHT]);
+    for (i = 0; i < 300; i++) { uiBegin(); for (a = 0; a < 200; a++) ui_text(a % A_COUNT, 10, 10, 0.5f, C_WHITE, "%d", a); uiEnd(); uiBegin(); uiEnd(); }
+    CHECK(high[A_LEFT] <= POOL_L && high[A_CENTER] <= POOL_C && high[A_RIGHT] <= POOL_R, "a screen with too many texts loses the last ones and touches nothing else");
+}
 
 int main(void) {
     /* 1. afterPanel(): MenuInput_Back escapes BOTH before choosing AND while waiting */
@@ -340,17 +704,15 @@ int main(void) {
     CHECK(lobby_menu == 0 && m_kick_calls == 0 && m_mute_calls == 0 && m_block_calls == 0,
           "lobby_menu closed safely when Carol replaced Bob in same slot");
 
-    /* 3. handleKeyboard(): 80-char chat message is NOT truncated to 39 chars */
-    printf("=== UI Test 3: handleKeyboard() 80-char chat buffer ===\n");
+    /* 3. keyboardAnswer(): 80-char chat message is NOT truncated to 39 chars */
+    printf("=== UI Test 3: keyboardAnswer() 80-char chat buffer ===\n");
     const char* msg80 = "12345678901234567890123456789012345678901234567890123456789012345678901234567890";
     CHECK(strlen(msg80) == 80, "test message is 80 chars");
     m_last_chat[0] = 0;
-    startKeyboard(K_CHAT, "CHAT", "", 80);
-    snprintf(m_kb_reply, sizeof m_kb_reply, "%s", msg80);
-    m_kb_state = 1;
-    handleKeyboard();
+    startKeyboard(K_CHAT, "CHAT", msg80, 80);
+    keyboardAnswer(1);
     CHECK(strlen(m_last_chat) == 80 && strcmp(m_last_chat, msg80) == 0,
-          "80-char chat passed intact through handleKeyboard() (len=%zu)", strlen(m_last_chat));
+          "80-char chat passed intact through keyboardAnswer() (len=%zu)", strlen(m_last_chat));
 
     /* 4. profileFrame() and rankedFrame() OC_ERROR rendering & Retry */
     printf("=== UI Test 4: profileFrame() & rankedFrame() OC_ERROR retry ===\n");
@@ -650,15 +1012,7 @@ int main(void) {
     mnOnlineHub_Frame();
     CHECK(nav[nav_n - 1] == S_HUB, "D98: late oc_op() response after cancel is ignored");
 
-    m_ime_avail = 0; notice_line[0] = 0;
-    startKeyboard(K_NAME, "NAME", "", 10);
-    CHECK(kb_why == K_NONE && strcmp(notice_line, "KEYBOARD NOT AVAILABLE") == 0,
-          "D98: unavailable IME shows KEYBOARD NOT AVAILABLE notice");
-    m_ime_avail = 1; notice_line[0] = 0; m_kb_state = -1;
-    startKeyboard(K_NAME, "NAME", "", 10);
-    handleKeyboard();
-    CHECK(kb_why == K_NONE && strcmp(notice_line, "KEYBOARD NOT AVAILABLE") == 0,
-          "D98: immediate IME open failure shows KEYBOARD NOT AVAILABLE notice");
+    keyboardTests();
 
     /* D100: Rooms, Friends, Leaderboards error states show oc_error() + PRESS CROSS TO RETRY */
     snprintf(m_err_str, sizeof m_err_str, "Server unreachable");
@@ -679,6 +1033,10 @@ int main(void) {
     uiBegin(); boardsFrame(MenuInput_Confirm); uiEnd();
     CHECK(captured_contains("Server unreachable") && captured_contains("PRESS CROSS TO RETRY") && m_board_req_calls == 1,
           "D100: boardsFrame OC_ERROR shows oc_error() + PRESS CROSS TO RETRY and retries on Confirm");
+
+    friendsTests();
+
+    slotTests();
 
     printf("mnonline_gold_fix_test: %d failure(s)\n", g_fails);
     return g_fails ? 1 : 0;

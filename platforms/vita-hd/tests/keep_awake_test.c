@@ -20,11 +20,12 @@ int main(void)
     for (int stalled = 0; stalled <= 1; ++stalled)
     for (int compiling = 0; compiling <= 1; ++compiling)
     for (int online = 0; online <= 1; ++online)
+    for (int match = 0; match <= 1; ++match)
     for (unsigned fi = 0; fi < 4; ++fi) {
         MeleeKeepAwakeState s = { 0 };
         MeleeKeepAwakeReason r;
         s.fatal_shown = fatal; s.settings_open = settings; s.flag = flag; s.in_movie = movie; s.compile_awake = cawake;
-        s.boot_loading = boot; s.boot_stalled = stalled; s.shader_compiling = compiling; s.online_active = online; s.frames = frames[fi];
+        s.boot_loading = boot; s.boot_stalled = stalled; s.shader_compiling = compiling; s.online_active = online; s.match_active = match; s.frames = frames[fi];
         r = melee_keep_awake_reason(&s);
         ++checked;
         if (fatal || settings) CHECK(r == MELEE_KA_NONE, "fatal/settings must never keep the screen awake");
@@ -32,6 +33,7 @@ int main(void)
         else if (movie) CHECK(r == MELEE_KA_MOVIE, "movie");
         else if (cawake && !stalled && (boot || frames[fi] < 2u || compiling)) CHECK(r == MELEE_KA_BOOT_OR_COMPILE, "boot or compile");
         else if (online) CHECK(r == MELEE_KA_ONLINE, "online");
+        else if (match) CHECK(r == MELEE_KA_MATCH, "match");
         else CHECK(r == MELEE_KA_NONE, "an idle player must be allowed to dim and sleep (fatal %d settings %d flag %d movie %d cawake %d boot %d stalled %d comp %d on %d f %u)",
                    fatal, settings, flag, movie, cawake, boot, stalled, compiling, online, (unsigned) frames[fi]);
     }
@@ -40,6 +42,7 @@ int main(void)
     CHECK(melee_keep_awake_full_bright(MELEE_KA_MOVIE) == 1, "movie ticks full bright");
     CHECK(melee_keep_awake_full_bright(MELEE_KA_BOOT_OR_COMPILE) == 0, "boot/compile uses DISABLE_AUTO_SUSPEND");
     CHECK(melee_keep_awake_full_bright(MELEE_KA_ONLINE) == 0, "online wait uses DISABLE_AUTO_SUSPEND");
+    CHECK(melee_keep_awake_full_bright(MELEE_KA_MATCH) == 0, "a match uses DISABLE_AUTO_SUSPEND");
     /* idle cap for online wait */
     CHECK(melee_keep_awake_online_wanted(0, 100u, 100u, 600u) == 0, "inactive online never wants tick");
     CHECK(melee_keep_awake_online_wanted(1, 500u, 100u, 600u) == 1, "within idle cap");

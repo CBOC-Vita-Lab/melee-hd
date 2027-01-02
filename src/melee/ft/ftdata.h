@@ -16,6 +16,7 @@
 /* 08572C */ void ftData_8008572C(FighterKind);
 #ifdef TARGET_PC
 void ftData_PcPrefetch(FighterKind kind, u8 color);
+void ftData_PcPrefetchKirbyCopy(FighterKind kind, u8 color);
 #endif
 /* 08578C */ void ftData_8008578C(int, u8 color);
 /* 0857E0 */ void ftData_800857E0(FighterKind);

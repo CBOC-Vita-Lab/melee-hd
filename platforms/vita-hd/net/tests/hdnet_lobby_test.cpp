@@ -185,6 +185,36 @@ static int leaver(int who) {
     return gone_at > 0 && active_until == gone_at ? 0 : 14;
 }
 
+/* Gameplay fixes: 3 players over a lossy link, two games. All of the level -> the level on every console; one console without it (g_old) -> 0 on every
+ * console, for that game. The checksum depends on the level, so two consoles that disagreed would end in a desync. */
+static int g_old = -1;
+
+static int fixes(int who) {
+    for (int game = 0; game < 2; game++) {
+        const int old = game == 0 ? g_old : -1; /* the rematch: the old console was updated */
+        setenv("HDNET_FIXES", who == old ? "0" : "1", 1);
+        if (who == 0) { init("Host", g_base); hdnet_host(); if (!WAIT(hdnet_player_count() == 3, 30000)) return 8; linger(300); if (hdnet_host_start(1) != 0) return 9; }
+        else { usleep(300000); join(who == 1 ? "A" : "B", (uint16_t)(g_base + who)); if (!WAIT(hdnet_state() == HDNET_READY, 30000)) return 10; }
+        const int level = hdnet_fixes_level(); /* known before the first tick */
+        const int want = (game == 0 ? g_old < 0 : 1) ? 1 : 0;
+        if (hdnet_begin() != 0) return 11;
+        for (int i = 0; i < 60; i++) {
+            HdPad in, out[4]; uint8_t present[4];
+            memset(&in, 0, sizeof in);
+            if (!hdnet_tick_begin(&in, out, present)) return 12;
+            hdnet_tick_checksum(hdnet_frame(), (hdnet_fixes_level() ? 31u : 7u) * (uint32_t)hdnet_frame());
+            hdnet_tick_end();
+            hdnet_sleep_us(2000);
+        }
+        if (level != want || hdnet_fixes_level() != want || hdnet_desync_frame() >= 0) { fprintf(stderr, "  %d game %d: level %d, wanted %d\n", who, game, level, want); return 13; }
+        linger(1500);
+        hdnet_shutdown();
+        linger(0);
+        usleep(who == 0 ? 500000 : 1200000);
+    }
+    return 0;
+}
+
 static bool run(const char* name, int (*fn)(int), int n) {
     pid_t p[4];
     for (int i = 0; i < n; i++) { p[i] = fork(); if (p[i] == 0) _exit(fn(i)); usleep(100000); }
@@ -211,5 +241,13 @@ int main(void) {
     ok = run("kick", kick, 3) && ok;
     g_base = (uint16_t)(g_base + 4);
     ok = run("leaver", leaver, 3) && ok;
+    setenv("HDNET_SIM", "loss=30,delay=10,seed=7", 1);
+    g_base = (uint16_t)(g_base + 4); g_old = -1;
+    ok = run("fixes, all new", fixes, 3) && ok;
+    g_base = (uint16_t)(g_base + 4); g_old = 2;
+    ok = run("fixes, one old guest", fixes, 3) && ok;
+    g_base = (uint16_t)(g_base + 4); g_old = 0;
+    ok = run("fixes, old host", fixes, 3) && ok;
+    unsetenv("HDNET_SIM");
     return ok ? 0 : 1;
 }

@@ -347,6 +347,8 @@ extern uint32_t melee_vita_pad_raw_buttons_held_port(int port) __attribute__((we
 
 static MeleeKeepAwakeState s_ka = { .compile_awake = 1 };
 static int s_ka_ready, s_movie_awake = 1, s_online_awake = 1;
+static volatile uint64_t s_match_at_us;      /* process time of the last unpaused offline match frame (0 = none) */
+#define MELEE_MATCH_IDLE_CAP_US (600ull * 1000000ull)        /* 10 min without input: a match left alone may sleep */
 static uint64_t s_online_idle_cap_us = 600ull * 1000000ull; /* 10 min default idle cap for online queue/room/spectate */
 #define MELEE_MOVIE_IDLE_CAP_US (240ull * 1000000ull)        /* 4 min user-input recency gate on unattended movie / Title Screen attract loop */
 static volatile uint64_t s_online_last_input_us;
@@ -359,6 +361,7 @@ static volatile uint64_t s_last_tick_us;
 static volatile unsigned s_ka_said;
 
 void melee_keep_awake_note_movie(void) { __atomic_store_n(&s_movie_at_us, sceKernelGetProcessTimeWide(), __ATOMIC_RELEASE); }
+void melee_keep_awake_note_match(void) { __atomic_store_n(&s_match_at_us, sceKernelGetProcessTimeWide(), __ATOMIC_RELEASE); }
 void melee_keep_awake_note_frame(void) { __atomic_fetch_add(&s_frames_presented, 1u, __ATOMIC_RELAXED); }   /* (the back end thread presents) */
 void melee_keep_awake_set_fatal(int on) { __atomic_store_n(&s_ka.fatal_shown, on, __ATOMIC_RELEASE); }
 void melee_keep_awake_set_settings_open(int on)
@@ -453,6 +456,11 @@ void melee_keep_awake_service(uint64_t now)
     } else {
         st.online_active = 0;
         __atomic_store_n(&s_online_last_input_us, now, __ATOMIC_RELEASE);
+    }
+    {
+        const uint64_t match_at = __atomic_load_n(&s_match_at_us, __ATOMIC_ACQUIRE);
+        const int running = match_at != 0u && now >= match_at && now - match_at < 2000000u;
+        st.match_active = running && melee_keep_awake_online_wanted(1, now, __atomic_load_n(&s_last_user_input_us, __ATOMIC_ACQUIRE), MELEE_MATCH_IDLE_CAP_US);
     }
     why = melee_keep_awake_reason(&st);
     last_tick = __atomic_load_n(&s_last_tick_us, __ATOMIC_ACQUIRE);

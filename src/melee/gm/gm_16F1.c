@@ -21,6 +21,9 @@
 #include <melee/pl/plbonuslib.h>
 #include <melee/ty/toy.h>
 #include <sysdolphin/baselib/sislib.h>
+#ifdef TARGET_PC
+#include "pc/net.h" /* melee_game_fixes */
+#endif
 
 static struct lbl_8046DBC8_t {
     u8 x0;
@@ -1317,9 +1320,14 @@ int fn_801701C0(MatchEnd* rules, int arg1, int arg2)
         {
             int i;
             for (i = 0; i < 4; i++) {
-                if (x58[i].pkind != Gm_PKind_NA && i != arg1 &&
-                    (x58[i].x3_u.x3 & 1))
-                {
+                bool flag = (x58[i].x3_u.x3 & 1) != 0;
+#ifdef TARGET_PC
+                /* `x3 & 1` is x3_b7 on the GameCube; here it is the low bit of the costume number (x3_b0). Online keeps the old read unless every console has the fix. */
+                if (melee_game_fixes()) {
+                    flag = x58[i].x3_u.x0.x3_b7;
+                }
+#endif
+                if (x58[i].pkind != Gm_PKind_NA && i != arg1 && flag) {
                     return 0;
                 }
             }

@@ -48,6 +48,9 @@ bool FastContext(uint32_t& ctx, bool efbAlpha);
 // The record of a kept draw: `live` gives the scissor and the viewport, `ub` the blocks.
 void EmitFastDraw(const fefast::Draw& f, const RenderState& live, const uint32_t ub[UB_COUNT]);
 bool HudRectWanted(); // the draws of the moment need NoteHudRect (GXV_EDGE_AA, between the HUD markers)
+bool InHud();         // between the HUD markers
+bool NativeOutside(const float mn[3], const float mx[3], const float* pos); // (GXV_NATIVECULL) the box mn..mx through the 3x4 matrix pos: nothing of it can be seen
+bool NativeOutsideRows(const RowBox* boxes, uint32_t n, const float* pos, uint32_t mats); // the same for n boxes, each through the matrix its row names
 void NoteHudRect(const RenderState& rs, uint8_t perVtxPos, uint8_t texMask, const void* rowBoxes, uint32_t nRowBoxes, const float* pos, uint32_t posMats);
 int CheckFastDraw(const fefast::Draw& f, const RenderState& live, const uint32_t ub[UB_COUNT]); // (GXV_FE_FAST=2)
 uint32_t LiveFogHash();

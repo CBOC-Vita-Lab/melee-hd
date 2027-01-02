@@ -1652,6 +1652,40 @@ void ftData_PcPrefetch(FighterKind kind, u8 color)
         pc_file_cache_preload(ssm_path);
     }
 }
+
+/* PORT: the files ftKb_SpecialN_800EEC34 will request so that a Kirby of this colour can copy `kind` (ability, hat, effect). */
+void ftData_PcPrefetchKirbyCopy(FighterKind kind, u8 color)
+{
+    int i, lo, hi, ef_idx;
+    int ncolors = CostumeListsForeachCharacter[Ft_Kind_Kirby].numCostumes;
+    if ((unsigned) kind >= (unsigned) Ft_Kind_Max) {
+        return;
+    }
+    if (color != 0xFF && color >= ncolors) {
+        color = 0;
+    }
+    if (ftKb_Init_803CA9D0[kind].filename != NULL) {
+        pc_file_cache_preload(
+            lbFileGetFullName(ftKb_Init_803CA9D0[kind].filename));
+    }
+    if (ftKb_Init_803CB3E8[kind] != NULL) {
+        lo = color == 0xFF ? 0 : color;
+        hi = color == 0xFF ? ncolors : color + 1;
+        for (i = lo; i < hi; i++) {
+            if (ftKb_Init_803CB3E8[kind][i].dat_filename != NULL) {
+                pc_file_cache_preload(lbFileGetFullName(
+                    ftKb_Init_803CB3E8[kind][i].dat_filename));
+            }
+        }
+    }
+    ef_idx = ftKb_Init_803CB46C[kind];
+    if (ef_idx >= 0 && ef_idx < 50 &&
+        efAsync_DatEntries[ef_idx].ef_DAT_file != NULL)
+    {
+        pc_file_cache_preload(
+            lbFileGetFullName(efAsync_DatEntries[ef_idx].ef_DAT_file));
+    }
+}
 #endif
 
 void ftData_8008572C(FighterKind kind)

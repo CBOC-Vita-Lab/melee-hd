@@ -332,6 +332,16 @@ public:
         nextPoll_ = now;
     }
 
+    void PollNow() override {
+        VLinkIo::LockGuard lk(mu_);
+        if (status_ != IN_ROOM) return;
+        if (cur_ && curJob_.kind == K_POLL) { HttpCancel(cur_); cur_ = 0; }   // sent into the dead network: it would only time out
+        failStreak_ = 0;
+        retryAt_ = 0;
+        pollNow_ = true;
+        nextPoll_ = now_(nowCtx_);
+    }
+
     void SetLeaveSummary(const char* json) override { VLinkIo::LockGuard lk(mu_); leaveSummary_ = json ? json : ""; }
     void SetKeepRoom(bool on) override { VLinkIo::LockGuard lk(mu_); keepRoom_ = on; }   // Melee HD: the menus own the room (oc_room_leave); stopping the transport must not leave it
 

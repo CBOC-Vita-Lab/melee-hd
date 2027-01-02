@@ -8,6 +8,7 @@
 
 #include "vita_log.h"
 #include "vita_paths.h"
+#include "vita_run_end.h"
 
 static int s_fail;
 int melee_vita_test_log_write_fail(void) { if (s_fail == 0) return 0; --s_fail; return 1; }
@@ -63,6 +64,23 @@ int main(void)
     melee_vita_log_info("last words");
     melee_vita_log_stop();
     CHECK(count("last words") == 1);
+    /* A run closed from the home screen leaves only the "to the background" line: the next start says so.  One that came back does not. */
+    CHECK(melee_vita_log_start() == 0);
+    melee_vita_log_boot(MELEE_LOG_AWAY " (free memory: 1 KiB)");
+    melee_vita_log_stop();
+    CHECK(melee_vita_log_start() == 0);
+    CHECK(count("was closed while in the background") == 1);
+    melee_vita_log_boot(MELEE_LOG_AWAY);
+    melee_vita_log_boot(MELEE_LOG_BACK " after 5 s");
+    melee_vita_log_stop();
+    CHECK(melee_vita_log_start() == 0);
+    CHECK(count("was closed while in the background") == 0);
+    melee_vita_log_boot(MELEE_LOG_AWAY);
+    melee_vita_log_boot(MELEE_LOG_KEPT " 50 turns after it went away");
+    melee_vita_log_stop();
+    CHECK(melee_vita_log_start() == 0);
+    CHECK(count("was closed while in the background") == 0);
+    melee_vita_log_stop();
     CHECK(system("rm -rf '" MELEE_HD_ROOT "'") == 0);
     printf("log: buffered in order, errors at once, reopened after a dead file: OK\n");
     return 0;

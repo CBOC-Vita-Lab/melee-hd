@@ -709,6 +709,11 @@ bool pc_net_deterministic(void) {
     return s == HDNET_READY || s == HDNET_RUNNING || s == HDNET_RECONNECTING;
 }
 
+/* offline: the fixed behaviour; online: only when every console in the match has it (decided before the first tick) */
+bool melee_game_fixes(void) {
+    return !pc_net_deterministic() || hdnet_fixes_level() >= 1;
+}
+
 int pc_net_local_player(void) {
     int s = hdnet_my_slot();
     return s >= 0 && s < 4 ? s : 0;
@@ -859,18 +864,23 @@ static void on_chat_cb(int from, int phrase, const char* text, void* ud) {
     g_chat.received_at = now;
     chat_show(from, (unsigned) phrase, true, now);
 }
+extern int np_vita_wifi_grace_left_ms(void) __attribute__((weak)); /* vlink_vita.cpp; not in host builds */
+
 static void format_reconnect_banner(void) {
     char nm[32];
-    int rem = (30000 - g_reconn.stalled_ms + 999) / 1000;
-    if (rem < 0) rem = 0;
-    if (g_reconn.peer_slot >= 0) {
-        hdnet_game_player_name(g_reconn.peer_slot, nm, sizeof nm);
-        if (g_reconn.stalled_ms >= 1000) snprintf(g_reconn.banner, sizeof g_reconn.banner, "RECONNECTING TO %s... (%ds)", nm, rem);
-        else snprintf(g_reconn.banner, sizeof g_reconn.banner, "RECONNECTING TO %s...", nm);
-    } else {
-        if (g_reconn.stalled_ms >= 1000) snprintf(g_reconn.banner, sizeof g_reconn.banner, "RECONNECTING... (%ds)", rem);
-        else snprintf(g_reconn.banner, sizeof g_reconn.banner, "RECONNECTING...");
+    int wifi_ms = np_vita_wifi_grace_left_ms != NULL ? np_vita_wifi_grace_left_ms() : -1;
+    if (wifi_ms >= 0) { /* it is this console that is cut off */
+        snprintf(g_reconn.banner, sizeof g_reconn.banner, "YOUR WI-FI DROPPED - RECONNECTING... (%ds)", (wifi_ms + 999) / 1000);
+        return;
     }
+    /* how long the wait can last: the start of a match 20 s (hdnet_begin); in it 25 s online (the transport's limit), else 30 s */
+    int limit = hdnet_state() == HDNET_READY ? 20000 : hdnet_hub_mode() == HDNET_LINK_ONLINE ? 25000 : 30000;
+    int rem = (limit - g_reconn.stalled_ms + 999) / 1000;
+    if (rem < 0) rem = 0;
+    if (g_reconn.peer_slot >= 0) hdnet_game_player_name(g_reconn.peer_slot, nm, sizeof nm);
+    else snprintf(nm, sizeof nm, "%s", hdnet_player_count() > 2 ? "THE OTHER PLAYERS" : "THE OTHER PLAYER");
+    if (g_reconn.stalled_ms >= 1000) snprintf(g_reconn.banner, sizeof g_reconn.banner, "WAITING FOR %s... (%ds)", nm, rem);
+    else snprintf(g_reconn.banner, sizeof g_reconn.banner, "WAITING FOR %s...", nm);
 }
 static void on_event_cb(int ev, int arg, void* ud) {
     (void) ud;

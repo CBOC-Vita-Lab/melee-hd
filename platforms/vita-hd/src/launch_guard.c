@@ -9,6 +9,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __vita__
+#include <psp2/kernel/processmgr.h>
+#define GUARD_NOW_US() ((uint64_t) sceKernelGetProcessTimeWide())
+#else
+uint64_t melee_launch_guard_test_us;   /* tests/launch_guard_test.c sets the time */
+#define GUARD_NOW_US() (melee_launch_guard_test_us)
+#endif
 
 #ifndef MELEE_HD_LAUNCH_GUARD_FILE
 #define MELEE_HD_LAUNCH_GUARD_FILE MELEE_HD_ROOT "/launch_guard.txt"
@@ -19,6 +26,7 @@ static int s_mode = MELEE_LAUNCH_NORMAL;
 static volatile int s_armed;
 static int s_count, s_held; /* the count this start wrote; held: an error screen is waiting for the player */
 static unsigned s_frames;
+static uint64_t s_last_frame_us; /* when the last picture was shown, while armed */
 static char s_detail[200];
 
 static const char* const k_safe[][2] = {
@@ -126,6 +134,7 @@ const char* melee_launch_guard_detail(void) { return s_detail; }
 void melee_launch_guard_frame(void)
 {
     if (!__atomic_load_n(&s_armed, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&s_last_frame_us, GUARD_NOW_US(), __ATOMIC_RELAXED);
     if (__atomic_add_fetch(&s_frames, 1u, __ATOMIC_RELAXED) != MELEE_LAUNCH_GUARD_CLEAR_FRAMES) return;
     if (!__atomic_exchange_n(&s_armed, 0, __ATOMIC_ACQ_REL)) return;
     remove(MELEE_HD_LAUNCH_GUARD_FILE);   /* one small syscall, once */
@@ -143,6 +152,14 @@ void melee_launch_guard_hold(int on)
         write_count(s_count);
         __atomic_store_n(&s_armed, 1, __ATOMIC_RELEASE);
     }
+}
+
+void melee_launch_guard_suspend(void)
+{
+    const uint64_t last = __atomic_load_n(&s_last_frame_us, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&s_frames, __ATOMIC_RELAXED) < MELEE_LAUNCH_GUARD_RUNNING_FRAMES) return;
+    if (GUARD_NOW_US() - last > 2000000u) return;
+    melee_launch_guard_disarm();
 }
 
 void melee_launch_guard_disarm(void)

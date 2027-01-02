@@ -279,6 +279,18 @@ void Player_PcPrefetch(CharacterKind kind, u8 color)
         ftData_PcPrefetch(ftMapping_list[kind].extra_internal_id, color);
     }
 }
+
+/* PORT: Player_80031D2C's file list, the same way. */
+void Player_PcPrefetchKirbyCopy(CharacterKind kind, u8 color)
+{
+    if (ftMapping_list[kind].internal_id != -1) {
+        ftData_PcPrefetchKirbyCopy(ftMapping_list[kind].internal_id, color);
+    }
+    if (hasExtraFighterId(&ftMapping_list[kind])) {
+        ftData_PcPrefetchKirbyCopy(ftMapping_list[kind].extra_internal_id,
+                                   color);
+    }
+}
 #endif
 
 void Player_80031D2C(CharacterKind kind, u8 color)

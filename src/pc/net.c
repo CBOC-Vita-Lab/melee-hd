@@ -1604,6 +1604,10 @@ bool pc_net_deterministic(void) {
     return net.active || record_active() || net.synctest;
 }
 
+bool melee_game_fixes(void) {
+    return !pc_net_deterministic(); /* this netplay agrees on no fixes */
+}
+
 int pc_net_local_player(void) {
     return net.local;
 }

@@ -19,7 +19,6 @@
 #include "vlink/online/np_app_version.h"
 #include "vlink/online/np_online_api.h"
 #include "vlink/online/np_net.h"
-#include "vlink/np_keyboard.h"
 #include "vlink/hdsvc_pow.h"
 #include "vlink/mp_name_filter.h"
 #include "text_clean.h"
@@ -169,6 +168,9 @@ HdsvcRoomMeta g_roomMeta[OC_MAX_ROOMS];
 HdsvcRecentMeta g_recentMeta[10];
 char g_boardCodes[OC_MAX_BOARD][20];
 int g_friendsFails = 0;
+int g_friendAdded = -1;            /* the answer to the last add: 1 friends now, 0 a request went out, -1 none */
+char g_friendAddedName[16];
+void forget_friends();
 uint64_t g_busyUntil = 0;         /* C63: shared backoff window on 429 / 503 / status 0 */
 uint32_t g_jitterSeed = 0x9E3779B9u;
 bool g_updateRequired = false;    /* C62: latched on HTTP 426 / update_required */
@@ -416,6 +418,7 @@ void drop_account(bool backup_lost = false) {
     g_acct.code[0] = 0;
     g_renameAllowedEpochMs = 0;
     g_acct.rename_allowed_ms = 0;
+    forget_friends();
     (void) save_acct();
 }
 
@@ -456,6 +459,11 @@ std::string sentence(const Done& d) {
     if (d.status == 401) return "The online service did not accept this console's sign-in. Try again later.";
     std::string m = d.message;
     if (d.status == 426 || d.code == "update_required") return m.empty() ? "Please update the game to keep playing online." : trim(m, 90);
+    if (d.status == 429 && (d.reason == "code_guesses" || d.code == "rate_limited") && d.retryAfter > 0.0) {   /* the wrong-code limit lasts minutes, or until midnight UTC */
+        const int min = int((clamp_delay_ms(d.retryAfter * 1000.0, 60000u, 1000u, 86400000u) + 59999u) / 60000u);
+        const int n = min <= 90 ? min : (min + 59) / 60;
+        return std::string(d.reason == "code_guesses" ? "Too many wrong codes." : "Too many tries.") + " Try again in " + std::to_string(n) + (min <= 90 ? " minute" : " hour") + (n == 1 ? "." : "s.");
+    }
     if (d.status == 429 && d.code == "cooldown") return m.empty() ? "You are in a ranked cooldown. Try again later." : trim(m, 90);
     if (d.status == 429 || d.status == 503) return m.empty() ? "Online play is busy. Please try again later." : trim(m, 90);
     if (!m.empty()) return trim(m, 90);
@@ -720,6 +728,7 @@ std::string g_pendingAfterMatch;
 uint64_t g_pendingAfterNext = 0;
 bool g_pendingAfterInflight = false;
 bool g_addedOpp = false;
+bool g_addOppPending = false;      /* the results screen's "add friend" is on its way: nobody waits for it there */
 char g_lastOpp[16], g_lastOppCode[20];
 
 /* watchers */
@@ -727,9 +736,21 @@ struct Watch { bool on = false; uint64_t next = 0; uint32_t wait = 0; uint32_t g
 Watch w_room, w_queue, w_friends;
 uint32_t g_friendsRevSeen = 0;
 std::string g_friendsRev;
-std::string g_seenInvite;
+std::deque<std::string> g_seenInvites;   /* the invites already announced: several can wait at once */
 
 const char* const kStartToken = "~~START~~";
+
+void forget_friends() {
+    memset(&g_friends, 0, sizeof g_friends);
+    memset(g_recentMeta, 0, sizeof g_recentMeta);
+    g_friendsRev.clear();
+    g_seenInvites.clear();
+    g_friendAdded = -1;
+}
+
+void ask_recent() {
+    if (g_acct.registered && !pending_kind(K_RECENT)) send(K_RECENT, "GET", "/v1/friends/recent", "");
+}
 
 void clear_pending_after() {
     g_pendingAfter = 0;
@@ -760,6 +781,8 @@ void cancel_held_friends() {
 }
 
 void clear_room(bool preserve_set = false) {
+    /* a room poll still waiting would answer with the room after it was left and put the console back into it */
+    for (Req& r : g_req) if (r.h && (r.kind == K_ROOM_WATCH || r.kind == K_ROOM_PEEK)) { HttpCancel(r.h); r.h = 0; r.kind = K_NONE; }
     memset(&g_room, 0, sizeof g_room);
     g_room.state = OC_IDLE;
     g_roomCode.clear(); g_matchId.clear(); g_roomState.clear();
@@ -1092,9 +1115,15 @@ void apply_friends(const Json& j, int r) {
     std::string newRev = j.GetStr(r, "rev");
     if (!is_safe_token(newRev)) newRev.clear();
     if (j.Has(j.Get(r, "changed")) && !j.GetBool(r, "changed", true)) { F.state = OC_READY; return; }
+    /* the recent players come from their own request, which a held or background poll does not repeat */
+    OcFriend recent[10];
+    const int recent_count = F.recent_count;
+    memcpy(recent, F.recent, sizeof recent);
     memset(&F, 0, sizeof F);
     F.state = OC_READY;
     F.rev = rev;
+    F.recent_count = recent_count;
+    memcpy(F.recent, recent, sizeof recent);
     if (newRev != g_friendsRev) { g_friendsRev = newRev; F.rev = ++g_friendsRevSeen; }
     const int fr = j.Get(r, "friends");
     for (int i = 0; i < j.Size(fr) && F.count < OC_MAX_FRIENDS; i++) {
@@ -1129,13 +1158,26 @@ void apply_friends(const Json& j, int r) {
         copy(o.room, sizeof o.room, j.GetStr(q, "room"));
         o.age_sec = int(j.GetNum(q, "ageSec", 0));
         std::string key = std::string(o.from_code) + "/" + o.room;
-        if (key != g_seenInvite && g_toast.empty()) {
-            g_seenInvite = key;
+        bool seen = false;
+        for (const std::string& k : g_seenInvites) if (k == key) seen = true;
+        if (!seen && g_toast.empty()) {
+            g_seenInvites.push_back(key);
+            if (g_seenInvites.size() > 16) g_seenInvites.pop_front();
             g_toast = std::string(o.from_name) + (j.GetBool(q, "call", false) ? " is calling you" : " invited you to a room");
             g_toastRoom = o.room;
         }
     }
-    F.blocked_count = j.Size(j.Get(r, "blocked"));
+    const int bl = j.Get(r, "blocked");
+    for (int i = 0; i < j.Size(bl) && F.blocked_count < OC_MAX_BLOCKED; i++) {
+        OcFriend& o = F.blocked[F.blocked_count++];
+        int q = j.At(bl, i);
+        copy(o.name, sizeof o.name, j.GetStr(q, "name"));
+        copy(o.code, sizeof o.code, j.GetStr(q, "code"));
+        o.tier = -1;
+    }
+    const int sent = j.Get(r, "requestsSent");
+    F.sent_count = j.Size(sent);
+    for (int i = 0; i < F.sent_count && i < 4; i++) copy(F.sent[i], sizeof F.sent[i], j.GetStr(j.At(sent, i), "name"));
 }
 
 void apply_recent(const Json& j, int r) {
@@ -1327,6 +1369,12 @@ void op_done(const Done& d, int tag) {
     }
     if (!d.ok()) {
         note_busy(d);
+        if (tag == OP_FRIEND && cur.path == "/v1/friends/status") g_notices.push_back("Status not changed: " + sentence(d));   /* nobody waits for it */
+        if (tag == OP_FRIEND && cur.path == "/v1/friends/add" && g_addOppPending) {
+            g_addOppPending = false;
+            g_addedOpp = false; g_after.is_friend = false;
+            g_notices.push_back("Friend request not sent: " + sentence(d));
+        }
         if (tag == OP_AFTER) {
             g_pendingAfterInflight = false;
             if (d.status == 409 && d.code == "use_p2p") {
@@ -1405,7 +1453,15 @@ void op_done(const Done& d, int tag) {
         }
         w_room.next = 0;
         break;
-    case OP_FRIEND: refresh_friends(false); break;
+    case OP_FRIEND:
+        if (parsed && cur.path == "/v1/friends/add") {
+            g_friendAdded = j.GetStr(r, "status") == "friends" ? 1 : 0;
+            copy(g_friendAddedName, sizeof g_friendAddedName, j.GetStr(r, "name"));
+            g_addOppPending = false;
+        }
+        refresh_friends(false);
+        ask_recent();   /* who is blocked or a friend changed */
+        break;
     case OP_STRIKE:
         if (parsed) {
             if (j.TypeOf(j.Get(r, "room")) == Json::OBJ) on_room_view(j, j.Get(r, "room"), false);
@@ -1594,7 +1650,7 @@ void dispatch(Req& rq, const Done& d) {
             if (has_primary_hold()) w_friends.next = nowms() + jitter_pct20(60000u);
             else if (kind == K_FRIENDS_WATCH) pace(&w_friends, j, r, true, nowms() - rq.t0);
             else w_friends.next = nowms() + jitter_pct20(1500u);
-            if (kind == K_FRIENDS && tag == 0) send(K_RECENT, "GET", "/v1/friends/recent", "");
+            if (kind == K_FRIENDS && tag == 0) ask_recent();
         } else if (d.account_gone()) {
             drop_account(true);
         } else {
@@ -1952,25 +2008,6 @@ void oc_set_replays(bool on) {
 void oc_delete_account(void) { if (need_acct()) op_add(OP_DELETE, "DELETE", "/v1/account", ""); }
 OcState oc_op(void) { return g_op; }
 
-/* The keyboard: Galaxy's wrapper (np_keyboard: sceImeDialog on the Vita, env text on the host). A tree whose screens bring their own keyboard
- * (hd_ime_*) builds with -DHDSVC_KEYBOARD=0 and keeps the screens' weak oc_keyboard_* instead. */
-#ifndef HDSVC_KEYBOARD
-#define HDSVC_KEYBOARD 0   /* one keyboard path: the screens' hd_ime_* (system IME, Vita user name prefill) */
-#endif
-#if HDSVC_KEYBOARD
-void oc_keyboard_open(const char* title, const char* initial, int max_len) {
-    if (NpKeyboardOpen(title, initial, max_len, kNpKeyboardText) != 0) { /* poll reports the failure as a cancel */ }
-}
-int oc_keyboard_poll(char* out, int out_size) {
-    char tmp[128] = {0};
-    int s = NpKeyboardPoll(tmp, sizeof tmp);
-    if (s == kNpKeyboardRunning) return 0;
-    if (s == kNpKeyboardAccepted) { snprintf(out, (size_t)out_size, "%s", tmp); return 1; }
-    return -1;
-}
-
-#endif
-
 void oc_profile_request(const char* code) {
     if (!need_acct()) { g_prof.state = OC_ERROR; return; }
     g_profWho = code && *code ? 1 : 0;
@@ -2200,7 +2237,7 @@ void oc_after_choose(int choice) {
     }
 }
 void oc_after_add_friend(void) {
-    for (int i = 0; i < g_room.member_count; i++) if (!g_room.members[i].you && !g_room.members[i].spectator) { oc_friend_add(g_room.members[i].code); break; }
+    for (int i = 0; i < g_room.member_count; i++) if (!g_room.members[i].you && !g_room.members[i].spectator) { oc_friend_add(g_room.members[i].code); g_addOppPending = true; break; }
     g_after.is_friend = true; g_after.can_add_friend = false; g_addedOpp = true;
 }
 
@@ -2209,6 +2246,7 @@ void oc_friends_request(void) {
     if (g_friends.state != OC_READY) g_friends.state = OC_LOADING;
     g_friendsFails = 0;
     w_friends.on = true;
+    if (pending_kind(K_FRIENDS_WATCH)) ask_recent();   /* the list is being watched already */
     refresh_friends(false);
 }
 const OcFriends* oc_friends(void) { return &g_friends; }
@@ -2220,11 +2258,16 @@ static void friend_op(const char* path, const char* code, const char* extraKey =
     b += "}";
     op_add(OP_FRIEND, "POST", path, b);
 }
-void oc_friend_add(const char* code) { friend_op("/v1/friends/add", code); }
-void oc_friend_accept(const char* code) { friend_op("/v1/friends/add", code); }
+void oc_friend_add(const char* code) { g_friendAdded = -1; friend_op("/v1/friends/add", code); }
+void oc_friend_accept(const char* code) { oc_friend_add(code); }
+int hdsvc_friend_added(char* name, int cap) {
+    if (name && cap > 0) snprintf(name, (size_t) cap, "%s", g_friendAddedName);
+    return g_friendAdded;
+}
 void oc_friend_decline(const char* code) { friend_op("/v1/friends/decline", code); }
 void oc_friend_remove(const char* code) { friend_op("/v1/friends/remove", code); }
 void oc_friend_block(const char* code) { friend_op("/v1/friends/block", code); }
+void oc_friend_unblock(const char* code) { friend_op("/v1/friends/unblock", code); }
 void oc_friend_invite(const char* code) {
     if (g_roomCode.empty()) friend_op("/v1/friends/invite", code);
     else friend_op("/v1/friends/invite", code, "room", code_path(g_roomCode.c_str()));

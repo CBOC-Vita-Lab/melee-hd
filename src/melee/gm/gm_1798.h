@@ -27,4 +27,10 @@
 
 extern lbl_8046E3AC_t lbl_8046E3AC;
 
+#ifdef TARGET_PC
+/* the results screen's camera that is drawing now (NULL: none), and whether a fighter lies outside what it can see */
+extern HSD_CObj* gmResult_DrawCamera;
+bool gmResult_FighterOutOfView(HSD_GObj* gobj);
+#endif
+
 #endif

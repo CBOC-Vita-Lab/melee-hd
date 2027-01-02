@@ -88,6 +88,8 @@ bool net_sfx_is_handle(int32_t handle);
  * it. They play when asked, re-run or not, like the offline game. */
 void net_sfx_private(bool on);
 bool net_sfx_is_private(int32_t handle);
+/* True inside net_sfx_private(true)..(false): who asks is not the simulation. */
+bool net_sfx_asks_privately(void);
 /* The engine voice behind a handle, or -1 (still waiting, or never played). */
 int32_t net_sfx_resolve(int32_t handle);
 /* Key-off by handle: cancels a start still waiting, else returns the voice

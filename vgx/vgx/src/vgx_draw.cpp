@@ -15761,6 +15761,31 @@ bool FastContext(uint32_t& ctx, bool efbAlpha) {
 // What NewDrawRec, StaticGeometry and StaticFrame make of the same draw (EmitPreResolvedDrawFast), written once, from the start of the record to its end.
 // The shader list's note (NoteVariant) is left out: the draw's last run through the ordinary path made it, and what is noted stays noted.
 bool HudRectWanted() { return g_cha.hudDepth > 0 && HudRectOn(); }
+// GXV_NATIVECULL (vgx_fe_fast.inc): whether every vertex of a native draw lies outside one plane of the clip volume: GXV_STATICCULL's test (see "static runs outside
+// the view": the same planes, margins and reasons), with the box of the geometry and the position matrix of the packet.
+bool NativeOutside(const float mn[3], const float mx[3], const float* pos) {
+    RowBox b;
+    std::memcpy(b.mn, mn, sizeof b.mn);
+    std::memcpy(b.mx, mx, sizeof b.mx);
+    b.row = 0;
+    const float* const m[3] = {pos, pos + 4, pos + 8};
+    return BoxOutMask(ClipNowOf(), m, b) != 0;
+}
+// The same for a part whose vertices name one of its `mats` matrices: the box of every matrix's vertices outside one and the same plane (StaticPalOutside).
+// A part in view nearly always ends at its first box.
+bool NativeOutsideRows(const RowBox* boxes, uint32_t n, const float* pos, uint32_t mats) {
+    const ClipNow& c = ClipNowOf();
+    uint32_t all = 31u;
+    for (uint32_t i = 0; i < n && all; ++i) {
+        const uint32_t row = boxes[i].row;
+        if (row + 3u > mats * 3u) return false; // (the shader clamps there: another matrix)
+        const float* const r = pos + row * 4u;
+        const float* const m[3] = {r, r + 4, r + 8};
+        all &= BoxOutMask(c, m, boxes[i]);
+    }
+    return n != 0 && all != 0;
+}
+bool InHud() { return g_cha.hudDepth > 0; }
 void EmitFastDraw(const fefast::Draw& f, const RenderState& live, const uint32_t ub[UB_COUNT]) {
     DrawRec& r = g_buf.draws.emplace_back(DrawRecUninit{}, f.vsId, f.fsId, static_cast<uint8_t>(PRIM_TRIANGLES), f.texMask, f.layoutMask, live.scX, live.scY, live.scW, live.scH, ub);
     r.playerMark = g_playerMarkDepth > 0 ? 1u : 0u;

@@ -273,5 +273,8 @@ struct gm_SceneSlice {
 /* 169290 */ u8 gm_80169290(u8);
 /* 1692BC */ u8 gm_801692BC(u8);
 /* 1692E8 */ void gm_801692E8(u32 secs, datetime* datetime);
+#ifdef TARGET_PC
+void gm_PcPrefetchResults(void);
+#endif
 
 #endif

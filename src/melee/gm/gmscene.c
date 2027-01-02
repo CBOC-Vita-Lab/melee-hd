@@ -548,6 +548,13 @@ void gm_801A4D34(void (*on_frame)(void), GameSceneInfo* info)
         if (melee_hitch_scene != NULL) {
             melee_hitch_scene(in_match);
         }
+        {
+            /* the renderer keeps what it measured by scene; a match has said so itself (gmvs.c, vgx_melee_match) */
+            extern void vgx_melee_screen(int kind) __attribute__((weak));
+            if (!in_match && info != NULL && vgx_melee_screen != NULL) {
+                vgx_melee_screen((int) info->scene_kind);
+            }
+        }
     }
 #endif
     HSD_PadFlushQueue(HSD_PAD_FLUSH_QUEUE_LEAVE1);

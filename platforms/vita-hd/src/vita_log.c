@@ -4,6 +4,7 @@
  * while keeping a hard-capped 128 KiB log for boot banner, warnings, errors, resume notices, and fatal crashes. */
 #define MELEE_VITA_LOG_IMPL 1
 #include "vita_log.h"
+#include "vita_run_end.h"
 #include "vita_paths.h"
 #include "vita_io.h"
 #ifdef __vita__
@@ -189,6 +190,7 @@ static void mark_fatal_file(void)
 
 extern int melee_launch_guard_previous(void) __attribute__((weak));   /* launch_guard.c */
 static char s_crash_note[160];
+static int s_away;
 
 /* 1 when the log at `path` (the previous run's) holds a FATAL line in its last 64 KiB (only called on unclean launch). */
 static int log_has_fatal(const char* path)
@@ -272,8 +274,29 @@ static void keep_crash_log(void)
              fatal ? "ended with a FATAL error" : "did not finish starting (launch guard)", to);
 }
 
+/* Looked at before the rotation: did the previous run end while the game was in the background? */
+static void note_ended_away(void)
+{
+    static char tail[4096 + 1];
+    FILE* f = fopen(MELEE_HD_LOG, "rb");
+    long size;
+    size_t n, i;
+    if (f == NULL) return;
+    fseek(f, 0, SEEK_END);
+    size = ftell(f);
+    fseek(f, size > 4096 ? size - 4096 : 0, SEEK_SET);
+    n = fread(tail, 1, 4096, f);
+    fclose(f);
+    for (i = 0; i < n; ++i)
+        if (tail[i] == '\0') tail[i] = ' ';
+    tail[n] = '\0';
+    s_away = melee_run_ended_away(tail);
+}
+
 static void rotate_previous_log(void)
 {
+    s_away = 0;
+    note_ended_away();
     keep_crash_log();
 #ifdef __vita__
     sceIoRemove(MELEE_HD_LOG_PREV);
@@ -318,6 +341,8 @@ int melee_vita_log_start(void)
     unlock(held);
     io_unlock();
     if (crash_note[0]) melee_vita_log_boot("%s", crash_note);
+    if (s_away)
+        melee_vita_log_boot("[log] the previous run was closed while in the background (PS button or sleep): by the player, for another app, or by the system");
     return opened != NULL ? 0 : -1;
 }
 

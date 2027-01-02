@@ -11,6 +11,9 @@
 #include <melee/gm/gmvs.h>
 #include <melee/if/ifmagnify.h>
 #include <sysdolphin/baselib/debug.h>
+#ifdef TARGET_PC
+#include "pc/net.h" /* melee_game_fixes */
+#endif
 
 /* 037F00 */ static void fn_80037F00(HSD_GObj**, Fighter*, ft_800898B4_t*, s32,
                                      s32);
@@ -66,7 +69,13 @@ void pl_80037C60(Fighter_GObj* fgp, s32 prev2070_int)
 
     fp = GET_FIGHTER(fgp);
     acp = Player_GetActionStats(fp->player_idx);
-    prev_union = *(union Struct2070*) &prev2070_int;
+#ifdef TARGET_PC
+    /* Byte order, see ft_800895E0 (ft_0892.c). Online: only when every console has the fix, these counts decide Bonus matches. */
+    if (melee_game_fixes()) {
+        prev_union.x2070_int = prev2070_int;
+    } else
+#endif
+        prev_union = *(union Struct2070*) &prev2070_int;
 
     if ((int) fp->x2070.x0.x2072_b2) {
         acp->x5BC_b0 = 1;
@@ -385,7 +394,13 @@ void pl_800384DC(HSD_GObj* gobj, int arg1, void* arg2)
 
     fp = GET_FIGHTER(gobj);
     ev_data = arg2;
-    ev = *(union Struct2070*) &arg1;
+#ifdef TARGET_PC
+    /* Byte order, see ft_800895E0 (ft_0892.c). Online: only when every console has the fix, these counts decide Bonus matches. */
+    if (melee_game_fixes()) {
+        ev.x2070_int = arg1;
+    } else
+#endif
+        ev = *(union Struct2070*) &arg1;
 
     if (ev.x0.x2073 != 0 && ev.x0.x2073 < 0x64) {
         struct plAttackStats* temp;

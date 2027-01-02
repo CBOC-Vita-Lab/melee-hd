@@ -12,7 +12,13 @@ Melee HD runs natively on PS Vita and PS TV. Take a shot at your Target Test rec
 
 You'll need your own **GameCube USA 1.02 disc** (`GALE01`). No game data is included. [Get started](#install)
 
-**New in 1.3:** fixes the 1.2 crash a few seconds after start-up, and DualShock controllers that wouldn't stop rumbling. If you have 1.2, please update. [What's new](CHANGELOG.md)
+**New in 1.4:** faster, steadier, and a long list of fixes. [What's new](CHANGELOG.md)
+
+- **Performance:** all 29 stages now run at 59 to 60 FPS with four players and items on Very High, Kongo Jungle included (about 57 before). Each picture is prepared up to a quarter faster, matches have fewer hitches, and the results screen holds 60.
+- **Bug fixes:** you can type online again, the Ice Climbers show up in Adventure mode, you can pick up the coins in Coin Battle, Kirby's hats look right, and your music volume stays where you set it.
+- **Improvements:** smoother edges by default (`4×` anti-aliasing), a short Wi-Fi drop no longer ends your match, a better friends list, hitboxes in Training, and your match pauses when you come back from the LiveArea.
+
+Still on 1.2? Please update: it can crash a few seconds after start-up. 1.3 and later don't.
 
 **New in 1.2:** custom Direct-`sceGxm` rendering engine (native `960×544` `2×` MSAA, 0 ms direct display pass), full controls & Smash mechanics overhaul, faster online multiplayer response times, drop-in mods & direct `.dds` HD texture packs, and adaptive 60 FPS on stock clocks. [What's new](CHANGELOG.md)
 
@@ -48,7 +54,7 @@ On a handheld, tap a menu entry to open it and the page's name to go back. Tap a
 ### Set up the match you want
 
 - **Playing with friends on a fresh save?** Turn on **Unlock All** for every fighter and stage. Turn it off and you're back to your own unlocks. Your records and trophies still count.
-- **Practicing for a set?** Enable **Frozen Stadium** to skip Pokémon Stadium's transformations. Universal Controller Fix (UCF) is on by default for dashbacks and shield drops.
+- **Practicing for a set?** Enable **Frozen Stadium** to skip Pokémon Stadium's transformations. Universal Controller Fix (UCF) is on by default for dashbacks and shield drops. In Training, turn on **Show Hitboxes** to see exactly where a move hits.
 - **Playing solo?** Use the right stick for smash attacks in Classic, Adventure and Event Match. Zoom in for a closer look on the handheld, or pull the camera back to see more of the stage.
 - **Prefer the original view?** Standard keeps Melee's 4:3 boundaries. Wide + HUD opens up the sides and moves the damage meters into the corners.
 
@@ -68,7 +74,7 @@ Open **Options → HD Settings** from the main menu. You can also pause an offli
 
 **Nearby (experimental)** · No router handy? This mode is designed to connect two handheld Vitas directly.
 
-Network play is **one player per console**. Versions 1.0, 1.1, 1.2 and 1.3 are compatible and play together. Melee HD uses delay-based netplay (starting at 1 frame on LAN / 2 frames online, down to 1 frame under 22 ms RTT, or manual `1–6` frames), not rollback. A slow connection can briefly pause the action for everyone. Putting the Vita to sleep disconnects you.
+Network play is **one player per console**. Versions 1.0 to 1.4 are compatible and play together. Melee HD uses delay-based netplay (starting at 1 frame on LAN / 2 frames online, down to 1 frame under 22 ms RTT, or manual `1–6` frames), not rollback. A slow connection can briefly pause the action for everyone. Putting the Vita to sleep disconnects you.
 
 > **A note on network play:** We tested network play with one real Vita and a second console simulated on a computer. We haven't verified a match between two physical Vitas yet. We'd especially like to hear how Nearby and three- or four-player rooms work for you. [Share your experience](https://github.com/CBOC-Vita-Lab/melee-hd/issues) · [Network limitations](KNOWN-ISSUES.md#online-and-local-play) · [Privacy](docs/PRIVACY.md)
 
@@ -78,8 +84,8 @@ We tested **all 29 stages** on a PS Vita at **500 MHz** with the **fourth CPU co
 
 | Four-player test on PS Vita | Average frame rate |
 |---|---:|
-| 28 of 29 stages | 59.7 FPS or better on each |
-| Kongo Jungle | About 57 FPS |
+| All 29 stages | 59.4 FPS or better on each |
+| Kongo Jungle, the heaviest in older versions | 59.9 FPS (about 57 before) |
 
 These are averages, not a locked 60. Big effects can cause brief dips. In offline matches, the game can skip drawing a frame to keep the action moving at normal speed.
 
@@ -90,6 +96,10 @@ Most shaders come ready in the download. A new effect may still appear a moment 
 ## Install
 
 You'll need a homebrew-enabled PS Vita or PS TV with VitaShell, **Enable Unsafe Homebrew** turned on, `ur0:data/libshacccg.suprx`, about **1.6 GB free**, and your own USA 1.02 copy of Melee (`GALE01`).
+
+**Is my disc the right one?** In Dolphin, right-click the game → **Properties** → **Info**: the game ID must be `GALE01` and the revision `2`. Revision 0 or 1, PAL and Japanese discs don't work, and the game tells you which one it found.
+
+**How big is it?** The game download is about **6 MB**. Your own disc image is 1.46 GB. The newest version is always on the [latest release](https://github.com/CBOC-Vita-Lab/melee-hd/releases/latest) page.
 
 ### With CBOC Vita Installer
 

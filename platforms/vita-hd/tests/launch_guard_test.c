@@ -9,6 +9,7 @@
 #include <string.h>
 
 static int s_fail;
+extern uint64_t melee_launch_guard_test_us;
 #define CHECK(c, what) do { if (!(c)) { fprintf(stderr, "FAIL: %s (%s:%d)\n", what, __FILE__, __LINE__); ++s_fail; } } while (0)
 
 static int read_count(void)
@@ -107,6 +108,23 @@ static int run_case(const char* c)
         CHECK(melee_launch_guard_begin(0) == MELEE_LAUNCH_OFF, "guard off");
         melee_launch_guard_disarm();
         CHECK(read_count() == 2, "guard off: disarm leaves the file alone");
+    } else if (!strcmp(c, "suspend")) {
+        melee_options_load();
+        CHECK(melee_launch_guard_begin(0) == MELEE_LAUNCH_NORMAL && read_count() == 1, "armed");
+        melee_launch_guard_suspend();
+        CHECK(read_count() == 1, "a suspend report before any picture (the console's own at boot) leaves the guard armed");
+        melee_launch_guard_test_us = 1000000u;
+        for (unsigned i = 0; i < MELEE_LAUNCH_GUARD_RUNNING_FRAMES - 1u; ++i) melee_launch_guard_frame();
+        melee_launch_guard_suspend();
+        CHECK(read_count() == 1, "not running yet");
+        melee_launch_guard_frame();
+        melee_launch_guard_test_us += 5000000u;
+        melee_launch_guard_suspend();
+        CHECK(read_count() == 1, "PS pressed on a start that has stopped showing pictures: still counted");
+        melee_launch_guard_frame();
+        melee_launch_guard_test_us += 100000u;
+        melee_launch_guard_suspend();
+        CHECK(read_count() == -1, "PS pressed while the game runs: not a failed start");
     } else if (!strcmp(c, "table")) {
         CHECK(melee_launch_guard_decide(0, 0, -1) == MELEE_LAUNCH_NORMAL && melee_launch_guard_decide(1, 0, -1) == MELEE_LAUNCH_SAFE &&
                   melee_launch_guard_decide(2, 0, -1) == MELEE_LAUNCH_SAFE && melee_launch_guard_decide(3, 0, -1) == MELEE_LAUNCH_GAVE_UP &&
@@ -121,7 +139,7 @@ static int run_case(const char* c)
 
 int main(int argc, char** argv)
 {
-    static const char* const cases[] = { "table", "fresh", "after-crash", "gave-up", "lr", "lr-bypass", "off", "disarm", "hold", "disarm-off" };
+    static const char* const cases[] = { "table", "fresh", "after-crash", "gave-up", "lr", "lr-bypass", "off", "disarm", "hold", "disarm-off", "suspend" };
     char cmd[512];
     int ok = 1;
     if (argc >= 2) return run_case(argv[1]);

@@ -16,15 +16,20 @@
 #include "vita_cores.h"
 #include "vita_log.h"
 #include "vita_options.h"
+#include "vita_suspend_watch.h"
+#include "vita_run_end.h"
+#include "vita_power_flags.h"
 
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/power.h>
 
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 
 #ifndef MELEE_HD_TITLE_ID
@@ -43,7 +48,7 @@ extern void melee_vita_card_flush_suspend(void) __attribute__((weak));  /* card.
 extern void melee_vita_gxm_power_suspend(void) __attribute__((weak));   /* vgx_host_gxm_hd.cpp: drain display queue before LiveArea/sleep */
 extern void melee_vita_gxm_power_resume(void) __attribute__((weak));    /* vgx_host_gxm_hd.cpp: trigger safe GPU/sync recovery on resume */
 extern void melee_vita_fastclock_note_resume(void) __attribute__((weak)); /* lock-free signal to reseed SteadyNow() from Wide across sleep/resume */
-extern void melee_launch_guard_disarm(void) __attribute__((weak));      /* launch_guard.c: disarm on deliberate APP_SUSPEND after bootui */
+extern void melee_launch_guard_suspend(void) __attribute__((weak));      /* launch_guard.c: disarm on APP_SUSPEND once the game is running */
 extern int melee_bootui_owned(void) __attribute__((weak));              /* bootui_vita.c: 1 while loading/boot UI owns screen */
 
 static volatile int s_keep_arm, s_keep_bus, s_keep_gpu, s_keep_xbar;   /* the clocks this game asked for and got; 0 = not asked for / refused / left to a profile */
@@ -259,10 +264,14 @@ static volatile int s_saw_suspend;
 static volatile uint32_t s_resume_epoch;
 static volatile uint32_t s_app_resume_epoch;
 static volatile uint32_t s_cb_gen;
+static volatile unsigned s_suspend_flags;   /* the last counted suspend report */
+static volatile int s_doubtful;             /* it left the picture on (vita_power_flags.h) and nothing has answered it yet */
 static volatile uint32_t s_sys_resume_gen;
 static volatile uint32_t s_net_sleep_gen;   /* resumes the power callback reported: the only ones that end network play */
 static volatile uint32_t s_app_resume_gen;
 static volatile uint32_t s_suspend_gen;
+static volatile uint32_t s_net_suspend_gen; /* of those, the ones that are no charging-state change (vita_power_flags.h): they end network play */
+static int s_gxm_suspended;   /* power thread only (the callback runs inside its wait) */
 static uint32_t s_poll_seen_suspend;
 static uint32_t s_poll_seen_sys_resume;
 
@@ -278,7 +287,7 @@ uint32_t melee_vita_app_resume_epoch(void)
 
 void melee_vita_power_poll(void)
 {
-    const uint32_t cur_susp = __atomic_load_n(&s_suspend_gen, __ATOMIC_ACQUIRE);
+    const uint32_t cur_susp = __atomic_load_n(&s_net_suspend_gen, __ATOMIC_ACQUIRE);
     const uint32_t cur_res = __atomic_load_n(&s_net_sleep_gen, __ATOMIC_ACQUIRE);
     if (cur_susp != s_poll_seen_suspend) {
         s_poll_seen_suspend = cur_susp;
@@ -316,19 +325,34 @@ static int power_callback(int notify_id, int count, int arg, void* common)
     (void) common;
 
     __atomic_fetch_or(&s_power_flags, flags, __ATOMIC_ACQ_REL);
-    if (in_boot_grace && !explicit_resume) return 0;
+    if (in_boot_grace && !explicit_resume) {
+        /* A suspend reported alone can look like the boot status message (count 1): still write a buffered save and stop rumble (both are
+         * nothing to do at boot).  The picture is left alone. */
+        if ((flags & (unsigned) kPowerSuspendMask) != 0u && (flags & (unsigned) SCE_POWER_CB_AFTER_SYSTEM_RESUME) == 0u) {
+            if (melee_vita_pad_power_suspend) melee_vita_pad_power_suspend();
+            if (melee_vita_card_flush_suspend) melee_vita_card_flush_suspend();
+        }
+        return 0;
+    }
 
     has_suspend = (flags & (unsigned) kPowerSuspendMask) != 0u;
     has_after_resume = (flags & (unsigned) SCE_POWER_CB_AFTER_SYSTEM_RESUME) != 0u;
     has_sys_resume_explicit = (flags & (unsigned) kPowerSysResumeExplicitMask) != 0u;
-    has_app_resume = (flags & (unsigned) kPowerAppResumeMask) != 0u;
+    has_app_resume = melee_power_app_resume(flags, s_gxm_suspended);
 
     if (has_suspend && !explicit_resume && !has_after_resume) {
-        __atomic_store_n(&s_saw_suspend, 1, __ATOMIC_RELEASE);
+        const int doubtful = melee_power_doubtful_suspend(flags);
+        if (!doubtful) __atomic_store_n(&s_saw_suspend, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_suspend_flags, flags, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_doubtful, doubtful, __ATOMIC_RELEASE);
         __atomic_fetch_add(&s_suspend_gen, 1u, __ATOMIC_ACQ_REL);
         if (melee_vita_pad_power_suspend) melee_vita_pad_power_suspend();   /* no rumble running through sleep */
         if (melee_vita_card_flush_suspend) melee_vita_card_flush_suspend();
-        if (melee_vita_gxm_power_suspend) melee_vita_gxm_power_suspend();
+        if (!doubtful) {
+            __atomic_fetch_add(&s_net_suspend_gen, 1u, __ATOMIC_ACQ_REL);
+            if (melee_vita_gxm_power_suspend) melee_vita_gxm_power_suspend();
+            s_gxm_suspended = 1;
+        }
     }
 
     genuine_sys_resume =
@@ -339,6 +363,8 @@ static int power_callback(int notify_id, int count, int arg, void* common)
     if (genuine_sys_resume || genuine_app_resume) {
         if (melee_vita_fastclock_note_resume != NULL) melee_vita_fastclock_note_resume();
         if (melee_vita_gxm_power_resume != NULL) melee_vita_gxm_power_resume();
+        s_gxm_suspended = 0;
+        __atomic_store_n(&s_doubtful, 0, __ATOMIC_RELEASE);
     }
 
     if (genuine_sys_resume) {
@@ -356,6 +382,7 @@ static int power_callback(int notify_id, int count, int arg, void* common)
             if (melee_vita_audio_request_reopen != NULL) melee_vita_audio_request_reopen();
         }
     } else if (genuine_app_resume && (flags & (unsigned) SCE_POWER_CB_APP_RESUME) != 0u) {
+        /* (APP_RESUMING alone resumes the picture above but is not counted as a return) */
         __atomic_store_n(&s_saw_suspend, 0, __ATOMIC_RELEASE);
         __atomic_fetch_add(&s_app_resume_epoch, 1u, __ATOMIC_ACQ_REL);
         __atomic_fetch_add(&s_app_resume_gen, 1u, __ATOMIC_ACQ_REL);
@@ -377,6 +404,11 @@ static int power_thread(SceSize args, void* argp)
     uint64_t resume_at_us = 0;
     uint64_t last_wall, last_proc;
     uint32_t seen_cb_gen, seen_sys_resume_gen, seen_app_resume_gen;
+    MeleeSuspendWatch suspend_watch = { 0u, 0u };
+    uint32_t seen_suspend_gen, away_epoch = 0u;
+    uint64_t away_wall = 0u;
+    unsigned away_lines = 0u;
+    int away = 0;
     (void) args; (void) argp;
     pin_to_clock_cores();
     cb = sceKernelCreateCallback("melee_power", 0, power_callback, NULL);
@@ -389,6 +421,7 @@ static int power_thread(SceSize args, void* argp)
     seen_cb_gen = __atomic_load_n(&s_cb_gen, __ATOMIC_ACQUIRE);
     seen_sys_resume_gen = __atomic_load_n(&s_sys_resume_gen, __ATOMIC_ACQUIRE);
     seen_app_resume_gen = __atomic_load_n(&s_app_resume_gen, __ATOMIC_ACQUIRE);
+    seen_suspend_gen = __atomic_load_n(&s_suspend_gen, __ATOMIC_ACQUIRE);
     for (;;) {
         unsigned flags;
         uint32_t cur_cb_gen, cur_sys_gen, cur_app_gen;
@@ -409,9 +442,9 @@ static int power_thread(SceSize args, void* argp)
                                 (unsigned) __atomic_load_n(&s_resume_epoch, __ATOMIC_ACQUIRE),
                                 (unsigned) __atomic_load_n(&s_app_resume_epoch, __ATOMIC_ACQUIRE));
             if ((flags & (unsigned) SCE_POWER_CB_APP_SUSPEND) != 0u &&
-                melee_launch_guard_disarm != NULL &&
+                melee_launch_guard_suspend != NULL &&
                 (melee_bootui_owned == NULL || !melee_bootui_owned())) {
-                melee_launch_guard_disarm();
+                melee_launch_guard_suspend();
             }
         }
 
@@ -441,10 +474,48 @@ static int power_thread(SceSize args, void* argp)
                 if (melee_vita_pad_power_suspend != NULL) melee_vita_pad_power_suspend();
                 if (melee_vita_audio_request_reopen != NULL) melee_vita_audio_request_reopen();
                 if (melee_vita_gxm_power_resume != NULL) melee_vita_gxm_power_resume();
+                s_gxm_suspended = 0;
             }
         }
         last_wall = now_wall;
         last_proc = now_proc;
+
+        /* Kept in release logs (vita_run_end.h).  Not for the boot status message: the callback does not count it. */
+        {
+            const uint32_t suspend_gen = __atomic_load_n(&s_suspend_gen, __ATOMIC_ACQUIRE);
+            if (suspend_gen != seen_suspend_gen) {
+                seen_suspend_gen = suspend_gen;
+                if (away_lines < 32u) {
+                    SceKernelFreeMemorySizeInfo mem;
+                    memset(&mem, 0, sizeof mem);
+                    mem.size = sizeof mem;
+                    (void) sceKernelGetFreeMemorySize(&mem);
+                    ++away_lines;
+                    away = 1;
+                    away_wall = now_wall;
+                    away_epoch = __atomic_load_n(&s_app_resume_epoch, __ATOMIC_ACQUIRE);
+                    melee_vita_log_boot(MELEE_LOG_AWAY " (message 0x%08X%s; free memory: main %d KiB, video %d KiB, contiguous %d KiB)",
+                                        __atomic_load_n(&s_suspend_flags, __ATOMIC_ACQUIRE),
+                                        __atomic_load_n(&s_doubtful, __ATOMIC_ACQUIRE) ? ", on external power: the picture is left on" : "",
+                                        mem.size_user / 1024, mem.size_cdram / 1024, mem.size_phycont / 1024);
+                }
+            }
+            if (away && __atomic_load_n(&s_app_resume_epoch, __ATOMIC_ACQUIRE) != away_epoch) {
+                away = 0;
+                melee_vita_log_boot(MELEE_LOG_BACK " after %u s", (unsigned) ((now_wall - away_wall + 500000ull) / 1000000ull));
+            }
+        }
+
+        if (melee_suspend_watch_tick(&suspend_watch, s_gxm_suspended || __atomic_load_n(&s_doubtful, __ATOMIC_ACQUIRE),
+                                     __atomic_load_n(&s_suspend_gen, __ATOMIC_ACQUIRE))) {
+            away = 0;
+            melee_vita_log_boot(MELEE_LOG_KEPT " %u turns after it went away: still running", MELEE_SUSPEND_STALE_TICKS);
+            __atomic_store_n(&s_doubtful, 0, __ATOMIC_RELEASE);
+            if (s_gxm_suspended) {
+                s_gxm_suspended = 0;
+                if (melee_vita_gxm_power_resume != NULL) melee_vita_gxm_power_resume();
+            }
+        }
 
         cur_sys_gen = __atomic_load_n(&s_sys_resume_gen, __ATOMIC_ACQUIRE);
         if (cur_sys_gen != seen_sys_resume_gen) {

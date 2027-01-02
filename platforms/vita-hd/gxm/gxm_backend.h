@@ -28,6 +28,7 @@ typedef struct MlGxmConfig {
     int display_width, display_height;   // 960 x 544
     int render_width, render_height;     // EFB render target size; 0 = display size
     int msaa;                        // 1 = off, 2 = MSAA 2x (default), 4 = MSAA 4x
+    int tier_4x;                     // 1 = over msaa 2: scenes with GPU time to spare run at 4x (ml_gxm_set_autoq(1), gxm_msaa_policy.h); 6 MB of video memory
     int vsync_interval;              // 0 = Melee host gates flips via display_taken_cb (default), 1 = 60 Hz wait, 2 = 30 Hz wait
     int display_buffers;             // 2 (Low Latency / online) or 3 (Auto 60 / Max Quality, default)
     uint32_t cdram_mb;               // size of the CDRAM pool (textures, render targets, display buffers); 0 = default 100
@@ -67,7 +68,9 @@ void ml_gxm_begin_frame(void);
 void ml_gxm_present(void);                          // re-queue the last displayed picture
 void ml_gxm_wait_idle(void);                        // sceGxmFinish + display queue drained
 void ml_gxm_set_display_rect(int x, int y, int w, int h);
-void ml_gxm_set_autoq(int on);
+void ml_gxm_set_autoq(int on);                        // the multisampling: 0 fixed (never 4x), 1 4x only where it cannot cost the 60 pictures a second, 2 holds 4x unless it is too heavy
+void ml_gxm_scene_match(int stage, int players, int items);   // game thread: a match begins (its multisampling is remembered by this)
+void ml_gxm_scene_screen(int kind);                   // game thread: any other scene begins
 void ml_gxm_shutdown(void);
 int  ml_gxm_precompile_dump(const char* dump_path, void (*progress)(uint32_t done, uint32_t total));
 int  ml_gxm_export_pack(const char* pack_path);

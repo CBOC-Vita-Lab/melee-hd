@@ -229,6 +229,28 @@ int melee_options_effective_msaa(void)
     return s >= 4 ? 4 : s >= 2 ? 2 : 1;
 }
 
+/* 4x multisampling in Auto 60: scenes start at 4x and go to 2x where that could cost the 60 (gxm/gxm_msaa_policy.h). Measured on a console with 1.4:
+ * about 15 % more GPU time, 60 pictures a second on every stage tried with four CPUs and items on Very High. config.txt: MELEE_AUTO_4X=0 turns it off. */
+#ifndef MELEE_AUTO_4X_DEFAULT
+#define MELEE_AUTO_4X_DEFAULT 1
+#endif
+static int s_texture_pack;
+void melee_options_note_texture_pack(int on) { s_texture_pack = on != 0; }   /* (HD textures need the memory 4x takes: 2x with them) */
+int melee_options_auto_4x_on(void) { return !s_texture_pack && melee_cfg_int("MELEE_AUTO_4X", MELEE_AUTO_4X_DEFAULT) != 0; }
+int melee_options_auto_4x(void)
+{
+    const MeleeOptions* o = melee_options_get();
+    return effective_perf_mode(o) == 0 && melee_options_effective_msaa() == 2 && !o->msaa_user &&     /* (2x picked in HD Settings is 2x) */
+           melee_options_auto_4x_on();
+}
+
+/* ml_gxm_set_autoq's argument: 1 = Auto 60 (4x only where it cannot cost the 60), 2 = Max Quality at 4x (held unless the scene is too heavy), 0 = the level is fixed. */
+int melee_options_msaa_rules(void)
+{
+    const int perf = effective_perf_mode(melee_options_get()), ms = melee_options_effective_msaa();
+    return perf == 0 && ms >= 2 ? 1 : perf == 1 && ms == 4 ? 2 : 0;
+}
+
 void melee_options_gfx_env(void)
 {
     const MeleeOptions* o = melee_options_get();
@@ -363,6 +385,7 @@ int melee_options_release_cfg_allowed(const char* key)
         "MELEE_AUDIO_LATENCY_FIXED",
         "MELEE_AUDIO_GRAIN",
         "MELEE_ARM_MHZ",
+        "MELEE_AUTO_4X",            /* options.c (melee_cfg_int): 4x smoothing in Auto 60: 0 = never, 1 = on */
         "MELEE_VITA_BUFFERS",
         "MELEE_TITLEART",
         "MELEE_BOOTUI",

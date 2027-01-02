@@ -138,6 +138,95 @@ static inline void fn_80179990_copy_efb_at(HSD_ImageDesc* imgs, int slot,
                              *y + (0xF4 - ((s32) *h / 2) * 2), 0, 0);
 }
 
+#ifdef TARGET_PC
+/* Each player has a camera on this screen, each camera draws every fighter, and each sees only its own: the fighters stand 100 units above one
+ * another. With four players the same four models were drawn four times (968 of the 1079 draws of a picture), which cost more than any match.
+ * While one of these cameras draws, ftDrawCommon_80080E18 asks here first and leaves out a fighter that lies above or below what it can see.
+ * Every joint of the model is taken with a ball of skin around it, and all of them have to be on the same side: a neighbour that reaches into the
+ * picture is drawn as before. */
+HSD_CObj* gmResult_DrawCamera;
+/* what was found for that camera: it asks several times about each fighter (one pass over the models for each kind of surface) */
+static struct {
+    HSD_GObj* gobj;
+    bool out_of_view;
+} gmResult_Seen[8];
+static int gmResult_SeenCount;
+
+/* how far the skin, hair, clothes or the weapon in a hand may reach from the nearest joint, for a model of scale 1 */
+#define RESULT_SKIN_REACH 12.0F
+
+static void gmResult_JointSides(const HSD_JObj* jobj, MtxPtr view, f32 slope,
+                                f32 reach, bool* above, bool* below)
+{
+    for (; jobj != NULL && (*above || *below); jobj = jobj->next) {
+        const f32 x = jobj->mtx[0][3];
+        const f32 y = jobj->mtx[1][3];
+        const f32 z = jobj->mtx[2][3];
+        const f32 up = view[1][0] * x + view[1][1] * y + view[1][2] * z + view[1][3];
+        const f32 away = -(view[2][0] * x + view[2][1] * y + view[2][2] * z + view[2][3]);
+        const f32 edge = (away + reach) * slope;
+        if (!(up - reach > edge)) {
+            *above = false;
+        }
+        if (!(-up - reach > edge)) {
+            *below = false;
+        }
+        if (!(jobj->flags & JOBJ_INSTANCE)) {
+            gmResult_JointSides(jobj->child, view, slope, reach, above, below);
+        }
+    }
+}
+
+static bool gmResult_LooksPast(HSD_GObj* gobj)
+{
+    HSD_JObj* root = gobj->hsd_obj;
+    HSD_CObj* cobj = gmResult_DrawCamera;
+    bool above = true;
+    bool below = true;
+    f32 scale;
+
+    if (cobj == NULL || cobj != HSD_CObjGetCurrent() || root == NULL ||
+        root->child == NULL || HSD_JObjMtxIsDirty(root) ||
+        cobj->projection_type != PROJ_PERSPECTIVE)
+    {
+        return false;
+    }
+    scale = sqrtf(SQ(root->mtx[0][1]) + SQ(root->mtx[1][1]) +
+                  SQ(root->mtx[2][1]));
+    gmResult_JointSides(root->child, HSD_CObjGetViewingMtxPtr(cobj),
+                        tanf(MTXDegToRad(0.5F * HSD_CObjGetFov(cobj))),
+                        RESULT_SKIN_REACH * scale, &above, &below);
+    return above || below;
+}
+
+bool gmResult_FighterOutOfView(HSD_GObj* gobj)
+{
+    int i;
+    for (i = 0; i < gmResult_SeenCount; i++) {
+        if (gmResult_Seen[i].gobj == gobj) {
+            return gmResult_Seen[i].out_of_view;
+        }
+    }
+    if (i == (int) (sizeof(gmResult_Seen) / sizeof(gmResult_Seen[0]))) {
+        return false;
+    }
+    gmResult_Seen[i].gobj = gobj;
+    gmResult_Seen[i].out_of_view = gmResult_LooksPast(gobj);
+    gmResult_SeenCount = i + 1;
+    return gmResult_Seen[i].out_of_view;
+}
+
+static void gmResult_DrawWorld(HSD_GObj* camera)
+{
+    gmResult_SeenCount = 0;
+    gmResult_DrawCamera = GET_COBJ(camera);
+    Camera_800313E0(camera, 0);
+    gmResult_DrawCamera = NULL;
+}
+#else
+#define gmResult_DrawWorld(camera) Camera_800313E0(camera, 0)
+#endif
+
 void fn_80179990(HSD_GObj* arg0, int arg1, int arg2)
 {
     ResultsDisplayData* disp = &lbl_8046E1B0;
@@ -170,7 +259,7 @@ void fn_80179990(HSD_GObj* arg0, int arg1, int arg2)
         if (lookup != 0) {
             fn_80179990_set_erase_color(match_end, arg2);
             HSD_CObjEraseScreen(cobj, 1, 0, 0);
-            Camera_800313E0(arg0, 0);
+            gmResult_DrawWorld(arg0);
 
             fn_80179990_copy_efb_at(
                 disp->player_img2, arg2, lbl_8046E3AC.dim_w1 + lookup,
@@ -204,7 +293,7 @@ void fn_80179990(HSD_GObj* arg0, int arg1, int arg2)
                 if (lbl_8046E3AC.player_flags[arg2] == 0 && lbl_8046E3AC.x0_6) {
                     fn_80179990_set_erase_color(match_end, arg2);
                     HSD_CObjEraseScreen(cobj, 1, 0, 0);
-                    Camera_800313E0(arg0, 0);
+                    gmResult_DrawWorld(arg0);
 
                     fn_80179990_copy_efb_at(disp->player_img2, arg2,
                                             lbl_8046E3AC.dim_w1 + lookup,
@@ -251,7 +340,7 @@ void fn_80179DCC(HSD_GObj* gobj, intptr_t arg1)
 {
     HSD_CObj* cobj = GET_COBJ(gobj);
     if (HSD_CObjSetCurrent(cobj)) {
-        Camera_800313E0(gobj, 0);
+        gmResult_DrawWorld(gobj);
         gobj->gxlink_prios = 0x80;
         HSD_GObj_80390ED0(gobj, 7U);
         HSD_CObjEndCurrent();
@@ -262,7 +351,7 @@ void fn_80179E34(HSD_GObj* gobj, intptr_t arg1)
 {
     HSD_CObj* cobj = GET_COBJ(gobj);
     if (HSD_CObjSetCurrent(cobj)) {
-        Camera_800313E0(gobj, 0);
+        gmResult_DrawWorld(gobj);
         gobj->gxlink_prios = 0x80;
         HSD_GObj_80390ED0(gobj, 7U);
         HSD_CObjEndCurrent();
@@ -273,7 +362,7 @@ void fn_80179E9C(HSD_GObj* gobj, intptr_t arg1)
 {
     HSD_CObj* cobj = GET_COBJ(gobj);
     if (HSD_CObjSetCurrent(cobj)) {
-        Camera_800313E0(gobj, 0);
+        gmResult_DrawWorld(gobj);
         gobj->gxlink_prios = 0x80;
         HSD_GObj_80390ED0(gobj, 7U);
         HSD_CObjEndCurrent();
@@ -284,7 +373,7 @@ void fn_80179F04(HSD_GObj* gobj, intptr_t arg1)
 {
     HSD_CObj* cobj = GET_COBJ(gobj);
     if (HSD_CObjSetCurrent(cobj)) {
-        Camera_800313E0(gobj, 0);
+        gmResult_DrawWorld(gobj);
         gobj->gxlink_prios = 0x80;
         HSD_GObj_80390ED0(gobj, 7U);
         HSD_CObjEndCurrent();

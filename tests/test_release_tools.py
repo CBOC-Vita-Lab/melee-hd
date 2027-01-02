@@ -199,6 +199,49 @@ class WeakLinkTest(unittest.TestCase):
     def test_real_function_passes(self):
         self.assertEqual(self.run_with("real.o")[0], 0)
 
+    def test_function_left_out(self):
+        """1.2 and 1.3: every use of the online keyboard was a weak reference, so ime_vita.o never came out of its archive."""
+        check = load("check_weak_link", "tools/check_weak_link.py")
+        nm = self.NM + "/w/libg.a:hub.o:         w hd_ime_open\n/w/libg.a:hub.o:00000000 T hub\n/w/libp.a:ime_vita.o:00000001 T hd_ime_open\n" \
+            "/w/libg.a:hub.o:         w never_built\n/w/libg.a:hub.o:         w NpOnlineImeAbort\n/w/libp.a:np_ime.o:00000001 T NpOnlineImeAbort\n"
+        hub = " .text.hub      0x81000100        0x4 /w/libg.a(hub.o)\n"
+        ime = " .text.hd_ime_open\n                0x81000200        0x4 /w/libp.a(ime_vita.o)\n"
+        for tail, want in ((hub, 1), (hub + ime, 0)):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "m.map"
+                path.write_text(self.MAP.format("real.o") + tail)
+                old, check.sys.stdin = check.sys.stdin, io.StringIO(nm)
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()) as out:
+                        rc = check.main(["x", str(path)])
+                finally:
+                    check.sys.stdin = old
+            self.assertEqual(rc, want, out.getvalue())
+            self.assertEqual("hd_ime_open (ime_vita.o)" in out.getvalue(), bool(want))
+            self.assertNotIn("never_built", out.getvalue())
+            self.assertNotIn("NpOnlineImeAbort", out.getvalue())
+
+    def test_plain_object_is_in_the_program(self):
+        """The renderer is one object the link names itself: the map has no "archive(object)" for it, and its functions are not left out."""
+        check = load("check_weak_link", "tools/check_weak_link.py")
+        nm = self.NM + "/w/libg.a:hub.o:         w renderer_flush\n/w/libg.a:hub.o:00000000 T hub\n/w/libv.a:vgx_glue_thinlto.o:00000001 T renderer_flush\n"
+        hub = " .text.hub      0x81000100        0x4 /w/libg.a(hub.o)\n"
+        for address, want in (("0x811f1a86", 0), ("0x00000000", 1)):   # address 0: the section was discarded
+            plain = f" .text.unlikely.renderer_flush\n                {address}        0x4 /work/hd/vgx_glue_thinlto.o\n"
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "m.map"
+                path.write_text(self.MAP.format("real.o") + hub + plain)
+                old, check.sys.stdin = check.sys.stdin, io.StringIO(nm)
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()) as out:
+                        rc = check.main(["x", str(path)])
+                finally:
+                    check.sys.stdin = old
+            self.assertEqual(rc, want, out.getvalue())
+
+    def test_keyboard_is_required_by_the_link(self):
+        self.assertIn("--require-defined=hd_ime_open", (ROOT / "platforms/vita-hd/build-hd/hd-link.sh").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

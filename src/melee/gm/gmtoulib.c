@@ -2500,11 +2500,22 @@ void fn_80190480(float arg8)
     HSD_CObjSetFov(lbl_803D9DD0.cobj, arg8);
 }
 
+/* The two home positions are disc-layout records (big-endian), because the camera's description also points at them. Reading them through a
+ * Vec3 pointer put both points next to the origin, on top of each other, so they are copied field by field. */
+static void gmTou_SetHomeCamera(HSD_CObj* cobj)
+{
+    Vec3 interest;
+    Vec3 eye;
+    DISC_VEC3_GET(interest, lbl_803D9E08.pos);
+    DISC_VEC3_GET(eye, lbl_803D9DF4.pos);
+    HSD_CObjSetInterest(cobj, &interest);
+    HSD_CObjSetEyePosition(cobj, &eye);
+}
+
 void fn_801904D0(void)
 {
     struct lbl_803D9DD0_t* tmp = &lbl_803D9DD0;
-    HSD_CObjSetInterest(tmp->cobj, (Vec3*) &lbl_803D9E08.pos);
-    HSD_CObjSetEyePosition(tmp->cobj, (Vec3*) &lbl_803D9DF4.pos);
+    gmTou_SetHomeCamera(tmp->cobj);
 }
 
 void fn_80190520(f32 x, f32 y, f32 z)
@@ -2513,8 +2524,7 @@ void fn_80190520(f32 x, f32 y, f32 z)
 
     if (((s32) x == 0) && ((s32) y == 0) && ((s32) z == 0)) {
         struct lbl_803D9DD0_t* tmp = &lbl_803D9DD0;
-        HSD_CObjSetInterest(tmp->cobj, (Vec3*) &lbl_803D9E08.pos);
-        HSD_CObjSetEyePosition(tmp->cobj, (Vec3*) &lbl_803D9DF4.pos);
+        gmTou_SetHomeCamera(tmp->cobj);
         return;
     } else {
         struct lbl_803D9DD0_t* tmp = &lbl_803D9DD0;

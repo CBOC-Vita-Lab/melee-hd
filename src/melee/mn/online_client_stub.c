@@ -6,7 +6,7 @@
  *   MELEE_OC_NOACCOUNT=1   start without an account (first-run name entry)
  *   MELEE_OC_ERROR=1       every request fails ("The service is busy...")
  *   MELEE_OC_EMPTY=1       empty rooms / friends / boards
- *   MELEE_OC_KEYBOARD=txt  what the keyboard "types" */
+ */
 #include "online_client.h"
 
 #include <stdio.h>
@@ -42,8 +42,7 @@ static OcConnTest ct;
 static OcState op_state;
 static int op_at;
 static int op_kind;
-static int kb_state, kb_at;
-static char kb_text[32];
+static int ct_at;   /* the connection test's start */
 static char toast_text[80], toast_room[8];
 static bool toast_pending;
 static int toast_at = 400;
@@ -99,6 +98,8 @@ static void fill_friends(void)
     scopy(friends.recent[0].name, 16, "KAZE"); scopy(friends.recent[0].code, 20, "KAZE#554");
     scopy(friends.recent[1].name, 16, "BRIX"); scopy(friends.recent[1].code, 20, "BRIX#310");
     scopy(friends.recent[2].name, 16, "LUMI"); scopy(friends.recent[2].code, 20, "LUMI#772");
+    friends.blocked_count = 1;
+    scopy(friends.blocked[0].name, 16, "GRIT"); scopy(friends.blocked[0].code, 20, "GRIT#404");
     friends.invite_count = 0;
     friends.rev = 1;
     friends.state = OC_READY;
@@ -301,7 +302,7 @@ WEAK void oc_tick(void)
         queue.widened = queue.waited_sec > 20;
     }
     if (ct.running) {
-        int t = (frame_n - kb_at) / 28; /* kb_at doubles as the test start */
+        int t = (frame_n - ct_at) / 28;
         int s;
         static const char* d[] = { "Connected", "Clock is correct", "38 ms", "Open (cone)", "Port mapped", "Relay reachable" };
         for (s = 0; s < OC_CT_STEPS; s++) {
@@ -340,41 +341,6 @@ WEAK void oc_set_ping_hud(bool on) { init(); acct.ping_hud = on; }
 WEAK void oc_set_replays(bool on) { init(); acct.replays = on; }
 WEAK void oc_delete_account(void) { init(); acct.registered = false; acct.name[0] = acct.code[0] = 0; op_kind = 0; later(&op_state, LATENCY); }
 WEAK OcState oc_op(void) { init(); return op_state; }
-
-/* The Vita build links platforms/vita-hd/src/ime_vita.cpp (the system keyboard); on the host these are absent and the env text answers. */
-extern int hd_ime_open(const char* title, const char* initial, int max_chars, int kind) __attribute__((weak));
-extern int hd_ime_poll(char* out, int cap) __attribute__((weak));
-static int kb_real;
-
-WEAK void oc_keyboard_open(const char* title, const char* initial, int max_len)
-{
-    const char* e = getenv("MELEE_OC_KEYBOARD");
-    init();
-    kb_real = 0;
-    if (hd_ime_open && !e) {
-        if (hd_ime_open(title, initial, max_len, max_len >= 20 ? 1 : 0) == 0) { kb_real = 1; return; }
-        kb_state = 2; /* no keyboard: answer "cancelled" */
-        return;
-    }
-    scopy(kb_text, sizeof kb_text, e ? e : "KIRA");
-    kb_state = 1;
-    kb_at = frame_n + 30;
-}
-WEAK int oc_keyboard_poll(char* out, int out_size)
-{
-    if (kb_real) {
-        int r = hd_ime_poll(out, out_size);
-        if (r != 0) kb_real = 0;
-        return r;
-    }
-    if (kb_state == 2) { kb_state = 0; return -1; }
-    if (kb_state == 1 && frame_n >= kb_at) {
-        kb_state = 0;
-        scopy(out, (size_t) out_size, kb_text);
-        return 1;
-    }
-    return 0;
-}
 
 WEAK void oc_profile_request(const char* code)
 {
@@ -491,6 +457,16 @@ WEAK void oc_friend_remove(const char* c)
         friends.count--; friends.rev++; break;
     }
 }
+WEAK void oc_friend_unblock(const char* c)
+{
+    int i;
+    init();
+    for (i = 0; i < friends.blocked_count; i++) if (!strcmp(friends.blocked[i].code, c)) {
+        memmove(&friends.blocked[i], &friends.blocked[i + 1], sizeof friends.blocked[0] * (size_t) (friends.blocked_count - i - 1));
+        friends.blocked_count--; friends.rev++; break;
+    }
+    op_kind = 0; later(&op_state, LATENCY);
+}
 WEAK void oc_friend_block(const char* c) { oc_friend_remove(c); }
 WEAK void oc_friend_invite(const char* c) { init(); (void) c; }
 WEAK void oc_friend_set_status(const char* t) { init(); (void) t; }
@@ -514,6 +490,6 @@ WEAK int oc_board_seasons(void) { return 2; }
 WEAK void oc_board_season(int season) { board_season_sel = season < 0 ? 0 : season > 2 ? 2 : season; }
 WEAK const OcBoard* oc_board(void) { init(); return &board; }
 
-WEAK void oc_conntest_start(void) { init(); fill_ct(); kb_at = frame_n; }
+WEAK void oc_conntest_start(void) { init(); fill_ct(); ct_at = frame_n; }
 WEAK const OcConnTest* oc_conntest(void) { init(); return &ct; }
 WEAK bool oc_notice_take(char* out, int out_size) { (void) out; (void) out_size; return false; }

@@ -15,6 +15,9 @@
 #include <melee/lb/lbcollision.h>
 #include <melee/pl/player.h>
 #include <sysdolphin/baselib/gobj.h>
+#ifdef TARGET_PC
+#include "pc/net.h" /* melee_game_fixes */
+#endif
 
 void ft_8007C630(Fighter_GObj* gobj)
 {
@@ -101,6 +104,14 @@ void ft_8007C77C(Fighter_GObj* gobj)
             continue;
         }
         var_r29 = 0;
+#ifdef TARGET_PC
+        /* The coin writes these flags through it_2E5A_ItemVars::x18, whose bits are numbered from the top (as on the GameCube); xDEC_b0/b1
+         * are this compiler's bits 0 and 1, so coins were collectable only by chance. Online keeps the old read unless every console has the fix (1.0 to 1.3 do not). */
+        if (melee_game_fixes()) {
+            const bool own = ftLib_IsSamePlayer(gobj, ip->owner) != 0;
+            var_r29 = own ? ip->xDD4_itemVar.it_2E5A.x18.x0.b1 : ip->xDD4_itemVar.it_2E5A.x18.x0.b0;
+        } else
+#endif
         if (ftLib_IsSamePlayer(gobj, ip->owner) != 0) {
             if (ip->xDD4_itemVar.unk4.xDEC_b1) {
                 var_r29 = 1;
